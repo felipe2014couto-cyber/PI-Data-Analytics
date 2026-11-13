@@ -47,12 +47,24 @@ class TimescaleCepProvider(PiDataProvider):
             return None
         return PiPoint(web_id=f"db:{tag_id}", name=path.rsplit("\\", 1)[-1])
 
-    def _values(self, web_id: str, start: datetime, end: datetime, max_count: int | None) -> list[PiValue]:
+    def _values(
+        self,
+        web_id: str,
+        start: datetime,
+        end: datetime,
+        max_count: int | None,
+        *,
+        include_seed: bool = False,
+    ) -> list[PiValue]:
         if start > end:
             start, end = end, start
         tag_id = self._by_web_id.get(web_id)
         if tag_id is None:
             return []
+
+        start_utc = start.astimezone(UTC)
+        end_utc = end.astimezone(UTC)
+
         query = """
             SELECT ts, value_double, value_boolean, value_text, value_type,
                    good, questionable, substituted
@@ -61,17 +73,36 @@ class TimescaleCepProvider(PiDataProvider):
               AND ts >= :start AND ts < :end
             ORDER BY ts ASC
         """
-        params = {"tag_id": tag_id, "start": start.astimezone(UTC), "end": end.astimezone(UTC)}
+        params = {"tag_id": tag_id, "start": start_utc, "end": end_utc}
         if max_count is not None:
             query += " LIMIT :max_count"
             params["max_count"] = max_count
+
+        seed_query = """
+            SELECT ts, value_double, value_boolean, value_text, value_type,
+                   good, questionable, substituted
+            FROM pi_samples_timescale
+            WHERE tag_id = :tag_id AND source_mode = 'RECORDED'
+              AND ts < :start
+            ORDER BY ts DESC
+            LIMIT 1
+        """
+        seed_params = {"tag_id": tag_id, "start": start_utc}
+
+        seed_row = None
         if self.session_factory is not None:
             with self.session_factory() as session:
                 rows = session.execute(text(query), params).mappings().all()
+                if include_seed:
+                    seed_row = session.execute(text(seed_query), seed_params).mappings().first()
         else:
             rows = self.db.execute(text(query), params).mappings().all()
+            if include_seed:
+                seed_row = self.db.execute(text(seed_query), seed_params).mappings().first()
+
+        all_rows = ([seed_row] if seed_row is not None else []) + list(rows)
         values: list[PiValue] = []
-        for row in rows:
+        for row in all_rows:
             value = row["value_double"] if row["value_type"] in {"double", "float", "int"} else row["value_boolean"] if row["value_type"] == "boolean" else row["value_text"]
             ts = row["ts"]
             if isinstance(ts, str):
@@ -82,4 +113,19 @@ class TimescaleCepProvider(PiDataProvider):
         return values
 
     async def get_recorded_values(self, web_id: str, start_time: datetime, end_time: datetime, max_count: int | None = None) -> PiRecordedValues:
-        return PiRecordedValues(web_id=web_id, values=self._values(web_id, start_time, end_time, max_count))
+        return PiRecordedValues(web_id=web_id, values=self._values(web_id, start_time, end_time, max_count, include_seed=False))
+
+    async def get_recorded_values_boundary(
+        self,
+        web_id: str,
+        start_time: datetime,
+        end_time: datetime,
+        *,
+        boundary_type: str,
+        max_count: int | None = None,
+    ) -> PiRecordedValues:
+        include_seed = (boundary_type == "Outside")
+        return PiRecordedValues(
+            web_id=web_id,
+            values=self._values(web_id, start_time, end_time, max_count, include_seed=include_seed),
+        )

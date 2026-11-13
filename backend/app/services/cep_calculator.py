@@ -5,6 +5,7 @@ but are defined here as plain dataclasses to keep the calculator independent.
 """
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -283,15 +284,14 @@ def calculate_compliance(
     """Calculate CEP compliance for aligned time series.
 
     Alignment strategy: the reading series is the main timeline.
-    For each reading timestamp, find the EXACT same timestamp in lower,
-    upper, and target series. No synthetic values or nearest-prior match.
+    For each reading timestamp, associate the valid limit active at that
+    instant (most recent event with timestamp <= reading_ts). Step/LOCF
+    semantics are preserved for fixed and time-varying limits.
 
     Input rules:
     - All timestamps within a series must be unique.
     - All timestamps within a series must be consistently naive or aware.
     - Inputs are sorted internally before processing.
-    - Extra timestamps in limit/target series that don't match reading
-      are ignored (they don't create new CEP samples).
     """
     # --- Validate inputs ---
     _check_timestamp_consistency(reading_samples, "leitura")
@@ -315,23 +315,26 @@ def calculate_compliance(
     upper_recovered = _validate_recorded_samples(upper_sorted)
     target_recovered = _validate_recorded_samples(target_sorted) if target_sorted else []
 
-    # --- Build timestamp → RecoveredValue maps ---
-    reading_map: Dict[datetime, RecoveredValue] = {r.timestamp: r for r in reading_recovered}
-    lower_map: Dict[datetime, RecoveredValue] = {r.timestamp: r for r in lower_recovered}
-    upper_map: Dict[datetime, RecoveredValue] = {r.timestamp: r for r in upper_recovered}
-    target_map: Dict[datetime, RecoveredValue] = {r.timestamp: r for r in target_recovered}
+    # --- Timestamp index for step/as-of matching ---
+    lower_ts = [r.timestamp for r in lower_recovered]
+    upper_ts = [r.timestamp for r in upper_recovered]
+    target_ts = [r.timestamp for r in target_recovered]
 
     # --- Calculate points using reading timestamps as reference ---
     points: List[CepCalculatedPoint] = []
 
-    for r_sample in reading_sorted:
-        ts = r_sample.timestamp
-        r_rec = reading_map.get(ts)
+    for r_rec in reading_recovered:
+        ts = r_rec.timestamp
 
-        # Exact timestamp match for limits and target
-        lo_rec = lower_map.get(ts)
-        hi_rec = upper_map.get(ts)
-        tgt_rec = target_map.get(ts) if target_map else None
+        # As-of match: most recent limit event with timestamp <= ts
+        lo_idx = bisect.bisect_right(lower_ts, ts) - 1
+        lo_rec = lower_recovered[lo_idx] if lo_idx >= 0 else None
+
+        up_idx = bisect.bisect_right(upper_ts, ts) - 1
+        hi_rec = upper_recovered[up_idx] if up_idx >= 0 else None
+
+        tgt_idx = bisect.bisect_right(target_ts, ts) - 1 if target_ts else -1
+        tgt_rec = target_recovered[tgt_idx] if tgt_idx >= 0 else None
 
         # Determine effective values
         r_eff = r_rec.effective_value if r_rec and r_rec.is_valid else None
@@ -346,20 +349,11 @@ def calculate_compliance(
         sem_reason: Optional[str] = None
         if status == CepStatus.SEM_DADOS:
             if r_eff is None:
-                if r_rec and not r_rec.is_valid:
-                    sem_reason = r_rec.sem_dados_reason or "reading unavailable"
-                else:
-                    sem_reason = "reading unavailable"
+                sem_reason = (r_rec.sem_dados_reason if r_rec and not r_rec.is_valid else None) or "reading unavailable"
             elif lo_eff is None:
-                if lo_rec and not lo_rec.is_valid:
-                    sem_reason = lo_rec.sem_dados_reason or "lower limit unavailable"
-                else:
-                    sem_reason = "lower limit unavailable"
+                sem_reason = (lo_rec.sem_dados_reason if lo_rec and not lo_rec.is_valid else None) or "lower limit unavailable"
             elif hi_eff is None:
-                if hi_rec and not hi_rec.is_valid:
-                    sem_reason = hi_rec.sem_dados_reason or "upper limit unavailable"
-                else:
-                    sem_reason = "upper limit unavailable"
+                sem_reason = (hi_rec.sem_dados_reason if hi_rec and not hi_rec.is_valid else None) or "upper limit unavailable"
             elif lo_eff > hi_eff:
                 sem_reason = "lower limit > upper limit"
 

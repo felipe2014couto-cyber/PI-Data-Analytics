@@ -108,6 +108,9 @@ class CepAnalysisSummary(BaseModel):
     non_conformant_variables: int = 0
     no_data_variables: int = 0
     failed_variables: int = 0
+    evaluated_points: int = 0
+    unevaluated_points: int = 0
+    evaluation_coverage_pct: float | None = None
     period_start: datetime
     period_end: datetime
 
@@ -121,11 +124,27 @@ class CepVariableResult(BaseModel):
     equipment_id: int
     section_id: int
     variable_type_id: int
+    reading_tag_id: int | None = None
+    reading_tag_name: str | None = None
+    lower_limit_tag_id: int | None = None
+    lower_limit_tag_name: str | None = None
+    upper_limit_tag_id: int | None = None
+    upper_limit_tag_name: str | None = None
+    reading_samples_count: int = 0
+    lower_limit_samples_count: int = 0
+    upper_limit_samples_count: int = 0
+    lower_seed_found: bool = False
+    upper_seed_found: bool = False
+    has_configured_limits: bool = True
     conformity_pct: float | None = None
     total_points: int = 0
     conformant: int = 0
     non_conformant: int = 0
     no_data: int = 0
+    evaluated_points: int = 0
+    unevaluated_points: int = 0
+    evaluation_coverage_pct: float | None = None
+    no_data_reasons: dict[str, int] = Field(default_factory=dict)
     status: Literal["processed", "no_data", "error"]
 
 
@@ -176,6 +195,8 @@ class CepAnalysisMetadata(BaseModel):
     recorded_returned_point_count: int = 0
     recorded_total_limit_reached: bool = False
     recorded_tags_not_acquired: list[str] = Field(default_factory=list)
+    recorded_reading_tags_not_acquired: list[str] = Field(default_factory=list)
+    recorded_auxiliary_tags_not_acquired: list[str] = Field(default_factory=list)
 
 
 class CepAnalysisResult(BaseModel):

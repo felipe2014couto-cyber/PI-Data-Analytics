@@ -753,3 +753,60 @@ async def test_source_point_count_exact_when_complete():
     for series in entry.result.recorded_series:
         if not series.truncated:
             assert series.source_point_count == len(series.points)
+
+
+@pytest.mark.asyncio
+async def test_as_of_boundary_seed_and_evaluation_coverage():
+    """Verify limit seed before start_time is fetched and used for As-Of compliance matching."""
+    # Process readings start at 00:05 and 00:10
+    # Limits were set before start_time (at 23:50 previous day) and do not change
+    provider = FakePiDataProvider(
+        recorded={
+            "W10": [
+                make_value("2026-01-01T00:05:00Z", 50.0),
+                make_value("2026-01-01T00:10:00Z", 70.0),
+            ],
+            "W11": [make_value("2025-12-31T23:50:00Z", 40.0)],  # seed lower limit
+            "W12": [make_value("2025-12-31T23:50:00Z", 60.0)],  # seed upper limit
+        },
+    )
+    service = CepAnalysisService(provider)
+    store = CepQueryStore()
+    registry = QueryRegistry()
+
+    var = _make_variable()
+    tags = [_make_tag(10, "reading", "W10"), _make_tag(11, "lower", "W11"), _make_tag(12, "upper", "W12")]
+    materialized = _make_materialized([var], tags, include_recorded=False)
+
+    query_id = "test-as-of-seed"
+    await store.register(query_id, materialized.request)
+    task = asyncio.create_task(
+        service.run_analysis(query_id, materialized, store, registry)
+    )
+    await registry.register(query_id, main_task=task)
+    entry = await store.get(query_id)
+    entry.ready_event.set()
+    await task
+
+    entry = await store.get(query_id)
+    assert entry.query_status == "completed"
+    res = entry.result
+    assert res.summary.analysis_status == "completed"
+    assert res.summary.evaluated_points == 2
+    assert res.summary.unevaluated_points == 0
+    assert res.summary.evaluation_coverage_pct == 100.0
+    assert res.summary.overall_pct == 50.0  # 1 conformant (50.0), 1 non-conformant (70.0 > 60.0)
+
+    var_res = res.variables[0]
+    assert var_res.evaluated_points == 2
+    assert var_res.unevaluated_points == 0
+    assert var_res.evaluation_coverage_pct == 100.0
+
+    # Variable series points should have effective limits
+    var_series = entry.variable_series[var.id]
+    assert len(var_series.points) == 2
+    assert var_series.points[0].lower_limit == 40.0
+    assert var_series.points[0].upper_limit == 60.0
+    assert var_series.points[1].lower_limit == 40.0
+    assert var_series.points[1].upper_limit == 60.0
+

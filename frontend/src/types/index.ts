@@ -956,6 +956,9 @@ export interface CepAnalysisSummary {
   non_conformant_variables: number;
   no_data_variables: number;
   failed_variables: number;
+  evaluated_points?: number;
+  unevaluated_points?: number;
+  evaluation_coverage_pct?: number | null;
   period_start: string;
   period_end: string;
 }
@@ -967,11 +970,27 @@ export interface CepVariableResult {
   equipment_id: number;
   section_id: number;
   variable_type_id: number;
+  reading_tag_id?: number | null;
+  reading_tag_name?: string | null;
+  lower_limit_tag_id?: number | null;
+  lower_limit_tag_name?: string | null;
+  upper_limit_tag_id?: number | null;
+  upper_limit_tag_name?: string | null;
+  reading_samples_count?: number;
+  lower_limit_samples_count?: number;
+  upper_limit_samples_count?: number;
+  lower_seed_found?: boolean;
+  upper_seed_found?: boolean;
+  has_configured_limits?: boolean;
   conformity_pct: number | null;
   total_points: number;
   conformant: number;
   non_conformant: number;
   no_data: number;
+  evaluated_points?: number;
+  unevaluated_points?: number;
+  evaluation_coverage_pct?: number | null;
+  no_data_reasons?: Record<string, number>;
   status: CepVariableStatus;
 }
 
@@ -1014,6 +1033,8 @@ export interface CepAnalysisMetadata {
   recorded_returned_point_count: number;
   recorded_total_limit_reached: boolean;
   recorded_tags_not_acquired: string[];
+  recorded_reading_tags_not_acquired?: string[];
+  recorded_auxiliary_tags_not_acquired?: string[];
 }
 
 export interface CepAnalysisResult {

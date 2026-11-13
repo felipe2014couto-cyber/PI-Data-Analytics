@@ -195,6 +195,7 @@ def _make_tag(tag_id=7, web_id="P0WebId"):
     tag = SimpleNamespace(
         id=tag_id, active=True, pi_web_id=web_id,
         lower_limit_tag_id=None, upper_limit_tag_id=None,
+        tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST",
     )
     return tag
 
@@ -233,6 +234,9 @@ class _FakeSession:
         self.committed = True
         if self._state_added is not None:
             self.state = self._state_added
+
+    def scalar(self, statement):
+        return None
 
     def execute(self, *a, **k):
         self.executed += 1
@@ -401,7 +405,8 @@ def test_b_and_c_complete_while_a_stays_blocked_with_two_slots():
         ctx.__enter__ = MagicMock(return_value=ctx)
         ctx.__exit__ = MagicMock(return_value=False)
         ctx.bind = None
-        tag_rows = [SimpleNamespace(id=tid, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None)
+        tag_rows = [SimpleNamespace(id=tid, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None,
+                                          tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST")
                     for tid in (1, 2, 3)]
         ctx.execute.return_value.scalars.return_value.all.return_value = tag_rows
         return ctx
@@ -460,7 +465,8 @@ def test_timeout_cancels_task_and_persists_backoff():
         ctx.__enter__ = MagicMock(return_value=ctx)
         ctx.__exit__ = MagicMock(return_value=False)
         ctx.bind = None
-        tag_rows = [SimpleNamespace(id=tid, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None)
+        tag_rows = [SimpleNamespace(id=tid, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None,
+                                          tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST")
                     for tid in (1, 2)]
         ctx.execute.return_value.scalars.return_value.all.return_value = tag_rows
         return ctx

@@ -15,6 +15,7 @@ import type {
   Equipment,
   Section,
   CepVariableSeries,
+  CepVariableResult,
   CepNonConformingPoint,
 } from "../types";
 import { EChartsWrapper } from "../components/EChartsWrapper";
@@ -142,10 +143,12 @@ function CepVariableSeriesPanel({
   series,
   loading,
   error,
+  variable,
 }: {
   series: CepVariableSeries | null;
   loading: boolean;
   error: string | null;
+  variable?: CepVariableResult;
 }) {
   const seriesChartOption = useMemo(() => (series ? buildCepSeriesChartOption(series) : null), [series]);
   if (loading) return <div className="text-muted py-3">Carregando série...</div>;
@@ -153,12 +156,82 @@ function CepVariableSeriesPanel({
   if (!series) return null;
   const lower = series.lower_limit !== null ? String(series.lower_limit) : "variável no tempo/ausente";
   const upper = series.upper_limit !== null ? String(series.upper_limit) : "variável no tempo/ausente";
+  const evaluatedCount = series.points.filter(
+    (p) => p.value !== null && p.lower_limit !== null && p.upper_limit !== null && p.lower_limit <= p.upper_limit
+  ).length;
   return (
     <div>
-      <div className="small mb-2">
-        <div><strong>Variável:</strong> {series.variable_name}</div>
-        <div><strong>Tag utilizada:</strong> {series.analysis_tag || "—"}</div>
-        <div><strong>Limite inferior:</strong> {lower} | <strong>Limite superior:</strong> {upper}</div>
+      <div className="small mb-3 p-3 bg-white border rounded">
+        <Row>
+          <Col md={6}>
+            <div><strong>Variável:</strong> {series.variable_name} {variable?.code ? `(${variable.code})` : ""}</div>
+            <div>
+              <strong>Tag de medição:</strong> {variable?.reading_tag_name || series.analysis_tag || "—"}
+              {variable?.reading_tag_id ? ` (ID: ${variable.reading_tag_id})` : ""}
+              {variable?.reading_samples_count !== undefined && (
+                <span className="text-muted ms-1">[{variable.reading_samples_count.toLocaleString("pt-BR")} amostras no banco]</span>
+              )}
+            </div>
+            <div>
+              <strong>Limite inferior:</strong>{" "}
+              {variable?.lower_limit_tag_name ? (
+                <>
+                  <code>{variable.lower_limit_tag_name}</code>
+                  {variable.lower_limit_tag_id ? ` (ID: ${variable.lower_limit_tag_id})` : ""}
+                  <span className="text-muted ms-1">
+                    [{variable.lower_limit_samples_count ?? 0} amostras
+                    {variable.lower_seed_found ? ", seed localizado" : ""}]
+                  </span>
+                </>
+              ) : (
+                <span className="text-muted">Não configurado ({lower})</span>
+              )}
+            </div>
+            <div>
+              <strong>Limite superior:</strong>{" "}
+              {variable?.upper_limit_tag_name ? (
+                <>
+                  <code>{variable.upper_limit_tag_name}</code>
+                  {variable.upper_limit_tag_id ? ` (ID: ${variable.upper_limit_tag_id})` : ""}
+                  <span className="text-muted ms-1">
+                    [{variable.upper_limit_samples_count ?? 0} amostras
+                    {variable.upper_seed_found ? ", seed localizado" : ""}]
+                  </span>
+                </>
+              ) : (
+                <span className="text-muted">Não configurado ({upper})</span>
+              )}
+            </div>
+          </Col>
+          <Col md={6}>
+            <div>
+              <strong>Pontos na série exibida:</strong> {series.points.length.toLocaleString("pt-BR")}
+              {" "}({evaluatedCount.toLocaleString("pt-BR")} avaliados com limites vigentes)
+            </div>
+            {variable?.evaluated_points !== undefined && (
+              <div>
+                <strong>Avaliados na análise global:</strong> {variable.evaluated_points.toLocaleString("pt-BR")}
+                {variable.evaluation_coverage_pct != null ? ` (${variable.evaluation_coverage_pct.toFixed(1)}% cobertura)` : ""}
+              </div>
+            )}
+            {variable?.unevaluated_points !== undefined && variable.unevaluated_points > 0 && (
+              <div>
+                <strong>Não avaliados (Sem dados):</strong> {variable.unevaluated_points.toLocaleString("pt-BR")}
+                {variable.no_data_reasons && Object.keys(variable.no_data_reasons).length > 0 && (
+                  <ul className="mb-0 ps-3 mt-1 text-muted">
+                    {Object.entries(variable.no_data_reasons).map(([reason, count]) => (
+                      <li key={reason}>
+                        {reason === "value is -999" ? "Parada de máquina / sentinela (-999)" :
+                         reason === "Good=False" ? "Qualidade inválida (Good=False)" :
+                         reason}: {count.toLocaleString("pt-BR")}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </Col>
+        </Row>
       </div>
       {series.points.length === 0 ? (
         <Alert variant="secondary" className="mb-0">A tag não possui eventos RECORDED no período.</Alert>
@@ -794,6 +867,28 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
               <div className="mb-2"><strong>Até:</strong> {formatDatetime(summary.period_end)}</div>
             </Col>
           </Row>
+          {summary.evaluated_points !== undefined && (
+            <Row className="mt-2 pt-2 border-top">
+              <Col md={4}>
+                <div className="mb-1">
+                  <strong>Leituras avaliadas:</strong> {summary.evaluated_points.toLocaleString("pt-BR")}
+                </div>
+              </Col>
+              <Col md={4}>
+                <div className="mb-1">
+                  <strong>Leituras não avaliadas:</strong> {(summary.unevaluated_points ?? 0).toLocaleString("pt-BR")}
+                </div>
+              </Col>
+              <Col md={4}>
+                <div className="mb-1">
+                  <strong>Cobertura de avaliação:</strong>{" "}
+                  {summary.evaluation_coverage_pct != null
+                    ? `${summary.evaluation_coverage_pct.toFixed(2)}%`
+                    : "—"}
+                </div>
+              </Col>
+            </Row>
+          )}
         </Card.Body>
       </Card>
 
@@ -810,6 +905,7 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                   <th>Status</th>
                   <th>Conformidade</th>
                   <th>Total</th>
+                  <th>Avaliadas</th>
                   <th>Conformes</th>
                   <th>Não conformes</th>
                   <th>Sem dados</th>
@@ -835,6 +931,11 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                       <td>{statusBadge(v.status)}</td>
                       <td>{formatPct(v.conformity_pct)}</td>
                       <td>{v.total_points}</td>
+                      <td>
+                        {v.evaluated_points !== undefined
+                          ? `${v.evaluated_points} (${v.evaluation_coverage_pct != null ? `${v.evaluation_coverage_pct.toFixed(1)}%` : "—"})`
+                          : v.total_points - v.no_data}
+                      </td>
                       <td>{v.conformant}</td>
                       <td>
                         {v.non_conformant > 0 ? (
@@ -849,16 +950,30 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                           </Button>
                         ) : v.non_conformant}
                       </td>
-                      <td>{v.no_data}</td>
+                      <td>
+                        {v.no_data > 0 && v.no_data_reasons && Object.keys(v.no_data_reasons).length > 0 ? (
+                          <span
+                            title={Object.entries(v.no_data_reasons)
+                              .map(([reason, count]) => `${reason}: ${count}`)
+                              .join("\n")}
+                            style={{ cursor: "help", borderBottom: "1px dotted #6c757d" }}
+                          >
+                            {v.no_data} ℹ️
+                          </span>
+                        ) : (
+                          v.no_data
+                        )}
+                      </td>
                     </tr>
                     {(expanded.has(v.variable_id) || expandedNonConformities.has(v.variable_id)) && (
                       <tr>
-                        <td colSpan={8} className="bg-light">
+                        <td colSpan={9} className="bg-light">
                           {expanded.has(v.variable_id) && (
                             <CepVariableSeriesPanel
                               series={seriesCache[v.variable_id] ?? null}
                               loading={seriesLoading.has(v.variable_id)}
                               error={seriesErrors[v.variable_id] ?? null}
+                              variable={v}
                             />
                           )}
                           {expandedNonConformities.has(v.variable_id) && (
@@ -904,9 +1019,22 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
       {/* Recorded metadata */}
       {metadata.recorded_total_limit_reached && (
         <Alert variant="warning" className="mb-4">
-          <strong>Limite agregado de Recorded atingido.</strong>
-          {metadata.recorded_tags_not_acquired.length > 0 && (
-            <div>Tags não adquiridas: {metadata.recorded_tags_not_acquired.join(", ")}</div>
+          <strong>Limite agregado de Recorded atingido ({metadata.recorded_total_point_limit?.toLocaleString("pt-BR")} pontos).</strong>
+          <div className="small text-muted mt-1">
+            Este limite se aplica apenas à exibição/exportação dos dados brutos Recorded. O cálculo de conformidade estatística utilizou 100% dos dados persistidos localmente.
+          </div>
+          {metadata.recorded_reading_tags_not_acquired && metadata.recorded_reading_tags_not_acquired.length > 0 && (
+            <div className="mt-1">
+              <strong>Tags de medição não exibidas na listagem bruta:</strong> {metadata.recorded_reading_tags_not_acquired.join(", ")}
+            </div>
+          )}
+          {metadata.recorded_auxiliary_tags_not_acquired && metadata.recorded_auxiliary_tags_not_acquired.length > 0 && (
+            <div className="mt-1">
+              <strong>Tags de limites não exibidas na listagem bruta:</strong> {metadata.recorded_auxiliary_tags_not_acquired.join(", ")}
+            </div>
+          )}
+          {(!metadata.recorded_reading_tags_not_acquired && metadata.recorded_tags_not_acquired.length > 0) && (
+            <div className="mt-1">Tags não adquiridas: {metadata.recorded_tags_not_acquired.join(", ")}</div>
           )}
         </Alert>
       )}

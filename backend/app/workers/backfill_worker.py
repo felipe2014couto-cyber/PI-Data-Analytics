@@ -35,6 +35,7 @@ from app.integrations.pi.manager import get_pi_data_provider
 from app.models.pi_tag import PiTag
 from app.models.postgres import PiBackfillJob, PiSample
 from app.services.coverage_service import CoverageService
+from app.services.cep_limit_history import needs_limit_seed, retain_boundary_seed
 
 logger = logging.getLogger("workers.backfill")
 BACKFILL_ROUNDS = (("R1", 7, 0), ("R2", 30, 7), ("R3", 90, 30), ("R4", 365, 90))
@@ -272,20 +273,26 @@ async def _fetch_recorded_direct(
     end: datetime,
     *,
     max_count: int | None = None,
+    include_seed: bool = False,
 ) -> tuple[list[Any], int]:
     """Fetch RecordedValues directly from the provider with NO open DB session.
 
     Returns (filtered_points_in_half_open, raw_count).
     Saturation is decided on the RAW count before semi-open filtering.
     """
-    response = await provider.get_recorded_values(web_id, start, end, max_count=max_count)
+    if include_seed:
+        response = await provider.get_recorded_values_boundary(
+            web_id, start, end, boundary_type="Outside", max_count=max_count,
+        )
+    else:
+        response = await provider.get_recorded_values(web_id, start, end, max_count=max_count)
     raw_points = list(response.values)
     raw_count = len(raw_points)
     filtered = [
         point for point in raw_points
         if start <= point.timestamp.astimezone(timezone.utc) < end
     ]
-    return filtered, raw_count
+    return (retain_boundary_seed(raw_points, start, end) if include_seed else filtered), raw_count
 
 
 async def backfill_tag_interval(
@@ -358,6 +365,7 @@ async def backfill_tag_interval(
                 if tag is None or not tag.active:
                     _fail_job(job_id, "Tag inexistente ou inativa.")
                     return False
+                include_seed = needs_limit_seed(db, tag)
                 tag_web_id = tag.pi_web_id
                 if not tag_web_id:
                     _fail_job(job_id, "Tag sem pi_web_id.")
@@ -372,7 +380,7 @@ async def backfill_tag_interval(
 
             try:
                 points, raw_count = await _fetch_recorded_direct(
-                    provider, tag_web_id, start, end, max_count=max_count,
+                    provider, tag_web_id, start, end, max_count=max_count, include_seed=include_seed,
                 )
             except PiIntegrationError as exc:
                 if exc.code == "PI_TIMEOUT" and end - start > minimum_window:

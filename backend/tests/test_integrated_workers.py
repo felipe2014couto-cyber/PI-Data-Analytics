@@ -338,7 +338,8 @@ def test_failure_mid_pagination_preserves_watermark():
         def get(self, model, key):
             if model.__name__ == "PiTag":
                 return SimpleNamespace(id=7, active=True, pi_web_id="W1",
-                                      lower_limit_tag_id=None, upper_limit_tag_id=None)
+                                      lower_limit_tag_id=None, upper_limit_tag_id=None,
+                                          tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST")
             return self.state
 
         def add(self, obj):
@@ -346,6 +347,9 @@ def test_failure_mid_pagination_preserves_watermark():
 
         def commit(self):
             pass
+
+        def scalar(self, statement):
+            return None
 
         def execute(self, *a, **k):
             r = MagicMock()
@@ -402,6 +406,9 @@ def test_recent_first_ingests_latest_minute():
 
         def commit(self):
             self._committed = True
+
+        def scalar(self, statement):
+            return None
 
         def execute(self, *a, **k):
             r = MagicMock()
@@ -462,7 +469,8 @@ def test_recent_first_called_in_loop():
         ctx.__enter__ = MagicMock(return_value=ctx)
         ctx.__exit__ = MagicMock(return_value=False)
         ctx.bind = None
-        tag_rows = [SimpleNamespace(id=1, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None)]
+        tag_rows = [SimpleNamespace(id=1, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None,
+                                          tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST")]
         ctx.execute.return_value.scalars.return_value.all.return_value = tag_rows
         return ctx
 
@@ -548,7 +556,8 @@ def test_stuck_tag_does_not_block_others():
         ctx.__enter__ = MagicMock(return_value=ctx)
         ctx.__exit__ = MagicMock(return_value=False)
         ctx.bind = None
-        tag_rows = [SimpleNamespace(id=tid, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None)
+        tag_rows = [SimpleNamespace(id=tid, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None,
+                                          tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST")
                     for tid in (1, 2)]
         ctx.execute.return_value.scalars.return_value.all.return_value = tag_rows
         return ctx
@@ -609,7 +618,8 @@ def test_timeout_preserves_watermark():
         ctx.__enter__ = MagicMock(return_value=ctx)
         ctx.__exit__ = MagicMock(return_value=False)
         ctx.bind = None
-        tags = [SimpleNamespace(id=t, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None)
+        tags = [SimpleNamespace(id=t, active=True, lower_limit_tag_id=None, upper_limit_tag_id=None,
+                                          tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST")
                 for t in (1, 2)]
         ctx.execute.return_value.scalars.return_value.all.return_value = tags
         return ctx
@@ -814,7 +824,8 @@ def test_no_session_during_http():
         def get(self, model, key):
             if model.__name__ == "PiTag":
                 return SimpleNamespace(id=7, active=True, pi_web_id="W1",
-                                      lower_limit_tag_id=None, upper_limit_tag_id=None)
+                                      lower_limit_tag_id=None, upper_limit_tag_id=None,
+                                          tag_kind="PRIMARY", pi_server="PI", pi_tag_name="TEST")
             return self._state
 
         def add(self, obj):
@@ -822,6 +833,9 @@ def test_no_session_during_http():
 
         def commit(self):
             pass
+
+        def scalar(self, statement):
+            return None
 
         def execute(self, *a, **k):
             r = MagicMock()

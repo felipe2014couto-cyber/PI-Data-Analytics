@@ -35,6 +35,7 @@ from app.integrations.pi.manager import get_pi_data_provider
 from app.models.pi_tag import PiTag
 from app.models.postgres import PiIngestionState, PiSample
 from app.services.coverage_service import CoverageService
+from app.services.cep_limit_history import needs_limit_seed, retain_boundary_seed
 
 logger = logging.getLogger("workers.ingestion")
 LOCK_KEY = 2147483001
@@ -202,17 +203,22 @@ def _state_timestamps(
     return end, last_source
 
 
-async def _fetch_page(provider: Any, web_id: str, start: datetime, end: datetime, *, max_count: int) -> RecordedPage:
+async def _fetch_page(provider: Any, web_id: str, start: datetime, end: datetime, *, max_count: int, include_seed: bool = False) -> RecordedPage:
     """One RecordedValues call: saturation is decided on the RAW response,
     before filtering points to the semi-open [start, end)."""
-    response = await provider.get_recorded_values(web_id, start, end, max_count=max_count)
+    if include_seed:
+        response = await provider.get_recorded_values_boundary(
+            web_id, start, end, boundary_type="Outside", max_count=max_count,
+        )
+    else:
+        response = await provider.get_recorded_values(web_id, start, end, max_count=max_count)
     points = list(response.values)
     saturated = len(points) >= max_count
     filtered = [
         point for point in points
         if start <= point.timestamp.astimezone(timezone.utc) < end
     ]
-    return RecordedPage(raw_count=len(points), points_in_half_open=filtered, saturated=saturated)
+    return RecordedPage(raw_count=len(points), points_in_half_open=retain_boundary_seed(points, start, end) if include_seed else filtered, saturated=saturated)
 
 
 async def _fetch_complete_interval(
@@ -225,6 +231,7 @@ async def _fetch_complete_interval(
     stats: FetchStats,
     page_budget: int,
     depth: int = 0,
+    include_seed: bool = False,
 ) -> list[Any]:
     """Fetch a full semi-open interval, splitting saturated pages.
 
@@ -240,7 +247,7 @@ async def _fetch_complete_interval(
     if stats.pages > page_budget:
         stats.stop_reason = "page_budget"
         raise BudgetExhaustedError("orcamento de paginas excedido para o intervalo")
-    page = await _fetch_page(provider, web_id, start, end, max_count=max_count)
+    page = await _fetch_page(provider, web_id, start, end, max_count=max_count, include_seed=include_seed)
     stats.raw_events += page.raw_count
     if not page.saturated:
         stats._accept(page.points_in_half_open)
@@ -256,7 +263,7 @@ async def _fetch_complete_interval(
     midpoint = start + duration / 2
     left = await _fetch_complete_interval(
         provider, web_id, start, midpoint, max_count=max_count,
-        stats=stats, page_budget=page_budget, depth=depth + 1,
+        stats=stats, page_budget=page_budget, depth=depth + 1, include_seed=include_seed,
     )
     right = await _fetch_complete_interval(
         provider, web_id, midpoint, end, max_count=max_count,
@@ -315,6 +322,7 @@ async def _ingest_tag(
         tag = db.get(PiTag, tag_id)
         if tag is None or not tag.active:
             return 0, 0
+        include_seed = needs_limit_seed(db, tag)
         web_id = tag.pi_web_id
         if source_mode not in (None, "RECORDED"):
             logger.warning("ingestion_unsupported_mode tag_id=%s mode=%s", tag_id, source_mode)
@@ -356,6 +364,7 @@ async def _ingest_tag(
                     max_count=settings.ingestion_recorded_max_points,
                     stats=stats,
                     page_budget=settings.ingestion_tag_request_budget,
+                    include_seed=include_seed,
                 )
             except BudgetExhaustedError:
                 outcome = BUDGET_EXHAUSTED

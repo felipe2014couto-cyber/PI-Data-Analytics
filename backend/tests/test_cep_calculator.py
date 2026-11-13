@@ -774,3 +774,109 @@ class TestDetectOutOfLimitPeriods:
         periods = detect_out_of_limit_periods(points)
         assert len(periods) == 3
         assert periods[0].start_time < periods[1].start_time < periods[2].start_time
+
+
+# ---------------------------------------------------------------------------
+# As-Of / LOCF temporal matching and coverage statistics
+# ---------------------------------------------------------------------------
+
+class TestAsOfTemporalMatching:
+    def test_asynchronous_limit_timestamps_match_most_recent_preceding(self):
+        """As-Of / LOCF rule: each reading picks the most recent limit sample with timestamp <= reading.timestamp."""
+        readings = [
+            CepSample(_ts(10, 5), 15.0, _good()),
+            CepSample(_ts(10, 15), 15.0, _good()),
+            CepSample(_ts(10, 25), 15.0, _good()),
+        ]
+        # Lower limit changes from 10.0 at 10:00 to 16.0 at 10:20
+        lower = [
+            CepSample(_ts(10, 0), 10.0, _good()),
+            CepSample(_ts(10, 20), 16.0, _good()),
+        ]
+        # Upper limit changes from 20.0 at 09:50 to 14.0 at 10:10
+        upper = [
+            CepSample(_ts(9, 50), 20.0, _good()),
+            CepSample(_ts(10, 10), 14.0, _good()),
+        ]
+
+        points, summary = calculate_compliance(readings, lower, upper)
+        assert len(points) == 3
+
+        # At 10:05: lower=10.0 (from 10:00), upper=20.0 (from 09:50), value=15.0 -> CONFORME
+        p0 = points[0]
+        assert p0.lower_effective == 10.0
+        assert p0.upper_effective == 20.0
+        assert p0.status == CepStatus.CONFORME
+
+        # At 10:15: lower=10.0 (from 10:00), upper=14.0 (from 10:10), value=15.0 -> FORA_DO_LIMITE_SUPERIOR
+        p1 = points[1]
+        assert p1.lower_effective == 10.0
+        assert p1.upper_effective == 14.0
+        assert p1.status == CepStatus.FORA_DO_LIMITE_SUPERIOR
+
+        # At 10:25: lower=16.0 (from 10:20), upper=14.0 (from 10:10) -> lower > upper => SEM_DADOS (inverted)
+        p2 = points[2]
+        assert p2.lower_effective == 16.0
+        assert p2.upper_effective == 14.0
+        assert p2.status == CepStatus.SEM_DADOS
+        assert "lower limit > upper limit" in p2.sem_dados_reason
+
+        assert summary.total_classifiable == 2
+        assert summary.no_data == 1
+        assert summary.conformant == 1
+        assert summary.non_conformant_above == 1
+        assert summary.conformity_pct == 50.0
+
+    def test_reading_before_first_limit_sample_is_sem_dados(self):
+        """If a reading occurs before the very first limit event, it cannot be evaluated."""
+        readings = [
+            CepSample(_ts(10, 0), 15.0, _good()),
+            CepSample(_ts(10, 10), 15.0, _good()),
+        ]
+        lower = [CepSample(_ts(10, 5), 10.0, _good())]
+        upper = [CepSample(_ts(10, 0), 20.0, _good())]
+
+        points, summary = calculate_compliance(readings, lower, upper)
+        assert points[0].status == CepStatus.SEM_DADOS
+        assert "lower limit unavailable" in points[0].sem_dados_reason
+        assert points[1].status == CepStatus.CONFORME
+
+        assert summary.total_classifiable == 1
+        assert summary.no_data == 1
+        assert summary.conformity_pct == 100.0
+
+    def test_exact_boundary_equality_is_conforme(self):
+        """Value exactly equal to lower or upper limit is conformant."""
+        readings = [
+            CepSample(_ts(10, 0), 10.0, _good()),
+            CepSample(_ts(10, 5), 20.0, _good()),
+        ]
+        lower = [CepSample(_ts(10, 0), 10.0, _good())]
+        upper = [CepSample(_ts(10, 0), 20.0, _good())]
+
+        points, summary = calculate_compliance(readings, lower, upper)
+        assert points[0].status == CepStatus.CONFORME
+        assert points[1].status == CepStatus.CONFORME
+        assert summary.conformity_pct == 100.0
+
+    def test_machine_stopped_on_limit_preserves_sem_dados_reason(self):
+        """When limit value is -999 (machine stopped) or has bad quality, reading is classified SEM_DADOS."""
+        readings = [
+            CepSample(_ts(10, 0), 15.0, _good()),
+            CepSample(_ts(10, 5), 15.0, _good()),
+        ]
+        lower = [
+            CepSample(_ts(9, 50), -999.0, _good()),
+            CepSample(_ts(10, 2), 10.0, _bad_good_false()),
+        ]
+        upper = [CepSample(_ts(9, 50), 20.0, _good())]
+
+        points, summary = calculate_compliance(readings, lower, upper)
+        assert points[0].status == CepStatus.SEM_DADOS
+        assert "value is -999" in points[0].sem_dados_reason
+        assert points[1].status == CepStatus.SEM_DADOS
+        assert "Good=False" in points[1].sem_dados_reason
+        assert summary.total_classifiable == 0
+        assert summary.no_data == 2
+        assert summary.conformity_pct is None
+

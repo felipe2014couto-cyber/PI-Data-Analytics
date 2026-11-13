@@ -148,19 +148,42 @@ def _load_and_materialize(
         variable_dependencies = dependencies_by_variable.get(cv.id, {})
         lower_dependency = variable_dependencies.get("LOWER_LIMIT")
         upper_dependency = variable_dependencies.get("UPPER_LIMIT")
-        has_grouped_limits = bool(reading_tag.lower_limit_tag and reading_tag.upper_limit_tag)
-        lower_limit_tag_id = (
-            lower_dependency.tag_id
-            if lower_dependency is not None and lower_dependency.tag_id is not None
-            else grouped_limit_id(reading_tag.id, "lower")
-            if has_grouped_limits else cv.lower_limit_tag_id
-        )
-        upper_limit_tag_id = (
-            upper_dependency.tag_id
-            if upper_dependency is not None and upper_dependency.tag_id is not None
-            else grouped_limit_id(reading_tag.id, "upper")
-            if has_grouped_limits else cv.upper_limit_tag_id
-        )
+
+        def resolve_limit_info(role: str) -> tuple[int | None, str]:
+            # The current registration takes precedence over cached IDs and
+            # reconciled dependencies, which may refer to an older limit.
+            tag_name = reading_tag.lower_limit_tag if role == "lower" else reading_tag.upper_limit_tag
+            if tag_name and tag_name.strip():
+                clean_name = tag_name.strip()
+                named_tag = db.scalar(select(PiTag).where(
+                    PiTag.pi_server == reading_tag.pi_server,
+                    PiTag.pi_tag_name == clean_name,
+                ))
+                if named_tag is not None:
+                    return named_tag.id, named_tag.pi_tag_name
+                return grouped_limit_id(reading_tag.id, role), clean_name
+
+            dependency = lower_dependency if role == "lower" else upper_dependency
+            if dependency is not None and dependency.status == "RESOLVED" and dependency.tag_id:
+                dep_tag = db.get(PiTag, dependency.tag_id)
+                if dep_tag is not None:
+                    return dep_tag.id, dep_tag.pi_tag_name
+
+            direct_id = reading_tag.lower_limit_tag_id if role == "lower" else reading_tag.upper_limit_tag_id
+            if direct_id:
+                direct_tag = db.get(PiTag, direct_id)
+                if direct_tag is not None:
+                    return direct_tag.id, direct_tag.pi_tag_name
+
+            explicit_cv_tag = cv.lower_limit_tag if role == "lower" else cv.upper_limit_tag
+            if explicit_cv_tag is not None:
+                return explicit_cv_tag.id, explicit_cv_tag.pi_tag_name
+
+            fallback_id = cv.lower_limit_tag_id if role == "lower" else cv.upper_limit_tag_id
+            return fallback_id, ""
+
+        lower_limit_tag_id, lower_name = resolve_limit_info("lower")
+        upper_limit_tag_id, upper_name = resolve_limit_info("upper")
 
         variables.append(MaterializedVariable(
             id=cv.id, code=cv.code, name=cv.name,
@@ -179,25 +202,14 @@ def _load_and_materialize(
             pi_web_id=reading_tag.pi_web_id,
         ), cv.id)
 
-        if has_grouped_limits:
-            for dependency, fallback_id, name in (
-                (lower_dependency, lower_limit_tag_id, reading_tag.lower_limit_tag),
-                (upper_dependency, upper_limit_tag_id, reading_tag.upper_limit_tag),
-            ):
-                dependency_tag = db.get(PiTag, dependency.tag_id) if dependency is not None and dependency.tag_id else None
+        for limit_id, name in ((lower_limit_tag_id, lower_name), (upper_limit_tag_id, upper_name)):
+            if limit_id is not None:
+                db_tag = db.get(PiTag, limit_id) if limit_id > 0 else None
                 register_tag(MaterializedTag(
-                    id=dependency_tag.id if dependency_tag else fallback_id,
-                    pi_tag_name=dependency_tag.pi_tag_name if dependency_tag else name,
-                    pi_server=dependency_tag.pi_server if dependency_tag else reading_tag.pi_server,
-                    pi_web_id=dependency_tag.pi_web_id if dependency_tag else None,
-                ), cv.id)
-        else:
-            for limit_tag in [cv.lower_limit_tag, cv.upper_limit_tag]:
-                register_tag(MaterializedTag(
-                    id=limit_tag.id,
-                    pi_tag_name=limit_tag.pi_tag_name,
-                    pi_server=limit_tag.pi_server,
-                    pi_web_id=limit_tag.pi_web_id,
+                    id=db_tag.id if db_tag else limit_id,
+                    pi_tag_name=db_tag.pi_tag_name if db_tag else name,
+                    pi_server=db_tag.pi_server if db_tag else reading_tag.pi_server,
+                    pi_web_id=db_tag.pi_web_id if db_tag else None,
                 ), cv.id)
 
         if cv.target_tag is not None:

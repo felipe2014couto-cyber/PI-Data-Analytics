@@ -341,7 +341,7 @@ class TestGetAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         resp = client.get(f"/api/cep/analyze/{qid}")
         assert resp.status_code == 200
@@ -374,7 +374,7 @@ class TestGetAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        entry = asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        entry = asyncio.run(store.register(qid, req))
 
         # Force expired terminal
         now = datetime.now(UTC)
@@ -390,8 +390,8 @@ class TestGetAnalysis:
             variables=[],
             metadata=CepAnalysisMetadata(),
         )
-        asyncio.get_event_loop().run_until_complete(store.set_result(qid, result, "completed"))
-        entry = asyncio.get_event_loop().run_until_complete(store.get(qid))
+        asyncio.run(store.set_result(qid, result, "completed"))
+        entry = asyncio.run(store.get(qid))
         entry.terminal_at = time.monotonic() - settings.pi_cep_result_ttl_seconds - 1
 
         resp = client.get(f"/api/cep/analyze/{qid}")
@@ -415,7 +415,7 @@ class TestGetAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         now = datetime.now(UTC)
         result = CepAnalysisResult(
@@ -430,7 +430,7 @@ class TestGetAnalysis:
             variables=[],
             metadata=CepAnalysisMetadata(),
         )
-        asyncio.get_event_loop().run_until_complete(store.set_result(qid, result, "completed"))
+        asyncio.run(store.set_result(qid, result, "completed"))
 
         resp = client.get(f"/api/cep/analyze/{qid}")
         assert resp.status_code == 200
@@ -456,7 +456,7 @@ class TestGetAnalysis:
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
             include_recorded=False,
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         now = datetime.now(UTC)
         result = CepAnalysisResult(
@@ -471,7 +471,7 @@ class TestGetAnalysis:
             variables=[],
             metadata=CepAnalysisMetadata(),
         )
-        asyncio.get_event_loop().run_until_complete(store.set_result(qid, result, "completed"))
+        asyncio.run(store.set_result(qid, result, "completed"))
 
         resp = client.get(f"/api/cep/analyze/{qid}")
         assert resp.status_code == 200
@@ -497,7 +497,7 @@ class TestGetAnalysis:
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
             include_recorded=True,
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         now = datetime.now(UTC)
         result = CepAnalysisResult(
@@ -513,7 +513,7 @@ class TestGetAnalysis:
             recorded_series=[],
             metadata=CepAnalysisMetadata(),
         )
-        asyncio.get_event_loop().run_until_complete(store.set_result(qid, result, "completed"))
+        asyncio.run(store.set_result(qid, result, "completed"))
 
         resp = client.get(f"/api/cep/analyze/{qid}")
         assert resp.status_code == 200
@@ -532,8 +532,8 @@ class TestGetAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
-        asyncio.get_event_loop().run_until_complete(store.set_cancelled(qid))
+        asyncio.run(store.register(qid, req))
+        asyncio.run(store.set_cancelled(qid))
 
         resp = client.get(f"/api/cep/analyze/{qid}")
         assert resp.status_code == 200
@@ -561,7 +561,7 @@ class TestCancelAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         resp = client.post(f"/api/cep/analyze/{qid}/cancel")
         assert resp.status_code == 200
@@ -580,8 +580,8 @@ class TestCancelAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
-        asyncio.get_event_loop().run_until_complete(store.set_cancelled(qid))
+        asyncio.run(store.register(qid, req))
+        asyncio.run(store.set_cancelled(qid))
 
         resp = client.post(f"/api/cep/analyze/{qid}/cancel")
         assert resp.status_code == 200
@@ -606,7 +606,7 @@ class TestCancelAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         now = datetime.now(UTC)
         result = CepAnalysisResult(
@@ -621,7 +621,7 @@ class TestCancelAnalysis:
             variables=[],
             metadata=CepAnalysisMetadata(),
         )
-        asyncio.get_event_loop().run_until_complete(store.set_result(qid, result, "completed"))
+        asyncio.run(store.set_result(qid, result, "completed"))
 
         resp = client.post(f"/api/cep/analyze/{qid}/cancel")
         assert resp.status_code == 409
@@ -644,7 +644,7 @@ class TestCancelAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         now = datetime.now(UTC)
         result = CepAnalysisResult(
@@ -659,7 +659,7 @@ class TestCancelAnalysis:
             variables=[],
             metadata=CepAnalysisMetadata(),
         )
-        asyncio.get_event_loop().run_until_complete(store.set_result(qid, result, "failed"))
+        asyncio.run(store.set_result(qid, result, "failed"))
 
         resp = client.post(f"/api/cep/analyze/{qid}/cancel")
         assert resp.status_code == 409
@@ -690,7 +690,7 @@ class TestCancelAnalysis:
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             end_time=datetime(2026, 1, 2, tzinfo=UTC),
         )
-        asyncio.get_event_loop().run_until_complete(store.register(qid, req))
+        asyncio.run(store.register(qid, req))
 
         now = datetime.now(UTC)
         result = CepAnalysisResult(
@@ -705,8 +705,8 @@ class TestCancelAnalysis:
             variables=[],
             metadata=CepAnalysisMetadata(),
         )
-        asyncio.get_event_loop().run_until_complete(store.set_result(qid, result, "completed"))
-        entry = asyncio.get_event_loop().run_until_complete(store.get(qid))
+        asyncio.run(store.set_result(qid, result, "completed"))
+        entry = asyncio.run(store.get(qid))
         entry.terminal_at = time.monotonic() - settings.pi_cep_result_ttl_seconds - 1
 
         resp = client.post(f"/api/cep/analyze/{qid}/cancel")

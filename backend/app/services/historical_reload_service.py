@@ -49,7 +49,21 @@ class HistoricalReloadService:
             tag = self.db.get(PiTag, payload.tag_id)
             if tag is None or not tag.active:
                 raise NotFoundError("Tag ativa não encontrada.", details={"tag_id": payload.tag_id})
-            return [tag]
+            result_tags = [tag]
+            for limit_id in (tag.lower_limit_tag_id, tag.upper_limit_tag_id):
+                if limit_id:
+                    limit_tag = self.db.get(PiTag, limit_id)
+                    if limit_tag is not None and limit_tag.active and limit_tag not in result_tags:
+                        result_tags.append(limit_tag)
+            # Older catalogs can have names populated without foreign keys.
+            # Resolve those names too so reloading a PV also loads its limits.
+            names = [name.strip() for name in (tag.lower_limit_tag, tag.upper_limit_tag) if name and name.strip()]
+            result_tags.extend(self.db.scalars(select(PiTag).where(
+                PiTag.pi_server == tag.pi_server,
+                PiTag.pi_tag_name.in_(names),
+                PiTag.active.is_(True),
+            )).all())
+            return list({item.id: item for item in result_tags}.values())
         if payload.section_id:
             section = self.db.get(Section, payload.section_id)
             if section is None or not section.active:

@@ -1,6 +1,7 @@
 """PiTag business rules."""
 from typing import List, Optional
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
@@ -144,6 +145,7 @@ class PiTagService:
             validation_message=None,
             validated_at=None,
         )
+        self._resolve_limit_tag_ids(item)
         self.repo.add(item)
         self.db.commit()
         self.db.refresh(item)
@@ -193,6 +195,7 @@ class PiTagService:
             item.lower_limit_tag = payload.lower_limit_tag
         if "upper_limit_tag" in payload.model_fields_set:
             item.upper_limit_tag = payload.upper_limit_tag
+        self._resolve_limit_tag_ids(item)
         if payload.display_name is not None:
             item.display_name = payload.display_name
         if payload.description is not None:
@@ -307,3 +310,94 @@ class PiTagService:
             .all()
         )
         return [row[0] for row in rows if row[0] is not None]
+
+    def _resolve_limit_tag_ids(self, item: PiTag) -> None:
+        """Resolve string limit tag names to PiTag IDs and ensure limits are active."""
+        if item.lower_limit_tag and item.lower_limit_tag.strip():
+            lo = self.db.execute(
+                select(PiTag).where(
+                    PiTag.pi_server == item.pi_server,
+                    PiTag.pi_tag_name == item.lower_limit_tag.strip(),
+                )
+            ).scalars().first()
+            item.lower_limit_tag_id = lo.id if lo is not None else None
+            if lo is not None:
+                if not lo.active:
+                    lo.active = True
+        else:
+            item.lower_limit_tag_id = None
+
+        if item.upper_limit_tag and item.upper_limit_tag.strip():
+            up = self.db.execute(
+                select(PiTag).where(
+                    PiTag.pi_server == item.pi_server,
+                    PiTag.pi_tag_name == item.upper_limit_tag.strip(),
+                )
+            ).scalars().first()
+            item.upper_limit_tag_id = up.id if up is not None else None
+            if up is not None:
+                if not up.active:
+                    up.active = True
+        else:
+            item.upper_limit_tag_id = None
+
+        # Synchronize associated CepVariables and dependencies if present
+        if item.id is not None:
+            from app.models.cep_variable import CepVariable
+            from app.models.cep_variable_tag_dependency import CepVariableTagDependency
+
+            vars_to_sync = list(self.db.scalars(
+                select(CepVariable).where(CepVariable.reading_tag_id == item.id)
+            ).all())
+            for cv in vars_to_sync:
+                if item.lower_limit_tag_id is not None:
+                    cv.lower_limit_tag_id = item.lower_limit_tag_id
+                if item.upper_limit_tag_id is not None:
+                    cv.upper_limit_tag_id = item.upper_limit_tag_id
+
+                for dep_type, limit_id, limit_name in [
+                    ("LOWER_LIMIT", item.lower_limit_tag_id, item.lower_limit_tag),
+                    ("UPPER_LIMIT", item.upper_limit_tag_id, item.upper_limit_tag),
+                ]:
+                    if limit_id is not None:
+                        dep = self.db.scalar(
+                            select(CepVariableTagDependency).where(
+                                CepVariableTagDependency.variable_id == cv.id,
+                                CepVariableTagDependency.dependency_type == dep_type,
+                            )
+                        )
+                        if dep is None:
+                            dep = CepVariableTagDependency(
+                                variable_id=cv.id,
+                                dependency_type=dep_type,
+                                tag_id=limit_id,
+                                source_reference=limit_name or "",
+                                status="RESOLVED",
+                            )
+                            self.db.add(dep)
+                        else:
+                            dep.tag_id = limit_id
+                            dep.source_reference = limit_name or dep.source_reference
+                            dep.status = "RESOLVED"
+
+        # If this tag is referenced by other tags as a limit, link them
+        if item.id is not None and item.pi_tag_name:
+            referencing_lower = list(self.db.scalars(
+                select(PiTag).where(
+                    PiTag.pi_server == item.pi_server,
+                    PiTag.lower_limit_tag == item.pi_tag_name,
+                    PiTag.lower_limit_tag_id.is_(None),
+                )
+            ).all())
+            for ref_tag in referencing_lower:
+                ref_tag.lower_limit_tag_id = item.id
+
+            referencing_upper = list(self.db.scalars(
+                select(PiTag).where(
+                    PiTag.pi_server == item.pi_server,
+                    PiTag.upper_limit_tag == item.pi_tag_name,
+                    PiTag.upper_limit_tag_id.is_(None),
+                )
+            ).all())
+            for ref_tag in referencing_upper:
+                ref_tag.upper_limit_tag_id = item.id

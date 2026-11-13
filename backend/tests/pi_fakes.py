@@ -92,6 +92,27 @@ class FakePiDataProvider(PiDataProvider):
         values = self._recorded.get(web_id, [])
         return PiRecordedValues(web_id=web_id, values=list(values))
 
+    async def get_recorded_values_boundary(
+        self,
+        web_id: str,
+        start_time: datetime,
+        end_time: datetime,
+        *,
+        boundary_type: str,
+        max_count: Optional[int] = None,
+    ) -> PiRecordedValues:
+        self.recorded_calls.append((web_id, start_time, end_time, boundary_type, max_count))
+        exc = self._resolve_raise(self._raise_on_recorded, web_id)
+        if exc is not None:
+            raise exc
+        all_values = list(self._recorded.get(web_id, []))
+        if boundary_type == "Outside":
+            prior = [p for p in all_values if p.timestamp < start_time]
+            inside = [p for p in all_values if start_time <= p.timestamp < end_time]
+            seed = [max(prior, key=lambda p: p.timestamp)] if prior else []
+            return PiRecordedValues(web_id=web_id, values=seed + inside)
+        return PiRecordedValues(web_id=web_id, values=all_values)
+
 
 def make_value(
     timestamp: str,

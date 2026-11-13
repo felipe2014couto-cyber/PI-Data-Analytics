@@ -87,10 +87,21 @@ class CepAnalysisService:
             web_ids, acquisition_diagnostics = await self._resolve_web_ids(unique_tags)
             await store.set_progress(query_id, 0, completed_work_units=1)
 
-            # 5. Fetch actual RECORDED events; no time grid or synthetic values.
+            reading_tag_ids = {var.reading_tag_id for var in materialized_data.variables}
+            limit_and_target_ids = set()
+            for var in materialized_data.variables:
+                if var.lower_limit_tag_id:
+                    limit_and_target_ids.add(var.lower_limit_tag_id)
+                if var.upper_limit_tag_id:
+                    limit_and_target_ids.add(var.upper_limit_tag_id)
+                if var.target_tag_id:
+                    limit_and_target_ids.add(var.target_tag_id)
+
+            # 5. Fetch actual RECORDED events; limits include Outside seed boundary.
             recorded_data, recorded_diagnostics = await self._fetch_recorded_for_analysis(
                 web_ids, materialized_data.request.start_time,
                 materialized_data.request.end_time,
+                limit_tag_ids=limit_and_target_ids,
             )
             acquisition_diagnostics.extend(recorded_diagnostics)
             await store.set_progress(query_id, 0, completed_work_units=2)
@@ -98,9 +109,11 @@ class CepAnalysisService:
             # 6. Calculate compliance for each variable
             variable_results = []
             non_conforming_points: dict[int, list[CepNonConformingPoint]] = {}
-            # Exclude machine-stopped events from the CEP population, while
-            # retaining the original RECORDED timestamps for chart output.
-            calculation_data = self._exclude_machine_stopped(recorded_data)
+            calculated_points_by_var: dict[int, list[CepCalculatedPoint]] = {}
+            # Exclude machine-stopped events from the reading population, while
+            # retaining limit points and the original RECORDED timestamps for chart output.
+            calculation_data = self._exclude_machine_stopped(recorded_data, reading_tag_ids)
+            tag_names = {tag.id: tag.pi_tag_name for tag in materialized_data.unique_tags}
             for var in materialized_data.variables:
                 # The calculator is deliberately pure and bounded by the CEP
                 # request limits.  Keep it on the event loop instead of using
@@ -108,11 +121,16 @@ class CepAnalysisService:
                 # depend on executor lifecycle/reuse for a multi-variable
                 # analysis, and this avoids a stalled second variable when
                 # the host executor is unavailable.
-                result, occurrences = self._calculate_variable_compliance(
-                    var, calculation_data, tag_variable_map,
+                result, occurrences, calc_points = self._calculate_variable_compliance(
+                    var,
+                    calculation_data,
+                    tag_variable_map,
+                    tag_names=tag_names,
+                    start_time=materialized_data.request.start_time,
                 )
                 variable_results.append(result)
                 non_conforming_points[var.id] = occurrences
+                calculated_points_by_var[var.id] = calc_points
                 await store.set_progress(
                     query_id,
                     len(variable_results),
@@ -129,6 +147,7 @@ class CepAnalysisService:
                 recorded_series, recorded_metadata = await self._fetch_recorded(
                     unique_tags, materialized_data.request.start_time,
                     materialized_data.request.end_time, tag_variable_map, web_ids,
+                    reading_tag_ids=reading_tag_ids,
                 )
                 await store.set_progress(
                     query_id,
@@ -148,6 +167,7 @@ class CepAnalysisService:
                 materialized_data.unique_tags,
                 recorded_data,
                 non_conforming_points,
+                calculated_points_by_var,
             )
 
             # 9. Transition to terminal state
@@ -241,37 +261,73 @@ class CepAnalysisService:
         web_ids: dict[int, str],
         start_time: datetime,
         end_time: datetime,
+        limit_tag_ids: set[int] | None = None,
     ) -> tuple[dict[str, list[PiValue]], list[CepDiagnostic]]:
-        """Fetch RECORDED events in the exact requested time range."""
+        """Fetch RECORDED events. Limits and targets include Outside seed boundary."""
         if not web_ids:
             return {}, []
 
-        try:
-            responses = await self._provider.get_recorded_values_batch(
-                web_ids=list(web_ids.values()),
-                start_time=start_time,
-                end_time=end_time,
-            )
-        except PiIntegrationError as exc:
-            logger.warning("RECORDED batch fetch failed: %s", exc)
-            return {}, [
-                CepDiagnostic(
-                    tag_id=tag_id,
-                    tag_name="",
-                    variable_ids=[],
-                    error_code="PI_RECORDED_FAILED",
-                    message="Falha ao adquirir eventos RECORDED no PI Web API.",
-                )
-                for tag_id in web_ids
-            ]
+        limit_tag_ids = limit_tag_ids or set()
+        reading_web_ids = [web_id for tag_id, web_id in web_ids.items() if tag_id not in limit_tag_ids]
+        limit_web_ids = [web_id for tag_id, web_id in web_ids.items() if tag_id in limit_tag_ids]
 
         tag_ids_by_web_id: dict[str, list[int]] = {}
         for tag_id, web_id in web_ids.items():
             tag_ids_by_web_id.setdefault(web_id, []).append(tag_id)
         mapped: dict[str, list[PiValue]] = {str(tag_id): [] for tag_id in web_ids}
-        for response in responses:
-            for tag_id in tag_ids_by_web_id.get(response.web_id, []):
-                mapped[str(tag_id)] = response.values
+
+        # 1. Fetch reading tags with standard batch (Inside window)
+        if reading_web_ids:
+            try:
+                responses = await self._provider.get_recorded_values_batch(
+                    web_ids=list(set(reading_web_ids)),
+                    start_time=start_time,
+                    end_time=end_time,
+                )
+                for response in responses:
+                    for tag_id in tag_ids_by_web_id.get(response.web_id, []):
+                        if tag_id not in limit_tag_ids:
+                            mapped[str(tag_id)] = response.values
+            except PiIntegrationError as exc:
+                logger.warning("RECORDED batch fetch failed: %s", exc)
+                return {}, [
+                    CepDiagnostic(
+                        tag_id=tag_id,
+                        tag_name="",
+                        variable_ids=[],
+                        error_code="PI_RECORDED_FAILED",
+                        message="Falha ao adquirir eventos RECORDED no PI Web API.",
+                    )
+                    for tag_id in web_ids
+                ]
+
+        # 2. Fetch limit and target tags with Outside boundary (acquires active seed before start_time)
+        if limit_web_ids:
+            for l_web_id in set(limit_web_ids):
+                try:
+                    resp = await self._provider.get_recorded_values_boundary(
+                        web_id=l_web_id,
+                        start_time=start_time,
+                        end_time=end_time,
+                        boundary_type="Outside",
+                    )
+                    for tag_id in tag_ids_by_web_id.get(l_web_id, []):
+                        if tag_id in limit_tag_ids:
+                            mapped[str(tag_id)] = resp.values
+                except (NotImplementedError, AttributeError):
+                    try:
+                        resp = await self._provider.get_recorded_values(
+                            web_id=l_web_id,
+                            start_time=start_time,
+                            end_time=end_time,
+                        )
+                        for tag_id in tag_ids_by_web_id.get(l_web_id, []):
+                            if tag_id in limit_tag_ids:
+                                mapped[str(tag_id)] = resp.values
+                    except Exception as exc:
+                        logger.warning("Fallback limit fetch failed for %s: %s", l_web_id, exc)
+                except Exception as exc:
+                    logger.warning("Limit boundary fetch failed for %s: %s", l_web_id, exc)
 
         diagnostics: list[CepDiagnostic] = []
         for tag_id_text, values in mapped.items():
@@ -286,11 +342,24 @@ class CepAnalysisService:
         return mapped, diagnostics
 
     def _exclude_machine_stopped(
-        self, recorded_data: dict[str, list[PiValue]]
+        self,
+        recorded_data: dict[str, list[PiValue]],
+        reading_tag_ids: set[int] | None = None,
     ) -> dict[str, list[PiValue]]:
-        """Remove -999 samples before any CEP calculation or imputation."""
+        """Remove -999 samples from reading tags before calculation.
+
+        Limit tags retain their samples (including -999) so quality validation
+        detects periods without active limits as SEM_DADOS rather than falling
+        back to stale historical limits.
+        """
         return {
-            tag_id: [point for point in points if not self._is_machine_stopped(point)]
+            tag_id: [
+                point for point in points
+                if not (
+                    (reading_tag_ids is None or (tag_id.isdigit() and int(tag_id) in reading_tag_ids))
+                    and self._is_machine_stopped(point)
+                )
+            ]
             for tag_id, points in recorded_data.items()
         }
 
@@ -311,27 +380,48 @@ class CepAnalysisService:
         end_time: datetime,
         tag_variable_map: dict[int, list[int]],
         web_ids: dict[int, str],
+        reading_tag_ids: set[int] | None = None,
     ) -> tuple[list[CepRecordedSeries], dict[str, object]]:
         """Fetch Recorded data respecting individual and aggregate limits."""
         individual_limit = settings.pi_cep_recorded_max_points_per_tag
         aggregate_limit = settings.pi_cep_recorded_max_total_points
 
-        sorted_tags = sorted(unique_tags, key=lambda t: t.pi_tag_name)
+        reading_ids = reading_tag_ids or set()
+        reading_tags = sorted(
+            [t for t in unique_tags if t.id in reading_ids],
+            key=lambda t: t.pi_tag_name,
+        )
+        auxiliary_tags = sorted(
+            [t for t in unique_tags if t.id not in reading_ids],
+            key=lambda t: t.pi_tag_name,
+        )
+        sorted_tags = reading_tags + auxiliary_tags
         remaining_aggregate = aggregate_limit
 
         recorded_series: list[CepRecordedSeries] = []
         not_acquired: list[str] = []
+        reading_not_acquired: list[str] = []
+        auxiliary_not_acquired: list[str] = []
         total_returned = 0
         any_aggregate_truncation = False
 
         for tag in sorted_tags:
+            is_reading = tag.id in reading_ids
             if remaining_aggregate <= 0:
                 not_acquired.append(tag.pi_tag_name)
+                if is_reading:
+                    reading_not_acquired.append(tag.pi_tag_name)
+                else:
+                    auxiliary_not_acquired.append(tag.pi_tag_name)
                 continue
 
             web_id = web_ids.get(tag.id)
             if not web_id:
                 not_acquired.append(tag.pi_tag_name)
+                if is_reading:
+                    reading_not_acquired.append(tag.pi_tag_name)
+                else:
+                    auxiliary_not_acquired.append(tag.pi_tag_name)
                 continue
 
             budget = min(individual_limit, remaining_aggregate)
@@ -348,6 +438,10 @@ class CepAnalysisService:
             except PiIntegrationError as exc:
                 logger.warning("Recorded fetch failed for tag %s: %s", tag.pi_tag_name, exc)
                 not_acquired.append(tag.pi_tag_name)
+                if is_reading:
+                    reading_not_acquired.append(tag.pi_tag_name)
+                else:
+                    auxiliary_not_acquired.append(tag.pi_tag_name)
                 continue
 
             # Determine truncation
@@ -395,6 +489,8 @@ class CepAnalysisService:
             "recorded_returned_point_count": total_returned,
             "recorded_total_limit_reached": any_aggregate_truncation,
             "recorded_tags_not_acquired": not_acquired,
+            "recorded_reading_tags_not_acquired": reading_not_acquired,
+            "recorded_auxiliary_tags_not_acquired": auxiliary_not_acquired,
         }
 
         return recorded_series, metadata
@@ -416,12 +512,26 @@ class CepAnalysisService:
         var: MaterializedVariable,
         recorded_data: dict[str, list[PiValue]],
         tag_variable_map: dict[int, list[int]],
-    ) -> tuple[CepVariableResult, list[CepNonConformingPoint]]:
+        tag_names: dict[int, str] | None = None,
+        start_time: datetime | None = None,
+    ) -> tuple[CepVariableResult, list[CepNonConformingPoint], list[CepCalculatedPoint]]:
         """Calculate compliance for a single variable."""
+        tag_names = tag_names or {}
         reading_values = recorded_data.get(str(var.reading_tag_id), [])
-        lower_values = recorded_data.get(str(var.lower_limit_tag_id), [])
-        upper_values = recorded_data.get(str(var.upper_limit_tag_id), [])
+        lower_values = recorded_data.get(str(var.lower_limit_tag_id), []) if var.lower_limit_tag_id else []
+        upper_values = recorded_data.get(str(var.upper_limit_tag_id), []) if var.upper_limit_tag_id else []
         target_values = recorded_data.get(str(var.target_tag_id), []) if var.target_tag_id else []
+
+        reading_samples_count = len(reading_values)
+        lower_limit_samples_count = len(lower_values)
+        upper_limit_samples_count = len(upper_values)
+        has_configured_limits = bool(var.lower_limit_tag_id and var.upper_limit_tag_id)
+
+        lower_seed_found = False
+        upper_seed_found = False
+        if start_time is not None:
+            lower_seed_found = any(v.timestamp < start_time for v in lower_values)
+            upper_seed_found = any(v.timestamp < start_time for v in upper_values)
 
         # Convert to CepSample
         reading_samples = [pi_value_to_cep_sample(v) for v in reading_values]
@@ -442,19 +552,51 @@ class CepAnalysisService:
                 equipment_id=var.equipment_id,
                 section_id=var.section_id,
                 variable_type_id=var.variable_type_id,
+                reading_tag_id=var.reading_tag_id,
+                reading_tag_name=tag_names.get(var.reading_tag_id),
+                lower_limit_tag_id=var.lower_limit_tag_id,
+                lower_limit_tag_name=tag_names.get(var.lower_limit_tag_id) if var.lower_limit_tag_id else None,
+                upper_limit_tag_id=var.upper_limit_tag_id,
+                upper_limit_tag_name=tag_names.get(var.upper_limit_tag_id) if var.upper_limit_tag_id else None,
+                reading_samples_count=reading_samples_count,
+                lower_limit_samples_count=lower_limit_samples_count,
+                upper_limit_samples_count=upper_limit_samples_count,
+                lower_seed_found=lower_seed_found,
+                upper_seed_found=upper_seed_found,
+                has_configured_limits=has_configured_limits,
                 status="error",
-            ), []
+            ), [], []
 
-        # Determine status
         total_classifiable = summary.total_classifiable
         no_data_count = summary.no_data
 
+        from collections import Counter
+        raw_reasons = Counter(
+            p.sem_dados_reason for p in _points
+            if p.status.value == "SEM_DADOS" and p.sem_dados_reason
+        )
+        no_data_reasons: dict[str, int] = {}
+        for reason, count in raw_reasons.items():
+            if reason == "lower limit unavailable" and has_configured_limits and lower_limit_samples_count == 0 and not lower_seed_found:
+                mapped_reason = "limite cadastrado mas sem amostras locais (limite inferior)"
+            elif reason == "upper limit unavailable" and has_configured_limits and upper_limit_samples_count == 0 and not upper_seed_found:
+                mapped_reason = "limite cadastrado mas sem amostras locais (limite superior)"
+            elif reason == "lower limit unavailable" and not var.lower_limit_tag_id:
+                mapped_reason = "limite inferior não cadastrado"
+            elif reason == "upper limit unavailable" and not var.upper_limit_tag_id:
+                mapped_reason = "limite superior não cadastrado"
+            else:
+                mapped_reason = reason
+            no_data_reasons[mapped_reason] = no_data_reasons.get(mapped_reason, 0) + count
+
         if total_classifiable == 0 and no_data_count == 0:
-            # No points at all — no_data
             status = "no_data"
             conformity_pct = None
+            if reading_samples_count == 0:
+                no_data_reasons["sem amostras locais da tag de processo"] = 0
+            elif not has_configured_limits:
+                no_data_reasons["limites não cadastrados"] = 0
         elif total_classifiable == 0:
-            # Only SEM_DADOS points
             status = "no_data"
             conformity_pct = None
         else:
@@ -474,6 +616,11 @@ class CepAnalysisService:
             and point.reading_effective is not None
         ]
 
+        total_points = summary.total_classifiable + summary.no_data
+        evaluated_points = summary.total_classifiable
+        unevaluated_points = summary.no_data
+        coverage_pct = (evaluated_points / total_points * 100.0) if total_points > 0 else None
+
         return CepVariableResult(
             variable_id=var.id,
             code=var.code,
@@ -481,13 +628,29 @@ class CepAnalysisService:
             equipment_id=var.equipment_id,
             section_id=var.section_id,
             variable_type_id=var.variable_type_id,
+            reading_tag_id=var.reading_tag_id,
+            reading_tag_name=tag_names.get(var.reading_tag_id),
+            lower_limit_tag_id=var.lower_limit_tag_id,
+            lower_limit_tag_name=tag_names.get(var.lower_limit_tag_id) if var.lower_limit_tag_id else None,
+            upper_limit_tag_id=var.upper_limit_tag_id,
+            upper_limit_tag_name=tag_names.get(var.upper_limit_tag_id) if var.upper_limit_tag_id else None,
+            reading_samples_count=reading_samples_count,
+            lower_limit_samples_count=lower_limit_samples_count,
+            upper_limit_samples_count=upper_limit_samples_count,
+            lower_seed_found=lower_seed_found,
+            upper_seed_found=upper_seed_found,
+            has_configured_limits=has_configured_limits,
             conformity_pct=conformity_pct,
-            total_points=summary.total_classifiable + summary.no_data,
+            total_points=total_points,
             conformant=summary.conformant,
             non_conformant=non_conformant,
             no_data=summary.no_data,
-            status=status,  # type: ignore[arg-type]
-        ), occurrences
+            evaluated_points=evaluated_points,
+            unevaluated_points=unevaluated_points,
+            evaluation_coverage_pct=coverage_pct,
+            no_data_reasons=no_data_reasons,
+            status=status,
+        ), occurrences, _points
 
     def _build_variable_series(
         self,
@@ -495,36 +658,28 @@ class CepAnalysisService:
         tags: list[MaterializedTag],
         recorded_data: dict[str, list[PiValue]],
         non_conforming_points: dict[int, list[CepNonConformingPoint]],
+        calculated_points: dict[int, list[CepCalculatedPoint]] | None = None,
     ) -> dict[int, CepVariableSeries]:
-        """Build chart data from the RECORDED events at their original timestamps."""
+        """Build chart data using effective limits calculated at each RECORDED reading timestamp."""
         tag_names = {tag.id: tag.pi_tag_name for tag in tags}
         series_by_variable: dict[int, CepVariableSeries] = {}
         for var in variables:
-            reading = recorded_data.get(str(var.reading_tag_id), [])
-            lower = {point.timestamp: point for point in recorded_data.get(str(var.lower_limit_tag_id), [])}
-            upper = {point.timestamp: point for point in recorded_data.get(str(var.upper_limit_tag_id), [])}
-            # The calculator evaluates each reading timestamp against the exact
-            # matching limit timestamps; do not add limit-only points to the chart.
-            timestamps = sorted({p.timestamp for p in reading})
-
-            def numeric(point: PiValue | None) -> float | None:
-                value = point.value if point is not None else None
-                if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    return None
-                return float(value) if math.isfinite(value) else None
-
+            calc_points = (calculated_points or {}).get(var.id, [])
             points = []
-            reading_by_timestamp = {point.timestamp: point for point in reading}
-            for timestamp in timestamps:
+            lower_values = []
+            upper_values = []
+            for cp in calc_points:
                 points.append(CepVariableSeriesPoint(
-                    timestamp=timestamp,
-                    value=numeric(reading_by_timestamp.get(timestamp)),
-                    lower_limit=numeric(lower.get(timestamp)),
-                    upper_limit=numeric(upper.get(timestamp)),
+                    timestamp=cp.timestamp,
+                    value=cp.reading_effective,
+                    lower_limit=cp.lower_effective,
+                    upper_limit=cp.upper_effective,
                 ))
+                if cp.lower_effective is not None:
+                    lower_values.append(cp.lower_effective)
+                if cp.upper_effective is not None:
+                    upper_values.append(cp.upper_effective)
 
-            lower_values = [numeric(point) for point in lower.values()]
-            upper_values = [numeric(point) for point in upper.values()]
             series_by_variable[var.id] = CepVariableSeries(
                 variable_id=var.id,
                 variable_name=var.name,
@@ -563,6 +718,12 @@ class CepAnalysisService:
         eligible_total = sum(v.conformant + v.non_conformant for v in variable_results if v.status == "processed")
         overall_pct = (eligible_conformant / eligible_total * 100) if eligible_total > 0 else None
 
+        # evaluation coverage
+        total_eval = sum(v.evaluated_points for v in variable_results)
+        total_uneval = sum(v.unevaluated_points for v in variable_results)
+        total_pts = total_eval + total_uneval
+        summary_cov_pct = (total_eval / total_pts * 100.0) if total_pts > 0 else None
+
         # analysis_status
         has_useful = any(v.status == "processed" for v in variable_results)
         has_error = any(v.status == "error" for v in variable_results)
@@ -581,6 +742,9 @@ class CepAnalysisService:
             non_conformant_variables=non_conformant,
             no_data_variables=no_data,
             failed_variables=failed,
+            evaluated_points=total_eval,
+            unevaluated_points=total_uneval,
+            evaluation_coverage_pct=summary_cov_pct,
             period_start=materialized_data.request.start_time,
             period_end=materialized_data.request.end_time,
         )
@@ -600,6 +764,8 @@ class CepAnalysisService:
         rec_returned = recorded_metadata.get("recorded_returned_point_count", 0)
         rec_reached = recorded_metadata.get("recorded_total_limit_reached", False)
         rec_not_acquired = recorded_metadata.get("recorded_tags_not_acquired", [])
+        rec_reading_not_acquired = recorded_metadata.get("recorded_reading_tags_not_acquired", [])
+        rec_auxiliary_not_acquired = recorded_metadata.get("recorded_auxiliary_tags_not_acquired", [])
 
         metadata = CepAnalysisMetadata(
             pi_request_count=resolved_webid_count,
@@ -617,6 +783,8 @@ class CepAnalysisService:
             recorded_returned_point_count=rec_returned if isinstance(rec_returned, int) else 0,
             recorded_total_limit_reached=rec_reached if isinstance(rec_reached, bool) else False,
             recorded_tags_not_acquired=rec_not_acquired if isinstance(rec_not_acquired, list) else [],
+            recorded_reading_tags_not_acquired=rec_reading_not_acquired if isinstance(rec_reading_not_acquired, list) else [],
+            recorded_auxiliary_tags_not_acquired=rec_auxiliary_not_acquired if isinstance(rec_auxiliary_not_acquired, list) else [],
         )
 
         # Build result
