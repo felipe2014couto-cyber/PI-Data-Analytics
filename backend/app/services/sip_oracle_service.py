@@ -58,6 +58,25 @@ def validated_select(sql: str) -> str:
     return tree.sql(dialect="oracle")
 
 
+def limited_scalar_select(sql: str, row_limit: int | None) -> str:
+    """Apply top-one AFTER the user's ORDER BY, using Oracle-compatible ROWNUM.
+
+    Persist the bounded SELECT itself, so all future reads honor the limit
+    without adding a schema column or changing existing scalar tags.
+    """
+    safe_sql = validated_select(sql)
+    if row_limit is None:
+        return safe_sql
+    if row_limit != 1:
+        raise ValidationError("A Tag de Banco aceita limite de uma linha.")
+    tree = sqlglot.parse_one(safe_sql, read="oracle")
+    where = tree.args.get("where")
+    condition = where.this if where is not None else None
+    if isinstance(condition, exp.LTE) and isinstance(condition.this, exp.Column) and condition.this.name.upper() == "ROWNUM" and isinstance(condition.expression, exp.Literal) and condition.expression.this == "1":
+        return safe_sql
+    return validated_select(f"SELECT * FROM ({safe_sql}) WHERE ROWNUM <= 1")
+
+
 def period_sql(sql: str) -> str:
     """Replace a fixed SYSDATE lower bound with the selected period start."""
     tree = sqlglot.parse_one(validated_select(sql), read="oracle")

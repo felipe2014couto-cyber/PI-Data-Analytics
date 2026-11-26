@@ -100,6 +100,7 @@ export function PiTagsPage() {
 
   const [showFormModal, setShowFormModal] = useState(false);
   const [showCsvImport, setShowCsvImport] = useState(false);
+  const [csvImportMode, setCsvImportMode] = useState<"file" | "sheet">("file");
   const [editing, setEditing] = useState<PiTag | null>(null);
   const [editingSip, setEditingSip] = useState<SipSource | null>(null);
   const [sipColumns, setSipColumns] = useState<string[]>([]);
@@ -113,6 +114,9 @@ export function PiTagsPage() {
 
   const [confirmDelete, setConfirmDelete] = useState<PiTag | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState<unknown>(null);
+  const [deleteFailures, setDeleteFailures] = useState<{ id: number; message?: string }[]>([]);
 
   const [validatingId, setValidatingId] = useState<number | null>(null);
   const [validatingAll, setValidatingAll] = useState(false);
@@ -174,8 +178,8 @@ export function PiTagsPage() {
     }
   };
 
-  const loadList = async () => {
-    setLoading(true);
+  const loadList = async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const response = await piTagsApi.list({
@@ -188,6 +192,7 @@ export function PiTagsPage() {
         active: activeParam,
         validation_status: validationParam,
       });
+      if (page > 1 && !response.items?.length) setPage(Math.max(1, response.pages ?? 1));
       setItems(response.items ?? []);
       setTotal(response.total ?? 0);
       setPages(response.pages ?? 0);
@@ -216,6 +221,13 @@ export function PiTagsPage() {
     void loadList();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, search, activeParam, equipmentParam, sectionParam, variableTypeParam, validationParam]);
+
+  const hasPendingDeletion = items.some(item => item.lifecycle_status === "DELETION_PENDING");
+  useEffect(() => {
+    if (!hasPendingDeletion) return;
+    const timer = window.setInterval(() => { void loadList(true); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingDeletion, page, search, activeParam, equipmentParam, sectionParam, variableTypeParam, validationParam]);
 
   const activeEquipments = useMemo(
     () => equipments.filter((equipment) => equipment.active || String(equipment.id) === form.equipment_id),
@@ -418,19 +430,36 @@ export function PiTagsPage() {
 
   const handleDelete = async () => {
     if (!confirmDelete) return;
+    setDeleteError(null);
     setDeleting(true);
     try {
       await piTagsApi.remove(confirmDelete.id);
       setSuccessMessage(
         "Solicitacao de exclusao processada. Tags com historico no TimescaleDB sao purgadas com seguranca em segundo plano."
       );
+      setBatchSelection(previous => { const next = new Set(previous); next.delete(confirmDelete.id); return next; });
       setConfirmDelete(null);
       await loadList();
     } catch (err) {
-      setError(err);
+      setDeleteError(err);
     } finally {
       setDeleting(false);
     }
+  };
+
+  const handleBulkDelete = async () => {
+    if (!batchSelection.size) return;
+    setDeleting(true); setDeleteError(null); setDeleteFailures([]);
+    try {
+      const result = await piTagsApi.removeBatch(Array.from(batchSelection));
+      const failed = result.results.filter(item => item.status === "failed");
+      setDeleteFailures(failed);
+      setBatchSelection(new Set(failed.map(item => item.id)));
+      setSuccessMessage(`Exclusão: ${result.deleted_count} excluídas, ${result.pending_count} em processamento, ${result.failed_count} não excluídas.`);
+      setConfirmBulkDelete(false);
+      await loadList();
+    } catch (err) { setDeleteError(err); }
+    finally { setDeleting(false); }
   };
 
   const handleDeleteSip = async () => {
@@ -498,13 +527,15 @@ export function PiTagsPage() {
     }
   };
 
+  useEffect(() => { setBatchSelection(new Set()); }, [search, activeFilter, equipmentFilter, sectionFilter, variableTypeFilter, validationFilter, serverFilter]);
+
   const toggleBatchSelection = (id: number) => {
     setBatchSelection((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
         next.delete(id);
       } else {
-        next.add(id);
+        if (next.size < 500) next.add(id);
       }
       return next;
     });
@@ -572,8 +603,11 @@ export function PiTagsPage() {
             <Button variant="outline-primary" onClick={() => openCreate("SIP")}>
               <i className="bi bi-database me-1" /> Nova consulta SIP
             </Button>
-            <Button variant="outline-primary" onClick={() => setShowCsvImport(true)}>
+            <Button variant="outline-primary" onClick={() => { setCsvImportMode("file"); setShowCsvImport(true); }}>
               <i className="bi bi-upload me-1" /> Importar CSV
+            </Button>
+            <Button variant="outline-primary" onClick={() => { setCsvImportMode("sheet"); setShowCsvImport(true); }}>
+              <i className="bi bi-table me-1" /> Preencher planilha
             </Button>
             <Button variant="primary" className="btn-piad-primary" onClick={() => openCreate("PI")}>
               <i className="bi bi-plus-lg me-1" /> Nova tag PI
@@ -601,6 +635,8 @@ export function PiTagsPage() {
       <FeedbackAlert variant="success" message={successMessage} />
 
       <PiTagCsvImportModal
+        key={csvImportMode}
+        mode={csvImportMode}
         show={showCsvImport}
         onHide={() => setShowCsvImport(false)}
         onSuccess={(message) => {
@@ -734,11 +770,22 @@ export function PiTagsPage() {
         <div className="alert alert-warning py-2 px-3 small d-flex align-items-center mb-3">
           <i className="bi bi-clock-history me-2 fs-6" />
           <span>
-            Existem tags com exclusao assincrona em andamento. O worker de delecao esta purgando os registros historicos em segundo plano.
+            Há solicitações de exclusão em processamento. Se uma tag continuar pendente, use Excluir para tentar novamente.
           </span>
         </div>
       )}
 
+      {serverFilter !== "SIP" && <div className="d-flex flex-wrap align-items-center gap-2 mb-3">
+        <Button variant="outline-danger" disabled={!batchSelection.size || deleting} onClick={() => { setDeleteError(null); setConfirmBulkDelete(true); }}>
+          <i className="bi bi-trash me-1" />Excluir selecionadas ({batchSelection.size})
+        </Button>
+        <Button variant="outline-secondary" disabled={!batchSelection.size || deleting} onClick={() => setBatchSelection(new Set())}>Limpar seleção</Button>
+        <small className="text-muted">Selecione as tags nas caixas da lista. A seleção acompanha as páginas, até 500 tags.</small>
+      </div>}
+      {deleteFailures.length > 0 && <div className="alert alert-danger" role="alert">
+        <strong>Tags não excluídas (permanecem selecionadas):</strong>
+        <ul className="mb-0 mt-2">{deleteFailures.map(item => <li key={item.id}>{items.find(tag => tag.id === item.id)?.pi_tag_name ?? `Tag ${item.id}`}: {item.message}</li>)}</ul>
+      </div>}
       {serverFilter !== "SIP" && <div className="card piad-card piad-table-card">
         <div className="card-body">
           {loading ? (
@@ -764,9 +811,9 @@ export function PiTagsPage() {
                       checked={items.length > 0 && items.every((item) => batchSelection.has(item.id))}
                       onChange={(event) => {
                         if (event.target.checked) {
-                          setBatchSelection(new Set(items.map((item) => item.id)));
+                          setBatchSelection(previous => new Set([...previous, ...items.map(item => item.id)].slice(0, 500)));
                         } else {
-                          setBatchSelection(new Set());
+                          setBatchSelection(previous => new Set([...previous].filter(id => !items.some(item => item.id === id))));
                         }
                       }}
                     />
@@ -834,9 +881,9 @@ export function PiTagsPage() {
                         <Button
                           variant="outline-danger"
                           size="sm"
-                          onClick={() => setConfirmDelete(item)}
-                          disabled={item.lifecycle_status === "DELETION_PENDING"}
-                          title={item.lifecycle_status === "DELETION_PENDING" ? "Exclusao em andamento" : "Excluir"}
+                          onClick={() => { setDeleteError(null); setConfirmDelete(item); }}
+                          disabled={deleting}
+                          title={item.lifecycle_status === "DELETION_PENDING" ? "Tentar exclusão novamente" : "Excluir"}
                         >
                           <i className="bi bi-trash" />
                         </Button>
@@ -1161,13 +1208,22 @@ export function PiTagsPage() {
       />
 
       <ConfirmModal
+        show={confirmBulkDelete}
+        title="Excluir tags selecionadas"
+        message={<><p>Excluir as <strong>{batchSelection.size} tags selecionadas</strong>? Esta ação não pode ser desfeita. Tags com histórico serão excluídas em segundo plano. Tags ainda vinculadas ao CEP ou a filtros de seção serão informadas e mantidas.</p><ErrorAlert error={deleteError} /></>}
+        busy={deleting}
+        onConfirm={handleBulkDelete}
+        onCancel={() => { setConfirmBulkDelete(false); setDeleteError(null); }}
+      />
+      <ConfirmModal
         show={Boolean(confirmDelete)}
         title="Excluir tag PI"
         message={
-          <span>
+          <div>
             Tem certeza que deseja excluir a tag <strong>{confirmDelete?.pi_tag_name}</strong>?
             Esta acao nao podera ser desfeita. Se houver historico de medicoes no TimescaleDB, os registros serao purgados de forma segura em segundo plano.
-          </span>
+            <ErrorAlert error={deleteError} />
+          </div>
         }
         busy={deleting}
         onConfirm={handleDelete}

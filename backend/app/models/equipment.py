@@ -16,6 +16,10 @@ class Equipment(Base, TimestampMixin):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    cep_operating_tag_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    cep_operating_operator: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    cep_um_exclusions: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    cep_operating_value: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     sections: Mapped[List["Section"]] = relationship(  # noqa: F821
         "Section",

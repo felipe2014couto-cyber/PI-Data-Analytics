@@ -42,6 +42,7 @@ import type {
   CepQueryResponse,
   CepQueryCancelled,
   CepVariableSeries,
+  CepCursorPoint,
   HistoricalReloadJob,
   HistoricalReloadRequest,
   HistoricalReloadSummary,
@@ -68,6 +69,9 @@ export const historicalReloadApi = {
   create(payload: HistoricalReloadRequest) { return httpClient.post<HistoricalReloadJob[]>("/admin/historical-reloads", payload); },
   list() { return httpClient.get<HistoricalReloadJob[]>("/admin/historical-reloads", { limit: 500 }); },
   summary() { return httpClient.get<HistoricalReloadSummary>("/admin/historical-reloads/summary"); },
+  control(action: "pause" | "resume" | "prioritize" | "run-now" | "retry" | "focus", job_ids: number[]) {
+    return httpClient.post<HistoricalReloadJob[]>(`/admin/historical-reloads/control/${action}`, { job_ids });
+  },
   cancel(id: number) { return httpClient.post<HistoricalReloadJob>(`/admin/historical-reloads/${id}/cancel`); },
   cancelBatch(jobIds: number[]) {
     return httpClient.post<HistoricalReloadJob[]>("/admin/historical-reloads/cancel-batch", { job_ids: jobIds });
@@ -180,8 +184,10 @@ export const classificationTagsApi = {
 
 export interface PiTagCsvRowError { row: number; column?: string | null; value?: string | null; message: string; }
 export interface PiTagCsvRowPreview { row: number; values: Record<string, string | null>; valid: boolean; }
-export interface PiTagCsvValidationResponse { valid: boolean; total_rows: number; valid_count: number; invalid_count: number; ignored_example_rows: number; detected_encoding?: string | null; detected_delimiter?: string | null; had_bom?: boolean | null; errors: PiTagCsvRowError[]; preview: PiTagCsvRowPreview[]; }
-export interface PiTagCsvImportResponse { imported_count: number; message: string; }
+export interface PiTagReferenceMapping { column: "equipment_code" | "section_code" | "variable_type_code"; source: string; equipment_code?: string | null; target: string; name: string; action: "create" | "assign"; }
+export interface PiTagCsvOptions { valid_only?: boolean; create_missing: boolean; mappings: PiTagReferenceMapping[]; }
+export interface PiTagCsvValidationResponse { reference_mappings?: PiTagReferenceMapping[]; valid: boolean; total_rows: number; valid_count: number; invalid_count: number; ignored_example_rows: number; detected_encoding?: string | null; detected_delimiter?: string | null; had_bom?: boolean | null; errors: PiTagCsvRowError[]; preview: PiTagCsvRowPreview[]; }
+export interface PiTagCsvImportResponse { imported_count: number; message: string; imported_rows?: number[]; skipped_count?: number; remaining_csv?: string | null; }
 
 export interface ProductionUnitVariable {
   tag_id: number; tag_name: string; display_name: string; data_type: string; unit: string | null;
@@ -204,8 +210,10 @@ export interface ProductionUnitAnalysisResponse {
   strategy?: string; precomputed_segments?: number; runtime_segments?: number;
 }
 
-async function uploadPiTagCsv(path: string, file: File) {
+async function uploadPiTagCsv(path: string, file: File, options?: PiTagCsvOptions) {
   const form = new FormData(); form.append("file", file);
+  if (options?.valid_only) form.append("valid_only", "true");
+  if (options) { form.append("create_missing", String(options.create_missing)); form.append("mappings", JSON.stringify(options.mappings)); }
   const csrf = document.cookie.split("; ").find((entry) => entry.startsWith("pads_csrf="))?.split("=").slice(1).join("=");
   const response = await fetch(httpClient.buildUrl(path), { method: "POST", body: form, credentials: "include", headers: csrf ? { "X-CSRF-Token": decodeURIComponent(csrf) } : {} });
   const payload = await response.json();
@@ -216,14 +224,20 @@ async function uploadPiTagCsv(path: string, file: File) {
   return payload;
 }
 
+export interface PiTagDeleteBatchResponse {
+  deleted_count: number; pending_count: number; failed_count: number;
+  results: { id: number; status: "deleted" | "pending" | "failed"; message?: string }[];
+}
+
 export const piTagsApi = {
+  removeBatch(tag_ids: number[]) { return httpClient.post<PiTagDeleteBatchResponse>("/pi-tags/delete-batch", { tag_ids }); },
   async downloadCsvTemplate() {
     const response = await fetch(httpClient.buildUrl("/pi-tags/csv-template"), { credentials: "include" });
     if (!response.ok) throw new Error("Nao foi possivel baixar o modelo CSV.");
     return response.blob();
   },
-  validateCsv(file: File) { return uploadPiTagCsv("/pi-tags/import-csv/validate", file) as Promise<PiTagCsvValidationResponse>; },
-  importCsv(file: File) { return uploadPiTagCsv("/pi-tags/import-csv", file) as Promise<PiTagCsvImportResponse>; },
+  validateCsv(file: File, options?: PiTagCsvOptions) { return uploadPiTagCsv("/pi-tags/import-csv/validate", file, options) as Promise<PiTagCsvValidationResponse>; },
+  importCsv(file: File, options?: PiTagCsvOptions) { return uploadPiTagCsv("/pi-tags/import-csv", file, options) as Promise<PiTagCsvImportResponse>; },
   list(params?: ListParams) {
     return httpClient.get<PaginatedResponse<PiTag>>("/pi-tags", buildListQuery(params));
   },
@@ -401,6 +415,15 @@ export const cepApi = {
   },
   cancelAnalysis(queryId: string) {
     return httpClient.post<CepQueryCancelled>(`/cep/analyze/${queryId}/cancel`);
+  },
+  getVariableCursor(queryId: string, variableId: number, timestamp: string, signal?: AbortSignal) {
+    return httpClient.get<CepCursorPoint>(`/cep/analyze/${queryId}/variables/${variableId}/cursor`, { timestamp, at_or_before: true }, signal);
+  },
+  getVariablePlot(queryId: string, variableId: number, start?: string, end?: string) {
+    const params = new URLSearchParams({ target_points: "2000" });
+    if (start) params.set("start_time", start);
+    if (end) params.set("end_time", end);
+    return httpClient.get<CepVariableSeries>(`/cep/analyze/${queryId}/variables/${variableId}/series?${params}`);
   },
   getVariableSeries(queryId: string, variableId: number) {
     return httpClient.get<CepVariableSeries>(`/cep/analyze/${queryId}/variables/${variableId}/series`);

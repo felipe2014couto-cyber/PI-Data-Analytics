@@ -211,53 +211,34 @@ class PiTagService:
         self.db.refresh(item)
         return item
 
-    def delete(self, pi_tag_id: int) -> None:
-        item = self.get(pi_tag_id)
-        # Historical samples live in the new hypertable. The legacy table is
-        # intentionally not touched during the rollback window.
+    def delete(self, pi_tag_id: int) -> str:
         from sqlalchemy import text
         from app.models.postgres import PiTagDeletionJob
-        from app.models.cep_variable_tag_dependency import CepVariableTagDependency
+        from app.services.pi_tag_deletion import assert_deletable, clear_assignments
 
-        if self.db.query(CepVariableTagDependency).filter(CepVariableTagDependency.tag_id == item.id).first() is not None:
-            raise ConflictError("A tag auxiliar ainda é referenciada por uma variável CEP.")
-
-        has_samples = False
-        try:
-            sample_count = self.db.execute(
-                text("SELECT COUNT(1) FROM pi_samples_timescale WHERE tag_id = :id"),
-                {"id": item.id},
-            ).scalar()
-            has_samples = bool(sample_count and sample_count > 0)
-        except Exception:
-            self.db.rollback()
-            raise
-
+        # Serialize repeat requests so they reuse the same durable job.
+        self.db.execute(select(PiTag.id).where(PiTag.id == pi_tag_id).with_for_update()).first()
+        item = self.get(pi_tag_id)
+        assert_deletable(self.db, item.id)
+        # EXISTS avoids scanning a tag's entire history just to queue deletion.
+        has_samples = self.db.execute(
+            text("SELECT 1 FROM pi_samples_timescale WHERE tag_id = :id LIMIT 1"), {"id": item.id}
+        ).first() is not None
         if has_samples:
             item.lifecycle_status = "DELETION_PENDING"
             item.active = False
-            deletion_job = PiTagDeletionJob(tag_id=item.id, status="PENDING")
-            self.db.add(deletion_job)
+            job = self.db.query(PiTagDeletionJob).filter(PiTagDeletionJob.tag_id == item.id).first()
+            if job is None:
+                self.db.add(PiTagDeletionJob(tag_id=item.id, status="PENDING"))
+            elif job.status not in {"PENDING", "RUNNING"}:
+                job.status = "PENDING"
+                job.last_error = None
             self.db.commit()
-            return
-
-        # Immediate delete if no samples exist
-        for section in self.db.query(Section).filter(
-            (Section.width_tag_id == item.id)
-            | (Section.um_tag_id == item.id)
-            | (Section.thickness_tag_id == item.id)
-            | (Section.steel_type_tag_id == item.id)
-        ).all():
-            if section.width_tag_id == item.id:
-                section.width_tag_id = None
-            if section.um_tag_id == item.id:
-                section.um_tag_id = None
-            if section.thickness_tag_id == item.id:
-                section.thickness_tag_id = None
-            if section.steel_type_tag_id == item.id:
-                section.steel_type_tag_id = None
+            return "pending"
+        clear_assignments(self.db, item.id)
         self.repo.delete(item)
         self.db.commit()
+        return "deleted"
 
     def get_distinct_values(self, pi_tag_id: int, limit: int = 200) -> List[str]:
         tag = self.get(pi_tag_id)

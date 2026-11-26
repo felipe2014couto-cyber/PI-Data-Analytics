@@ -1201,11 +1201,12 @@ describe("Data visualization page", () => {
     expect(await screen.findByTestId("pi-not-configured-warning")).toBeInTheDocument();
   });
 
-  it("rejects more than two distinct units", async () => {
+  it("allows more than two distinct units", async () => {
     const tagA = { ...piTagFixture, id: 1, engineering_unit: "C", validation_status: "VALID" as const };
     const tagB = { ...piTagFixture, id: 2, engineering_unit: "bar", pi_tag_name: "RB3.PRESS", display_name: "Pressao", validation_status: "VALID" as const };
     const tagC = { ...piTagFixture, id: 3, engineering_unit: "%", pi_tag_name: "RB3.TORQUE", display_name: "Torque", validation_status: "VALID" as const };
     apiMock.listPiTags.mockResolvedValue(paginated([tagA, tagB, tagC]));
+    apiMock.timeSeriesQuery.mockResolvedValue(TIME_SERIES);
     apiMock.piHealth.mockResolvedValue(connectedHealthFixture);
     renderAt("/analises/visualizacao");
     const equipmentSelect = (await screen.findByTestId("equipment-select")) as HTMLSelectElement;
@@ -1215,7 +1216,8 @@ describe("Data visualization page", () => {
     fireEvent.click(within(tagList).getByTestId("tag-option-2"));
     fireEvent.click(within(tagList).getByTestId("tag-option-3"));
     fireEvent.click(await screen.findByTestId("filters-submit"));
-    expect(await screen.findByTestId("filters-error")).toHaveTextContent("unidades incompatíveis");
+    expect(await screen.findByTestId("numeric-chart")).toBeInTheDocument();
+    expect(screen.queryByTestId("filters-error")).not.toBeInTheDocument();
   });
 
   it("starts with the one-hour preset and exposes only preset, absolute and relative periods", async () => {
@@ -1338,7 +1340,7 @@ describe("Data visualization page", () => {
     expect(model.value).toBe("cyclic");
   });
 
-  it("validates manual line axes by unit and accepts different units on separate axes", async () => {
+  it("accepts different units on the same manual line axis", async () => {
     const temperature = { ...piTagFixture, id: 1, data_type: "NUMERIC" as const, engineering_unit: "°C", validation_status: "VALID" as const };
     const pressure = { ...temperature, id: 2, pi_tag_name: "RB3.PRESS", display_name: "Pressão", engineering_unit: "bar" };
     apiMock.listPiTags.mockResolvedValue(paginated([temperature, pressure]));
@@ -1352,11 +1354,6 @@ describe("Data visualization page", () => {
     await waitFor(() => expect(screen.getByTestId("line-axis-2")).toHaveValue("secondary"));
 
     fireEvent.change(screen.getByTestId("line-axis-2"), { target: { value: "primary" } });
-    expect(screen.getByTestId("series-assignment-errors")).toHaveTextContent("unidades incompatíveis");
-    fireEvent.click(screen.getByTestId("filters-submit"));
-    expect(apiMock.timeSeriesQuery).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByTestId("line-axis-2"), { target: { value: "secondary" } });
     expect(screen.queryByTestId("series-assignment-errors")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("filters-submit"));
     await waitFor(() => expect(apiMock.timeSeriesQuery).toHaveBeenCalledTimes(1));

@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     # local migration fixtures may override this explicitly with SQLite.
     database_url: str = Field(default="postgresql+psycopg://pi_app@localhost:6543/pi_analytics")
     database_password: SecretStr | None = Field(default=None)
-    frontend_origin: str = Field(default="http://localhost:5173")
+    frontend_origin: str = Field(default="http://localhost:9001")
     auth_jwt_secret: SecretStr | None = Field(default=None)
     auth_jwt_expire_minutes: int = Field(default=60, ge=5, le=1440)
     auth_cookie_secure: bool = Field(default=False)
@@ -402,7 +402,13 @@ class Settings(BaseSettings):
         default=12.0,
         ge=0.25,
         le=48.0,
-        description="Janela inicial do backfill RECORDED em horas; janelas podem ser divididas adaptativamente.",
+        description="Janela inicial do backfill RECORDED em horas.",
+    )
+    backfill_recorded_max_window_hours: float = Field(
+        default=48.0,
+        ge=0.25,
+        le=48.0,
+        description="Teto da janela adaptativa do backfill RECORDED em horas.",
     )
     backfill_recorded_max_points: int = Field(
         default=10000,

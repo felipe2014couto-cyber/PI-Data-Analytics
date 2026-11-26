@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
-from app.core.exceptions import QueryCancelledError
+from app.core.exceptions import QueryCancelledError, AuthorizationError
+
+query_owner = ContextVar("query_owner", default=None)
 
 logger = logging.getLogger("pi_analytics_data.service.query_registry")
 
@@ -15,6 +18,7 @@ logger = logging.getLogger("pi_analytics_data.service.query_registry")
 @dataclass
 class ActiveQuery:
     query_id: str
+    owner_user_id: str | None = None
     started_at: float = field(default_factory=time.monotonic)
     cancelled: bool = False
     main_task: Optional[asyncio.Task] = None
@@ -34,8 +38,10 @@ class QueryRegistry:
     ) -> ActiveQuery:
         async with self._lock:
             if query_id in self._active:
+                if self._active[query_id].owner_user_id != query_owner.get():
+                    raise AuthorizationError("Identificador de consulta pertence a outro usuário.")
                 return self._active[query_id]
-            entry = ActiveQuery(query_id=query_id, main_task=main_task)
+            entry = ActiveQuery(query_id=query_id, main_task=main_task, owner_user_id=query_owner.get())
             self._active[query_id] = entry
             logger.info("Query %s registered", query_id)
             return entry
@@ -44,6 +50,11 @@ class QueryRegistry:
         async with self._lock:
             self._active.pop(query_id, None)
             logger.info("Query %s unregistered", query_id)
+
+    async def can_access(self, query_id: str, user_id: str) -> bool:
+        async with self._lock:
+            entry = self._active.get(query_id)
+            return entry is None or entry.owner_user_id == user_id
 
     async def cancel(self, query_id: str) -> bool:
         async with self._lock:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import logging
 import time
 from dataclasses import dataclass, field
@@ -21,6 +22,9 @@ from app.schemas.cep_analysis import (
     CepDiagnostic,
     CepVariableSeries,
 )
+
+from app.services.cep_plot_service import CepPlotCache
+from app.services.cep_series_codec import decode_series, encode_series
 
 logger = logging.getLogger("pi_analytics_data.service.cep_query_store")
 
@@ -75,6 +79,8 @@ class CepQueryStore:
         self.session_factory = session_factory
         self._lock = asyncio.Lock()
         self._entries: dict[str, CepQueryEntry] = {}
+        self._series_cache: OrderedDict[tuple[str, int, datetime | None], CepVariableSeries] = OrderedDict()
+        self.plot_cache = CepPlotCache()
 
     @staticmethod
     def _now() -> datetime:
@@ -86,12 +92,18 @@ class CepQueryStore:
             return None
         return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
-    def _entry_from_row(self, row: CepQueryOperation) -> CepQueryEntry:
+    def _entry_from_row(
+        self, row: CepQueryOperation, *,
+        result_override: CepAnalysisResult | None = None,
+        series_override: dict[int, CepVariableSeries] | None = None,
+    ) -> CepQueryEntry:
         try:
             request = CepAnalysisRequest.model_validate(row.request_payload)
-            result = CepAnalysisResult.model_validate(row.result_payload) if row.result_payload else None
-            series = {
-                int(key): CepVariableSeries.model_validate(value)
+            result = result_override if result_override is not None else (
+                CepAnalysisResult.model_validate(row.result_payload) if row.result_payload else None
+            )
+            series = series_override if series_override is not None else {
+                int(key): decode_series(value)
                 for key, value in (row.variable_series_payload or {}).items()
             }
         except Exception as exc:
@@ -128,7 +140,7 @@ class CepQueryStore:
         self._entries[row.query_id] = entry
         return entry
 
-    async def register(self, query_id: str, request: CepAnalysisRequest, total_variables: int = 0, total_work_units: int | None = None) -> CepQueryEntry:
+    async def register(self, query_id: str, request: CepAnalysisRequest, total_variables: int = 0, total_work_units: int | None = None, owner_user_id: str | None = None, equipment_ids: list[int] | None = None) -> CepQueryEntry:
         async with self._lock:
             total_work = max(0, total_work_units if total_work_units is not None else total_variables)
             now = self._now()
@@ -137,7 +149,7 @@ class CepQueryStore:
                     session.add(CepQueryOperation(
                         query_id=query_id,
                         status="pending",
-                        request_payload=request.model_dump(mode="json"),
+                        request_payload={**request.model_dump(mode="json"), "_owner_user_id": owner_user_id, "_equipment_ids": equipment_ids or []},
                         completed_variables=0,
                         total_variables=max(0, total_variables),
                         completed_work_units=0,
@@ -211,10 +223,82 @@ class CepQueryStore:
         if not self.session_factory:
             return self._entries.get(query_id)
         with self.session_factory() as session:
+            cached = self._entries.get(query_id)
+            if cached is not None and cached.query_status in ("completed", "failed", "cancelled"):
+                # Terminal payloads are immutable. Check lifecycle using a tiny
+                # projection, without transferring/deserializing the JSON again.
+                state = session.execute(select(
+                    CepQueryOperation.status, CepQueryOperation.terminal_at,
+                    CepQueryOperation.expires_at,
+                ).where(CepQueryOperation.query_id == query_id)).first()
+                if state is None:
+                    self._entries.pop(query_id, None)
+                    return None
+                if state.status == cached.query_status and self._utc(state.terminal_at) == cached.persisted_terminal_at:
+                    cached.expires_at = self._utc(state.expires_at)
+                    return cached
             row = session.get(CepQueryOperation, query_id)
             return None if row is None else self._entry_from_row(row)
 
+    async def get_variable_series(self, query_id: str, variable_id: int) -> tuple[CepAnalysisRequest, CepVariableSeries] | None:
+        """Load just one immutable terminal series, never the entire analysis.
+
+        Always check persisted lifecycle before serving cached data. PostgreSQL
+        extracts one JSON member server-side; other variables and result JSON
+        never cross the database connection on this path.
+        """
+        async with self._lock:
+            if not self.session_factory:
+                entry = self._entries.get(query_id)
+                if entry is None or entry.query_status not in ("completed", "failed") or entry.request is None:
+                    return None
+                if entry.terminal_at is not None and time.monotonic() - entry.terminal_at > settings.pi_cep_result_ttl_seconds:
+                    return None
+                series = entry.variable_series.get(variable_id)
+                return (entry.request, series) if series is not None else None
+            with self.session_factory() as session:
+                state = session.execute(select(
+                    CepQueryOperation.status, CepQueryOperation.request_payload,
+                    CepQueryOperation.terminal_at, CepQueryOperation.expires_at,
+                ).where(CepQueryOperation.query_id == query_id)).first()
+                if state is None or state.status not in ("completed", "failed"):
+                    return None
+                terminal = self._utc(state.terminal_at)
+                expires = self._utc(state.expires_at)
+                now = self._now()
+                if (expires is not None and expires <= now) or (terminal is not None and (now - terminal).total_seconds() > settings.pi_cep_result_ttl_seconds):
+                    return None
+                request = CepAnalysisRequest.model_validate(state.request_payload)
+                cached_entry = self._entries.get(query_id)
+                if cached_entry is not None and cached_entry.persisted_terminal_at == terminal:
+                    series = cached_entry.variable_series.get(variable_id)
+                    if series is not None:
+                        return request, series
+                key = (query_id, variable_id, terminal)
+                series = self._series_cache.get(key)
+                if series is not None:
+                    self._series_cache.move_to_end(key)
+                    return request, series
+                payload = session.scalar(select(
+                    CepQueryOperation.variable_series_payload[str(variable_id)],
+                ).where(CepQueryOperation.query_id == query_id))
+                if payload is None:
+                    return None
+                try:
+                    series = decode_series(payload)
+                except Exception as exc:
+                    raise CepPersistenceError(f"CEP series invalid for query {query_id}, variable {variable_id}") from exc
+                self._series_cache[key] = series
+                while len(self._series_cache) > 12 or sum(len(item.points) + len(item.non_conforming_points) for item in self._series_cache.values()) > 250000:
+                    self._series_cache.popitem(last=False)
+                return request, series
+
     async def set_result(self, query_id: str, result: CepAnalysisResult, status: str, variable_series: dict[int, CepVariableSeries] | None = None) -> bool:
+        # Compression is pure CPU work. Keep polling/cancellation responsive
+        # while preparing the potentially large persistent payload.
+        encoded_series = await asyncio.to_thread(
+            lambda: {str(key): encode_series(value) for key, value in (variable_series or {}).items()}
+        ) if self.session_factory else None
         async with self._lock:
             if self.session_factory:
                 now = self._now()
@@ -228,7 +312,7 @@ class CepQueryStore:
                     persisted_result = result.model_copy(update={"progress_percent": progress, "completed_variables": completed, "total_variables": row.total_variables})
                     row.status = status
                     row.result_payload = persisted_result.model_dump(mode="json")
-                    row.variable_series_payload = {str(key): value.model_dump(mode="json") for key, value in (variable_series or {}).items()}
+                    row.variable_series_payload = encoded_series
                     row.completed_variables = completed
                     row.completed_work_units = work
                     row.progress_percent = progress
@@ -236,7 +320,9 @@ class CepQueryStore:
                     row.expires_at = now + timedelta(seconds=settings.pi_cep_result_ttl_seconds)
                     row.updated_at = now
                     session.commit()
-                    entry = self._entry_from_row(row)
+                    # Reuse the already-calculated objects after the commit;
+                    # avoid decompressing and rebuilding millions of points.
+                    entry = self._entry_from_row(row, result_override=persisted_result, series_override=variable_series or {})
                     entry.terminal_at = time.monotonic()
             else:
                 entry = self._entries.get(query_id)

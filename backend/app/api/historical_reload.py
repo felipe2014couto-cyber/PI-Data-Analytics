@@ -74,6 +74,15 @@ def cancel_batch(payload: HistoricalReloadBatchCancelRequest, db: Session = Depe
     return [_job_response(job) for job in HistoricalReloadService(db).cancel_many(payload.job_ids)]
 
 
+@router.post("/control/{action}", response_model=list[HistoricalReloadJobResponse])
+def control_reloads(
+    action: Literal["pause", "resume", "prioritize", "run-now", "retry", "focus"],
+    payload: HistoricalReloadBatchCancelRequest,
+    db: Session = Depends(get_db_session),
+):
+    return [_job_response(job) for job in HistoricalReloadService(db).control(payload.job_ids, action)]
+
+
 @router.get("/coverage/{tag_id}", response_model=HistoricalReloadCoverageResponse)
 def reload_coverage(
     tag_id: int,

@@ -1,6 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Badge, Button, Card, Col, Form, Modal, ProgressBar, Row, Table } from "react-bootstrap";
-import type { EChartsOption } from "echarts";
 
 import { cepApi, equipmentsApi, sectionsApi } from "../api";
 import { ApiError } from "../api/http";
@@ -18,7 +17,8 @@ import type {
   CepVariableResult,
   CepNonConformingPoint,
 } from "../types";
-import { EChartsWrapper } from "../components/EChartsWrapper";
+import { CepSeriesChart } from "../components/CepSeriesChart";
+export { buildCepSeriesChartOption } from "../components/CepSeriesChart";
 import { APPLICATION_TIMEZONE, civilToUtc } from "../utils/timePeriod";
 
 const CEP_PROGRESS_POLL_INTERVAL_MS = 500;
@@ -101,62 +101,26 @@ function statusBadge(status: string) {
   return <Badge bg={entry.bg}>{entry.label}</Badge>;
 }
 
-export function buildCepSeriesChartOption(series: CepVariableSeries): EChartsOption {
-  const points = (field: "value" | "lower_limit" | "upper_limit") =>
-    series.points.map((point) => [
-      point.timestamp,
-      point[field] === -999 ? null : point[field],
-    ] as [string, number | null]);
-  return {
-    tooltip: { trigger: "axis" },
-    legend: { data: ["Tag de análise", "Limite inferior", "Limite superior"] },
-    grid: { left: 60, right: 24, top: 48, bottom: 72 },
-    xAxis: {
-      type: "time",
-      axisLabel: {
-        formatter: (value: number) =>
-          new Date(value).toLocaleString("pt-BR", {
-            timeZone: APPLICATION_TIMEZONE,
-            day: "2-digit",
-            month: "2-digit",
-            hour: "2-digit",
-            minute: "2-digit",
-            hourCycle: "h23",
-          }),
-      },
-    },
-    yAxis: { type: "value" },
-    dataZoom: [
-      { type: "inside", xAxisIndex: 0 },
-      { type: "slider", xAxisIndex: 0, bottom: 16, height: 24 },
-    ],
-    animation: false,
-    series: [
-      { name: "Tag de análise", type: "line", showSymbol: false, connectNulls: false, data: points("value"), lineStyle: { color: "#1976d2" }, itemStyle: { color: "#1976d2" } },
-      { name: "Limite inferior", type: "line", showSymbol: false, connectNulls: false, data: points("lower_limit"), lineStyle: { color: "#dc3545" }, itemStyle: { color: "#dc3545" } },
-      { name: "Limite superior", type: "line", showSymbol: false, connectNulls: false, data: points("upper_limit"), lineStyle: { color: "#dc3545" }, itemStyle: { color: "#dc3545" } },
-    ],
-  };
-}
 
 function CepVariableSeriesPanel({
   series,
   loading,
   error,
   variable,
+  queryId,
 }: {
+  queryId: string;
   series: CepVariableSeries | null;
   loading: boolean;
   error: string | null;
   variable?: CepVariableResult;
 }) {
-  const seriesChartOption = useMemo(() => (series ? buildCepSeriesChartOption(series) : null), [series]);
   if (loading) return <div className="text-muted py-3">Carregando série...</div>;
   if (error) return <Alert variant="danger" className="mb-0">{error}</Alert>;
   if (!series) return null;
   const lower = series.lower_limit !== null ? String(series.lower_limit) : "variável no tempo/ausente";
   const upper = series.upper_limit !== null ? String(series.upper_limit) : "variável no tempo/ausente";
-  const evaluatedCount = series.points.filter(
+  const evaluatedCount = series.source_evaluated_point_count ?? series.points.filter(
     (p) => p.value !== null && p.lower_limit !== null && p.upper_limit !== null && p.lower_limit <= p.upper_limit
   ).length;
   return (
@@ -205,7 +169,7 @@ function CepVariableSeriesPanel({
           </Col>
           <Col md={6}>
             <div>
-              <strong>Pontos na série exibida:</strong> {series.points.length.toLocaleString("pt-BR")}
+              <strong>Leituras no período completo:</strong> {(series.source_point_count ?? series.points.length).toLocaleString("pt-BR")}
               {" "}({evaluatedCount.toLocaleString("pt-BR")} avaliados com limites vigentes)
             </div>
             {variable?.evaluated_points !== undefined && (
@@ -236,7 +200,7 @@ function CepVariableSeriesPanel({
       {series.points.length === 0 ? (
         <Alert variant="secondary" className="mb-0">A tag não possui eventos RECORDED no período.</Alert>
       ) : (
-        seriesChartOption ? <EChartsWrapper option={seriesChartOption} height={360} /> : null
+        <CepSeriesChart series={series} queryId={queryId} />
       )}
     </div>
   );
@@ -357,7 +321,6 @@ export function CepAnalysisPage() {
   const [sectionId, setSectionId] = useState<number | "">("");
   const [startTime, setStartTime] = useState("");
   const [endTime, setEndTime] = useState("");
-  const [includeRecorded, setIncludeRecorded] = useState(false);
   const [periodMode, setPeriodMode] = useState<"relative" | "custom">("relative");
   const [relativePeriod, setRelativePeriod] = useState("24h");
 
@@ -365,6 +328,7 @@ export function CepAnalysisPage() {
   const [queryId, setQueryId] = useState<string | null>(null);
   const [queryStatus, setQueryStatus] = useState<string | null>(null);
   const [progressPercent, setProgressPercent] = useState(0);
+  const [phase, setPhase] = useState("preparing");
   const [completedVariables, setCompletedVariables] = useState(0);
   const [totalVariables, setTotalVariables] = useState(0);
   const [result, setResult] = useState<CepAnalysisResult | null>(null);
@@ -409,6 +373,7 @@ export function CepAnalysisPage() {
 
       if (resp.query_status === "pending" || resp.query_status === "running") {
         setQueryStatus(resp.query_status);
+        setPhase(resp.phase ?? "calculating");
         setProgressPercent(resp.progress_percent);
         setCompletedVariables(resp.completed_variables);
         setTotalVariables(resp.total_variables);
@@ -483,11 +448,13 @@ export function CepAnalysisPage() {
     const payload: CepAnalysisRequest = {
       start_time: startIso,
       end_time: endIso,
-      include_recorded: includeRecorded,
+      align_recent_coverage: periodMode === "relative",
+      include_recorded: false,
     };
     if (equipmentId !== "") payload.equipment_id = Number(equipmentId);
     if (sectionId !== "") payload.section_id = Number(sectionId);
 
+    setPhase("preparing");
     setSubmitting(true);
     try {
       const accepted: CepAnalysisAccepted = await cepApi.startAnalysis(payload);
@@ -568,7 +535,7 @@ export function CepAnalysisPage() {
       )}
 
       {/* Configuration form - shown when no active query */}
-      {!queryId && (
+      {!queryId && !submitting && (
         <Card className="mb-4">
           <Card.Header><strong>Configuração</strong></Card.Header>
           <Card.Body>
@@ -659,16 +626,6 @@ export function CepAnalysisPage() {
                 </Form.Group>
               </Col>
             </Row>
-            <Row className="mb-3">
-              <Col>
-                <Form.Check
-                  type="checkbox"
-                  label="Incluir dados Recorded"
-                  checked={includeRecorded}
-                  onChange={(e) => setIncludeRecorded(e.target.checked)}
-                />
-              </Col>
-            </Row>
             <div className="d-flex justify-content-end">
               <Button variant="primary" onClick={handleSubmit} disabled={submitting}>
                 {submitting ? "Iniciando..." : "Iniciar Análise"}
@@ -679,18 +636,29 @@ export function CepAnalysisPage() {
       )}
 
       {/* Tracking - shown when query is active */}
-      {queryId && !isTerminal && (
+      {(queryId || submitting) && !isTerminal && (
         <Card className="mb-4">
           <Card.Header><strong>Acompanhamento</strong></Card.Header>
           <Card.Body>
             <Row>
               <Col md={4}>
-                <div className="mb-2"><strong>Estado:</strong> {statusBadge(queryStatus ?? "")}</div>
-                <ProgressBar now={progressPercent} label={`${progressPercent}%`} className="mb-1" />
-                <div className="small text-muted">{completedVariables} de {totalVariables} variáveis</div>
+                <div className="mb-2"><strong>Estado:</strong> {submitting && !queryId ? <Badge bg="info">Preparando</Badge> : statusBadge(queryStatus ?? "")}</div>
+                {submitting && !queryId ? (
+                  <div className="progress mb-1" role="progressbar" aria-label="Preparando análise" aria-valuetext="Verificando configuração e cobertura">
+                    <div className="progress-bar progress-bar-striped progress-bar-animated" style={{ width: "100%" }} />
+                  </div>
+                ) : (
+                  <ProgressBar now={progressPercent} label={`${progressPercent}%`} animated striped className="mb-1" />
+                )}
+                <div className="small mb-1" role="status" aria-live="polite">
+                  {submitting && !queryId ? "Verificando configuração e cobertura do período..." : (
+                    { preparing: "Preparando a leitura dos dados...", loading: "Carregando dados e limites...", calculating: "Calculando conformidade...", building_series: "Preparando os gráficos...", saving: "Salvando os resultados..." }[phase] ?? "Processando análise..."
+                  )}
+                </div>
+                {queryId && <div className="small text-muted">{progressPercent}% · {completedVariables} de {totalVariables} variáveis calculadas</div>}
               </Col>
               <Col md={4}>
-                <div className="mb-2"><strong>ID:</strong> <code>{queryId}</code></div>
+                {queryId && <div className="mb-2"><strong>ID:</strong> <code>{queryId}</code></div>}
               </Col>
               <Col md={4}>
                 {startedAt && (
@@ -749,8 +717,18 @@ export function CepAnalysisPage() {
 
 function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; queryId: string; onNew: () => void }) {
   const { summary, variables, diagnostics, recorded_series, metadata } = result;
+  const rankedVariables = [...variables].sort((left, right) => {
+    const leftPct = left.conformity_pct;
+    const rightPct = right.conformity_pct;
+    if (leftPct == null) return rightPct == null ? 0 : 1;
+    if (rightPct == null) return -1;
+    return leftPct - rightPct;
+  });
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [expandedNonConformities, setExpandedNonConformities] = useState<Set<number>>(new Set());
+  const [plotCache, setPlotCache] = useState<Record<number, CepVariableSeries>>({});
+  const [plotLoading, setPlotLoading] = useState<Set<number>>(new Set());
+  const [plotErrors, setPlotErrors] = useState<Record<number, string>>({});
   const [seriesCache, setSeriesCache] = useState<Record<number, CepVariableSeries>>({});
   const [seriesLoading, setSeriesLoading] = useState<Set<number>>(new Set());
   const [seriesErrors, setSeriesErrors] = useState<Record<number, string>>({});
@@ -764,23 +742,23 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
     }
     nextExpanded.add(variableId);
     setExpanded(nextExpanded);
-    if (seriesCache[variableId] || seriesLoading.has(variableId)) return;
-    setSeriesLoading((current) => new Set(current).add(variableId));
-    setSeriesErrors((current) => {
+    if (plotCache[variableId] || plotLoading.has(variableId)) return;
+    setPlotLoading((current) => new Set(current).add(variableId));
+    setPlotErrors((current) => {
       const next = { ...current };
       delete next[variableId];
       return next;
     });
     try {
-      const fetched = await cepApi.getVariableSeries(queryId, variableId);
-      setSeriesCache((current) => ({ ...current, [variableId]: fetched }));
+      const fetched = await cepApi.getVariablePlot(queryId, variableId);
+      setPlotCache((current) => ({ ...current, [variableId]: fetched }));
     } catch (err) {
       const message = err instanceof ApiError && err.status === 404
         ? "Série não encontrada, pois a operação expirou ou a variável não pertence a ela."
         : "Não foi possível carregar a série da variável.";
-      setSeriesErrors((current) => ({ ...current, [variableId]: message }));
+      setPlotErrors((current) => ({ ...current, [variableId]: message }));
     } finally {
-      setSeriesLoading((current) => {
+      setPlotLoading((current) => {
         const next = new Set(current);
         next.delete(variableId);
         return next;
@@ -912,7 +890,7 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                 </tr>
               </thead>
               <tbody>
-                {variables.map((v) => (
+                {rankedVariables.map((v) => (
                   <Fragment key={v.variable_id}>
                     <tr>
                       <td>
@@ -970,9 +948,10 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                         <td colSpan={9} className="bg-light">
                           {expanded.has(v.variable_id) && (
                             <CepVariableSeriesPanel
-                              series={seriesCache[v.variable_id] ?? null}
-                              loading={seriesLoading.has(v.variable_id)}
-                              error={seriesErrors[v.variable_id] ?? null}
+                              queryId={queryId}
+                              series={plotCache[v.variable_id] ?? null}
+                              loading={plotLoading.has(v.variable_id)}
+                              error={plotErrors[v.variable_id] ?? null}
                               variable={v}
                             />
                           )}

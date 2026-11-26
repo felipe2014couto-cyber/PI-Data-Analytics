@@ -30,6 +30,9 @@ import type {
   VisualRulesState,
   VisualConfigurationDocument,
   PiTagNormLimitsResponse,
+  ScaleMode,
+  AxisRangeConfig,
+  MetricLimits,
 } from "../types";
 import { DataFiltersPanel } from "../components/DataFiltersPanel";
 import { DEFAULT_ANALYSIS_MODEL } from "../constants/analysisModels";
@@ -75,7 +78,7 @@ import {
 import { createMetricConfiguration } from "../utils/analysisMetrics";
 import { buildVisualConfigurationDocument, normalizeVisualConfigurationDocument, type PersistablePageState } from "../utils/visualConfiguration";
 import { applyTimeAnalysisRule } from "../utils/timeAnalysisRule";
-import { assignProductionUnitAxes, buildProductionUnitTimeSeries, isLegacyProductionUnitRule, isProductionUnitRule } from "../utils/productionUnitChart";
+import { assignProductionUnitAxes, buildProductionUnitTimeSeries, isLegacyProductionUnitRule, isProductionUnitRule, productionUnitRuleLabel } from "../utils/productionUnitChart";
 import { resolveProductionUnitScope } from "../utils/productionUnitScope";
 import { normLimitErrorMessage, buildNormLimitSeries, type NormLimitSeries } from "../utils/normLimitSeries";
 import { effectiveNormLimitEnd } from "../utils/effectiveNormLimitEnd";
@@ -272,7 +275,14 @@ const INITIAL_COMPARISON: ComparisonState = {
   contextBEnd: "",
 };
 
-const INITIAL_VISUAL_RULES: VisualRulesState = { enabled: false, selectedSeriesInstanceId: null, bySeries: {} };
+const INITIAL_VISUAL_RULES: VisualRulesState = {
+  enabled: false,
+  selectedSeriesInstanceId: null,
+  bySeries: {},
+  scaleMode: "common",
+  yAxisRange: { auto: true, min: null, max: null },
+  secondaryYAxisRange: { auto: true, min: null, max: null },
+};
 
 function syncQualityConfig(
   prev: FiltersState,
@@ -339,6 +349,7 @@ export function DataVisualizationPage() {
   const [filterValidationError, setFilterValidationError] = useState<string | null>(null);
   const [comparison, setComparison] = useState<ComparisonState>(INITIAL_COMPARISON);
   const [visualRules, setVisualRules] = useState<VisualRulesState>(INITIAL_VISUAL_RULES);
+  const [sharedMarkers, setSharedMarkers] = useState<number[]>([]);
   const [resolvedLimitSeries, setResolvedLimitSeries] = useState<ChartSeries[]>([]);
   const limitAbortRef = useRef<AbortController | null>(null);
   const [rawNormResponses, setRawNormResponses] = useState<
@@ -928,9 +939,18 @@ export function DataVisualizationPage() {
     [chartGroups, filters.visualization, query.unitAnalysis],
   );
   const numericChartRaw = visualizationPlan?.numeric ?? null;
+  const effectiveScaleMode: ScaleMode = useMemo(() => {
+    if (visualRules.scaleMode === "separate") return "separate";
+    if (visualRules.scaleMode === "secondary") return "secondary";
+    if (seriesAssignments.some((a) => a.lineAxis === "secondary")) return "secondary";
+    return "common";
+  }, [visualRules.scaleMode, seriesAssignments]);
+
   const numericChart = useMemo(
-    () => (query.unitAnalysis) ? assignProductionUnitAxes(numericChartRaw) : applyLineAssignments(numericChartRaw, seriesAssignments),
-    [numericChartRaw, seriesAssignments, query.unitAnalysis],
+    () => (query.unitAnalysis)
+      ? assignProductionUnitAxes(numericChartRaw)
+      : applyLineAssignments(numericChartRaw, seriesAssignments, effectiveScaleMode),
+    [numericChartRaw, seriesAssignments, query.unitAnalysis, effectiveScaleMode],
   );
   const textualChart = visualizationPlan?.textual ?? null;
   const incompatibleSeries = visualizationPlan?.incompatibleSeries ?? [];
@@ -1276,11 +1296,93 @@ export function DataVisualizationPage() {
     setQuery(INITIAL_QUERY);
     setZoomQuery(INITIAL_ZOOM_QUERY);
     setFilterValidationError(null);
+    setSharedMarkers([]);
   };
+
+  const handleScaleModeChange = (mode: ScaleMode) => {
+    setVisualRules((prev) => ({ ...prev, scaleMode: mode }));
+  };
+
+  const handleYAxisRangeChange = (range: AxisRangeConfig) => {
+    setVisualRules((prev) => ({ ...prev, yAxisRange: range }));
+  };
+
+  const handleSecondaryYAxisRangeChange = (range: AxisRangeConfig) => {
+    setVisualRules((prev) => ({ ...prev, secondaryYAxisRange: range }));
+  };
+
+  const handleFitScaleToVisible = () => {
+    if (!numericChart || numericChart.series.length === 0) return;
+    const startMs = chartStart.getTime();
+    const endMs = chartEnd.getTime();
+
+    const computeRange = (targetSeries: ChartSeries[]): { min: number; max: number } | null => {
+      let minVal: number | null = null;
+      let maxVal: number | null = null;
+      for (const s of targetSeries) {
+        for (const pt of s.points) {
+          if (pt[0] >= startMs && pt[0] <= endMs && typeof pt[1] === "number" && Number.isFinite(pt[1])) {
+            const v = pt[1];
+            if (minVal === null || v < minVal) minVal = v;
+            if (maxVal === null || v > maxVal) maxVal = v;
+          }
+        }
+      }
+      if (minVal === null || maxVal === null) return null;
+      if (minVal === maxVal) {
+        const pad = Math.abs(minVal) * 0.1 || 1;
+        return {
+          min: Number((minVal - pad).toFixed(2)),
+          max: Number((maxVal + pad).toFixed(2)),
+        };
+      }
+      const pad = (maxVal - minVal) * 0.05;
+      return {
+        min: Number((minVal - pad).toFixed(2)),
+        max: Number((maxVal + pad).toFixed(2)),
+      };
+    };
+
+    if (visualRules.scaleMode === "secondary") {
+      const leftSeries = numericChart.series.filter((s) => s.yAxisIndex === 0);
+      const rightSeries = numericChart.series.filter((s) => s.yAxisIndex === 1);
+      const leftRange = computeRange(leftSeries);
+      const rightRange = computeRange(rightSeries);
+      setVisualRules((prev) => ({
+        ...prev,
+        yAxisRange: leftRange ? { auto: false, min: leftRange.min, max: leftRange.max } : prev.yAxisRange,
+        secondaryYAxisRange: rightRange ? { auto: false, min: rightRange.min, max: rightRange.max } : prev.secondaryYAxisRange,
+      }));
+    } else {
+      const range = computeRange(numericChart.series);
+      if (range) {
+        setVisualRules((prev) => ({
+          ...prev,
+          yAxisRange: { auto: false, min: range.min, max: range.max },
+        }));
+      }
+    }
+  };
+
+  const activeMetricLimits = useMemo<MetricLimits | null>(() => {
+    if (metricConfiguration.kind === "specification" || metricConfiguration.kind === "errorCapability") {
+      return {
+        lowerSpecification: metricConfiguration.lowerSpecification,
+        upperSpecification: metricConfiguration.upperSpecification,
+      };
+    }
+    if (metricConfiguration.kind === "control" || metricConfiguration.kind === "oocError") {
+      return {
+        lowerControl: metricConfiguration.lowerControl,
+        upperControl: metricConfiguration.upperControl,
+      };
+    }
+    return null;
+  }, [metricConfiguration]);
 
   const openHistoricalReload = (overrideDetails?: HistoricalErrorDetails | null) => {
     const details = overrideDetails ?? query.errorDetails;
-    if (user?.role !== "admin" || !details?.reload_available) return;
+    if (user?.role !== "superadmin" || !details?.reload_available) return;
     const tagIds = (details.affected_tags ?? []).map((entry) => entry.tag_id);
     const period = details.requested_period ?? (query.resolvedPeriod ? {
       start: query.resolvedPeriod.startTime,
@@ -1355,9 +1457,6 @@ export function DataVisualizationPage() {
     if (comparison.type === "categories" && !comparison.contextBCategoryId) return "Selecione a categoria do Contexto B.";
     if ((comparison.type === "equipments" || comparison.type === "categories") && !comparison.contextBTagIds.length) {
       return "Selecione ao menos uma tag no Contexto B.";
-    }
-    if (filters.analysisModel !== "unit" && (filters.visualization === "automatic" || filters.visualization === "line") && !assignmentValidation.validAxes) {
-      return assignmentValidation.axisErrors[0];
     }
     return null;
   };
@@ -2744,11 +2843,7 @@ export function DataVisualizationPage() {
                     tags={seriesConfigurationTags}
                     showScatter={filters.visualization === "scatter"}
                     automaticUnitAxes={filters.analysisModel === "unit"}
-                    errors={[
-                      ...(filters.analysisModel !== "unit" && (filters.visualization === "automatic" || filters.visualization === "line")
-                        ? assignmentValidation.axisErrors : []),
-                      ...(filters.visualization === "scatter" ? assignmentValidation.scatterErrors : []),
-                    ]}
+                    errors={filters.visualization === "scatter" ? assignmentValidation.scatterErrors : []}
                     onMove={(tagId, direction) =>
                       setSeriesAssignments((current) => moveAssignment(current, tagId, direction))
                     }
@@ -2857,7 +2952,7 @@ export function DataVisualizationPage() {
                       Janela solicitada: {new Date(zoomQuery.errorDetails.requested_period.start).toLocaleString("pt-BR", { timeZone: APPLICATION_TIMEZONE })} até {new Date(zoomQuery.errorDetails.requested_period.end).toLocaleString("pt-BR", { timeZone: APPLICATION_TIMEZONE })}
                     </div>
                   ) : null}
-                  {zoomQuery.errorDetails?.reload_available && user?.role === "admin" ? (
+                  {zoomQuery.errorDetails?.reload_available && user?.role === "superadmin" ? (
                     <Button
                       variant="warning"
                       size="sm"
@@ -2893,7 +2988,7 @@ export function DataVisualizationPage() {
                   {query.errorDetails?.data_available_until ? (
                     <div className="small">Dados disponíveis até: {new Date(query.errorDetails.data_available_until).toLocaleString("pt-BR", { timeZone: APPLICATION_TIMEZONE })}</div>
                   ) : null}
-                  {query.errorDetails?.reload_available && user?.role === "admin" ? (
+                  {query.errorDetails?.reload_available && user?.role === "superadmin" ? (
                     <Button variant="warning" size="sm" className="mt-2 me-2" onClick={() => openHistoricalReload()} data-testid="historical-reload-button">
                       Recarregar período
                     </Button>
@@ -2950,31 +3045,225 @@ export function DataVisualizationPage() {
                           </ul>
                         </Alert>
                       ) : null}
-                      <TimeSeriesChart
-                        chart={numericChart}
-                        equipment={chartEquipmentTitle}
-                        start={chartStart}
-                        end={chartEnd}
-                        baseStart={baseStart}
-                        baseEnd={baseEnd}
-                        isZoomed={Boolean(zoomedRange)}
-                        mode={filters.mode}
-                        titleLabel={
-                          query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? "Atendido (%) por UM" : query.unitAnalysis ? "Agregados por UM" : filters.visualization === "line" ? "Linha temporal" : undefined
-                        }
-                        visualRules={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? undefined : visualRules}
-                        limitSeries={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? [] : resolvedLimitSeries}
-                        normLimitSeries={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? [] : displayedNormLimitSeries}
-                        hidePhysicalNormLimits={filters.analysisModel === "unit" && filters.timeAnalysisRule === "OOC"}
-                        umSeries={umChartSeries}
-                        unitBands={unitContext && selectedTagIds.includes(unitContext.um_tag_id) ? unitContext.segments.map(segment => ({ start: Date.parse(segment.start_time), end: Date.parse(segment.end_time), label: segment.um_value ?? "Sem UM" })) : undefined}
-                        syncGroup={TIME_CHART_SYNC_GROUP}
-                        enableZoomKeyboardUndo
-                        zoomSnapshotKey={zoomCacheKey(chartStart, chartEnd)}
-                        zoomDataContextKey={query.zoomContextKey ?? null}
-                        onVisibleWindowChange={handleVisibleWindowChange}
-                        onRestoreInitialZoom={handleRestoreInitialZoom}
-                      />
+
+                      {/* Alerta de unidades distintas na escala comum */}
+                      {numericChart.series.length > 1 &&
+                      (visualRules.scaleMode ?? "common") === "common" &&
+                      new Set(numericChart.series.map((s) => s.unit?.trim() || "Sem unidade")).size > 1 ? (
+                        <Alert variant="warning" className="py-2 mb-2 small" data-testid="distinct-units-warning">
+                          <strong>Atenção:</strong> As séries selecionadas possuem unidades de medida diferentes ({Array.from(new Set(numericChart.series.map((s) => s.unit?.trim() || "Sem unidade"))).join(", ")}). A escala comum compartilha o mesmo eixo Y, mas não torna as grandezas diretamente comparáveis.
+                        </Alert>
+                      ) : null}
+
+                      {/* Notificação de eixos independentes no modo secundário */}
+                      {numericChart.series.length > 1 &&
+                      (visualRules.scaleMode ?? "common") === "secondary" ? (
+                        <Alert variant="info" className="py-2 mb-2 small" data-testid="secondary-scale-info">
+                          <strong>Eixos independentes:</strong> O gráfico utiliza eixos distintos (Eixo esquerdo e Eixo direito) com escalas e unidades identificadas para cada série.
+                        </Alert>
+                      ) : null}
+
+                      {/* Painéis separados ou gráfico unificado */}
+                      {numericChart.series.length > 1 && visualRules.scaleMode === "separate" ? (
+                        <div data-testid="separate-panels" className="d-flex flex-column gap-3">
+                          <Alert variant="info" className="py-2 mb-0 small" data-testid="separate-scale-info">
+                            <strong>Painéis separados:</strong> Cada série é exibida em seu próprio painel com escala e eixo Y independentes.
+                          </Alert>
+                          {numericChart.series.map((singleSeries) => {
+                            const seriesKey = singleSeries.seriesInstanceId ?? `tag:${singleSeries.tagId}`;
+                            const seriesConfig = visualRules.bySeries[seriesKey];
+                            const seriesRange: AxisRangeConfig = seriesConfig?.axisRange ?? {
+                              auto: true,
+                              min: null,
+                              max: null,
+                            };
+
+                            const handleSeriesRangeChange = (newRange: AxisRangeConfig) => {
+                              setVisualRules((prev) => ({
+                                ...prev,
+                                bySeries: {
+                                  ...prev.bySeries,
+                                  [seriesKey]: {
+                                    ...(prev.bySeries[seriesKey] || EMPTY_VISUAL_CONFIGURATION(seriesKey)),
+                                    axisRange: newRange,
+                                  },
+                                },
+                              }));
+                            };
+
+                            const handleSeriesFitToVisible = () => {
+                              const startMs = chartStart.getTime();
+                              const endMs = chartEnd.getTime();
+                              let minVal: number | null = null;
+                              let maxVal: number | null = null;
+                              for (const pt of singleSeries.points) {
+                                if (
+                                  pt[0] >= startMs &&
+                                  pt[0] <= endMs &&
+                                  typeof pt[1] === "number" &&
+                                  Number.isFinite(pt[1])
+                                ) {
+                                  const v = pt[1];
+                                  if (minVal === null || v < minVal) minVal = v;
+                                  if (maxVal === null || v > maxVal) maxVal = v;
+                                }
+                              }
+                              if (minVal === null || maxVal === null) return;
+                              const pad =
+                                minVal === maxVal ? Math.abs(minVal) * 0.1 || 1 : (maxVal - minVal) * 0.05;
+                              const fitMin = Number((minVal - pad).toFixed(2));
+                              const fitMax = Number((maxVal + pad).toFixed(2));
+                              handleSeriesRangeChange({ auto: false, min: fitMin, max: fitMax });
+                            };
+
+                            const singleResolvedLimits = resolvedLimitSeries.filter(
+                              (s) => (s.seriesInstanceId ?? `tag:${s.tagId}`) === seriesKey
+                            );
+                            const singleNormLimits = displayedNormLimitSeries.filter(
+                              (s) => s.seriesInstanceId === seriesKey
+                            );
+
+                            const singleChart = {
+                              ...numericChart,
+                              series: [{ ...singleSeries, yAxisIndex: 0 }],
+                              units: [singleSeries.unit?.trim() || "Sem unidade"],
+                              yAxisLabels: [singleSeries.unit?.trim() || "Sem unidade"],
+                              totalSeries: 1,
+                            };
+                            return (
+                              <Card
+                                key={singleSeries.seriesInstanceId ?? singleSeries.tagId}
+                                className="border"
+                                data-testid={`series-panel-${singleSeries.tagId}`}
+                              >
+                                <Card.Header className="bg-light d-flex justify-content-between align-items-center py-2 px-3">
+                                  <div>
+                                    <strong>{singleSeries.displayName}</strong>
+                                    <span className="text-muted ms-2 small">{singleSeries.tagName}</span>
+                                  </div>
+                                  <div className="d-flex align-items-center gap-2">
+                                    <span className="badge bg-secondary">
+                                      {singleSeries.unit?.trim() || "Sem unidade"}
+                                    </span>
+                                    <span className="badge bg-info text-dark">
+                                      {seriesRange &&
+                                      !seriesRange.auto &&
+                                      seriesRange.min !== null &&
+                                      seriesRange.max !== null
+                                        ? `Escala manual: [${seriesRange.min}, ${seriesRange.max}]`
+                                        : "Escala independente (Automática)"}
+                                    </span>
+                                  </div>
+                                </Card.Header>
+                                <Card.Body className="p-0 pt-2">
+                                  <TimeSeriesChart
+                                    chart={singleChart}
+                                    equipment={chartEquipmentTitle}
+                                    start={chartStart}
+                                    end={chartEnd}
+                                    baseStart={baseStart}
+                                    baseEnd={baseEnd}
+                                    isZoomed={Boolean(zoomedRange)}
+                                    mode={filters.mode}
+                                    scaleMode="separate"
+                                    onScaleModeChange={handleScaleModeChange}
+                                    yAxisRange={seriesRange}
+                                    onYAxisRangeChange={handleSeriesRangeChange}
+                                    secondaryYAxisRange={undefined}
+                                    onSecondaryYAxisRangeChange={undefined}
+                                    onFitScaleToVisible={handleSeriesFitToVisible}
+                                    scaleSeries={seriesConfigurationTags.filter(
+                                      (t) =>
+                                        (t.seriesInstanceId ?? t.tagId) ===
+                                        (singleSeries.seriesInstanceId ?? singleSeries.tagId)
+                                    )}
+                                    seriesAssignments={seriesAssignments}
+                                    onSeriesAxisChange={(tagId, axis) =>
+                                      setSeriesAssignments((current) => setLineAxis(current, tagId, axis))
+                                    }
+                                    visualization={filters.visualization}
+                                    metricLimits={activeMetricLimits}
+                                    metricLabel={filters.timeAnalysisRule ? productionUnitRuleLabel(filters.timeAnalysisRule) : null}
+                                    titleLabel={
+                                      query.unitAnalysis && filters.timeAnalysisRule === "OOC"
+                                        ? "Atendido (%) por UM"
+                                        : query.unitAnalysis
+                                        ? "Agregados por UM"
+                                        : filters.visualization === "line"
+                                        ? "Linha temporal"
+                                        : undefined
+                                    }
+                                    limitSeries={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? [] : singleResolvedLimits}
+                                    normLimitSeries={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? [] : singleNormLimits}
+                                    hidePhysicalNormLimits={filters.analysisModel === "unit" && filters.timeAnalysisRule === "OOC"}
+                                    umSeries={umChartSeries}
+                                    unitBands={
+                                      unitContext && selectedTagIds.includes(unitContext.um_tag_id)
+                                        ? unitContext.segments.map((segment) => ({
+                                            start: Date.parse(segment.start_time),
+                                            end: Date.parse(segment.end_time),
+                                            label: segment.um_value ?? "Sem UM",
+                                          }))
+                                        : undefined
+                                    }
+                                    syncGroup={TIME_CHART_SYNC_GROUP}
+                                    markers={sharedMarkers}
+                                    onMarkersChange={setSharedMarkers}
+                                    enableZoomKeyboardUndo
+                                    zoomSnapshotKey={zoomCacheKey(chartStart, chartEnd)}
+                                    zoomDataContextKey={query.zoomContextKey ?? null}
+                                    onVisibleWindowChange={handleVisibleWindowChange}
+                                    onRestoreInitialZoom={handleRestoreInitialZoom}
+                                  />
+                                </Card.Body>
+                              </Card>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <TimeSeriesChart
+                          chart={numericChart}
+                          equipment={chartEquipmentTitle}
+                          start={chartStart}
+                          end={chartEnd}
+                          baseStart={baseStart}
+                          baseEnd={baseEnd}
+                          isZoomed={Boolean(zoomedRange)}
+                          mode={filters.mode}
+                          scaleMode={visualRules.scaleMode ?? "common"}
+                          onScaleModeChange={handleScaleModeChange}
+                          yAxisRange={visualRules.yAxisRange}
+                          onYAxisRangeChange={handleYAxisRangeChange}
+                          secondaryYAxisRange={visualRules.secondaryYAxisRange}
+                          onSecondaryYAxisRangeChange={handleSecondaryYAxisRangeChange}
+                          onFitScaleToVisible={handleFitScaleToVisible}
+                          scaleSeries={seriesConfigurationTags}
+                          seriesAssignments={seriesAssignments}
+                          onSeriesAxisChange={(tagId, axis) =>
+                            setSeriesAssignments((current) => setLineAxis(current, tagId, axis))
+                          }
+                          visualization={filters.visualization}
+                          metricLimits={activeMetricLimits}
+                          metricLabel={filters.timeAnalysisRule ? productionUnitRuleLabel(filters.timeAnalysisRule) : null}
+                          titleLabel={
+                            query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? "Atendido (%) por UM" : query.unitAnalysis ? "Agregados por UM" : filters.visualization === "line" ? "Linha temporal" : undefined
+                          }
+                          visualRules={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? undefined : visualRules}
+                          limitSeries={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? [] : resolvedLimitSeries}
+                          normLimitSeries={query.unitAnalysis && filters.timeAnalysisRule === "OOC" ? [] : displayedNormLimitSeries}
+                          hidePhysicalNormLimits={filters.analysisModel === "unit" && filters.timeAnalysisRule === "OOC"}
+                          umSeries={umChartSeries}
+                          unitBands={unitContext && selectedTagIds.includes(unitContext.um_tag_id) ? unitContext.segments.map(segment => ({ start: Date.parse(segment.start_time), end: Date.parse(segment.end_time), label: segment.um_value ?? "Sem UM" })) : undefined}
+                          syncGroup={TIME_CHART_SYNC_GROUP}
+                          markers={sharedMarkers}
+                          onMarkersChange={setSharedMarkers}
+                          enableZoomKeyboardUndo
+                          zoomSnapshotKey={zoomCacheKey(chartStart, chartEnd)}
+                          zoomDataContextKey={query.zoomContextKey ?? null}
+                          onVisibleWindowChange={handleVisibleWindowChange}
+                          onRestoreInitialZoom={handleRestoreInitialZoom}
+                        />
+                      )}
                     </div>
                   ) : null}
                   {!query.unitAnalysis && numericChart && filters.visualization === "histogram" ? (
@@ -3054,7 +3343,10 @@ export function DataVisualizationPage() {
                         isZoomed={Boolean(zoomedRange)}
                         mode={filters.mode}
                         visualRules={visualRules}
+                        enableScaleControl={false}
                         syncGroup={TIME_CHART_SYNC_GROUP}
+                        markers={sharedMarkers}
+                        onMarkersChange={setSharedMarkers}
                         enableZoomKeyboardUndo={!numericChart || filters.visualization === "states"}
                         zoomSnapshotKey={zoomCacheKey(chartStart, chartEnd)}
                         zoomDataContextKey={query.zoomContextKey ?? null}

@@ -30,7 +30,7 @@ def auth_client():
     with TestClient(app, backend_options={"use_uvloop": True}) as client: yield client
 
 
-def create_user(db: Session, username="admin", role="admin", active=True, password=PASSWORD, pending=False):
+def create_user(db: Session, username="admin", role="superadmin", active=True, password=PASSWORD, pending=False):
     user = UserService(db).create(UserCreate(username=username, password=password, role=role, is_active=active))
     if not pending:
         user.must_change_password = False; db.commit(); db.refresh(user)
@@ -83,7 +83,7 @@ def test_password_limits_are_enforced_by_api_schemas(auth_client, db_session):
 
 def test_first_admin_service_and_no_default_password(db_session):
     user = UserService(db_session).create_first_admin("root", PASSWORD)
-    assert user.role == UserRole.ADMIN
+    assert user.role == UserRole.SUPERADMIN
     with pytest.raises(Exception): UserService(db_session).create_first_admin("other", PASSWORD)
     with pytest.raises(ValueError): hash_password("")
 

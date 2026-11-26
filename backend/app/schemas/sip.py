@@ -1,6 +1,6 @@
 """Contracts for reusable SIP Oracle SELECT sources."""
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -42,7 +42,7 @@ class SipSourceResponse(SipSourceCreate):
     updated_at: datetime
 
 
-class SipDatabaseTagCreate(BaseModel):
+class SipDatabaseTagBase(BaseModel):
     equipment_id: int = Field(gt=0)
     section_id: Optional[int] = Field(default=None, gt=0)
     variable_type_id: int = Field(gt=0)
@@ -52,7 +52,11 @@ class SipDatabaseTagCreate(BaseModel):
     active: bool = True
 
 
-class SipDatabaseTagResponse(SipDatabaseTagCreate):
+class SipDatabaseTagCreate(SipDatabaseTagBase):
+    row_limit: Literal[1] | None = None
+
+
+class SipDatabaseTagResponse(SipDatabaseTagBase):
     model_config = ConfigDict(from_attributes=True)
     id: int
     created_at: datetime

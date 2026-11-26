@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db_session, require_admin
+from app.api.deps import get_db_session, require_superadmin
 from app.core.config import settings
 from app.models.postgres import PiBackfillJob, PiIngestionState
 from app.models.user import User
@@ -97,7 +97,7 @@ def ingestion_health(db: Session = Depends(get_db_session)) -> PiHealth:
 @router.get("/workers/status", summary="Status detalhado dos workers integrados")
 def workers_status(
     db: Session = Depends(get_db_session),
-    user: User = Depends(require_admin),
+    user: User = Depends(require_superadmin),
 ) -> dict:
     """Expose comprehensive worker observability without credentials."""
     from app.workers.supervisor import ingestion_status, backfill_status

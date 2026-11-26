@@ -40,7 +40,7 @@ class CoverageService:
         if start >= end:
             return []
         mode, interval_seconds = normalize_mode(mode, interval_seconds)
-        stmt = select(PiIngestionCoverage).where(
+        stmt = select(PiIngestionCoverage.range_start, PiIngestionCoverage.range_end).where(
             and_(
                 PiIngestionCoverage.tag_id == tag_id,
                 PiIngestionCoverage.mode == mode,
@@ -51,7 +51,7 @@ class CoverageService:
             )
         ).order_by(PiIngestionCoverage.range_start.asc())
 
-        coverages = db.execute(stmt).scalars().all()
+        coverages = db.execute(stmt).all()
 
         if not coverages:
             return []

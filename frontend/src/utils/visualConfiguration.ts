@@ -38,7 +38,19 @@ export function normalizeVisualConfigurationDocument(
   timezone: TimezoneId,
 ): PersistablePageState {
   const saved = document.sidebar_state;
-  const visualRules = { ...document.visual_rules, queryMode: "recorded" as const };
+  const visualRules = {
+    ...document.visual_rules,
+    queryMode: "recorded" as const,
+    ...(document.visual_rules?.scaleMode !== undefined || defaults.visualRules?.scaleMode !== undefined
+      ? { scaleMode: document.visual_rules?.scaleMode ?? defaults.visualRules?.scaleMode ?? "common" }
+      : {}),
+    ...(document.visual_rules?.yAxisRange !== undefined || defaults.visualRules?.yAxisRange !== undefined
+      ? { yAxisRange: document.visual_rules?.yAxisRange ?? defaults.visualRules?.yAxisRange ?? { auto: true, min: null, max: null } }
+      : {}),
+    ...(document.visual_rules?.secondaryYAxisRange !== undefined || defaults.visualRules?.secondaryYAxisRange !== undefined
+      ? { secondaryYAxisRange: document.visual_rules?.secondaryYAxisRange ?? defaults.visualRules?.secondaryYAxisRange ?? { auto: true, min: null, max: null } }
+      : {}),
+  };
   if (!saved) {
     return copy({
       ...defaults,

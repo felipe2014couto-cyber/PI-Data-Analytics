@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Modal, Form, Button, Table } from "react-bootstrap";
 
-import { equipmentsApi } from "../api";
-import type { Equipment, EquipmentCreate, EquipmentUpdate } from "../types";
+import { equipmentsApi, piTagsApi } from "../api";
+import type { Equipment, EquipmentCreate, EquipmentUpdate, PiTag } from "../types";
 import { ActiveBadge } from "../components/ActiveBadge";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { EmptyState } from "../components/EmptyState";
@@ -20,9 +20,13 @@ interface FormState {
   name: string;
   description: string;
   active: boolean;
+  cep_operating_tag_id: string;
+  cep_operating_operator: NonNullable<Equipment["cep_operating_operator"]> | "";
+  cep_operating_value: string;
+  cep_um_exclusions: string;
 }
 
-const EMPTY_FORM: FormState = { code: "", name: "", description: "", active: true };
+const EMPTY_FORM: FormState = { code: "", name: "", description: "", active: true, cep_operating_tag_id: "", cep_operating_operator: "", cep_operating_value: "", cep_um_exclusions: "" };
 
 export function EquipmentsPage() {
   const [items, setItems] = useState<Equipment[]>([]);
@@ -86,13 +90,58 @@ export function EquipmentsPage() {
     setShowFormModal(true);
   };
 
+  const [piTags, setPiTags] = useState<PiTag[]>([]);
+  const [tagDraft, setTagDraft] = useState<string | null>(null);
+  const selectedTag = piTags.find(tag => String(tag.id) === form.cep_operating_tag_id);
+  const tagOptions = piTags.filter(tag => tag.active && tag.equipment_id === editing?.id);
+  const tagOptionValue = (tag: PiTag) => tagOptions.some(other => other.id !== tag.id && other.pi_tag_name === tag.pi_tag_name)
+    ? `${tag.pi_tag_name} · ${tag.pi_server} (#${tag.id})`
+    : tag.pi_tag_name;
+  const updateTag = (value: string) => {
+    const tag = tagOptions.find(option => tagOptionValue(option) === value);
+    if (value && !tag) {
+      setTagDraft(value);
+      return;
+    }
+    setTagDraft(null);
+    const tagId = tag ? String(tag.id) : "";
+    setForm(previous => previous.cep_operating_tag_id === tagId ? previous : {
+      ...previous,
+      cep_operating_tag_id: tagId,
+      cep_operating_operator: tag ? (tag.data_type === "NUMERIC" ? "gt" : "eq") : "",
+      cep_operating_value: "",
+    });
+  };
+
+  useEffect(() => {
+    if (!showFormModal || !editing) return;
+    let current = true;
+    setPiTags([]);
+    const loadTags = async () => {
+      const query = { equipment_id: editing.id, page_size: 200, active: true };
+      const first = await piTagsApi.list({ ...query, page: 1 });
+      const tags = [...first.items];
+      for (let page = 2; page <= first.pages; page += 1) {
+        tags.push(...(await piTagsApi.list({ ...query, page })).items);
+      }
+      if (current) setPiTags(tags);
+    };
+    void loadTags().catch(error => { if (current) setFormError(error); });
+    return () => { current = false; };
+  }, [showFormModal, editing]);
+
   const openEdit = (item: Equipment) => {
     setEditing(item);
+    setTagDraft(null);
     setForm({
       code: item.code,
       name: item.name,
       description: item.description ?? "",
       active: item.active,
+      cep_operating_tag_id: String(item.cep_operating_tag_id ?? ""),
+      cep_operating_operator: item.cep_operating_operator ?? "",
+      cep_operating_value: item.cep_operating_value ?? "",
+      cep_um_exclusions: item.cep_um_exclusions ?? "",
     });
     setFormError(null);
     setShowFormModal(true);
@@ -103,11 +152,13 @@ export function EquipmentsPage() {
     setSubmitting(true);
     setFormError(null);
     try {
+      if (editing && tagDraft !== null) throw new Error("Selecione uma das sugestões de tag.");
       const payload = {
         code: form.code.trim(),
         name: form.name.trim(),
         description: form.description.trim() || null,
         active: form.active,
+        cep_um_exclusions: form.cep_um_exclusions.trim() || null,
       } satisfies EquipmentCreate;
       if (editing) {
         const update: EquipmentUpdate = {
@@ -115,8 +166,26 @@ export function EquipmentsPage() {
           name: form.name.trim(),
           description: form.description.trim() || null,
           active: form.active,
+          cep_um_exclusions: form.cep_um_exclusions.trim() || null,
+          ...(form.cep_operating_tag_id !== String(editing.cep_operating_tag_id ?? "")
+            || form.cep_operating_operator !== (editing.cep_operating_operator ?? "")
+            || form.cep_operating_value !== (editing.cep_operating_value ?? "")
+            ? {
+                cep_operating_tag_id: form.cep_operating_tag_id ? Number(form.cep_operating_tag_id) : null,
+                cep_operating_operator: form.cep_operating_operator || null,
+                cep_operating_value: form.cep_operating_tag_id ? form.cep_operating_value : null,
+              }
+            : {}),
         };
-        await equipmentsApi.update(editing.id, update);
+        const saved = await equipmentsApi.update(editing.id, update);
+        if ("cep_operating_tag_id" in update && (
+          saved.cep_operating_tag_id !== update.cep_operating_tag_id
+          || saved.cep_operating_operator !== update.cep_operating_operator
+          || saved.cep_operating_value !== update.cep_operating_value
+        )) {
+          throw new Error("A API não confirmou o salvamento da condição de funcionamento no CEP.");
+        }
+        setItems(current => current.map(item => item.id === saved.id ? saved : item));
         setSuccessMessage("Equipamento atualizado com sucesso.");
       } else {
         await equipmentsApi.create(payload);
@@ -309,6 +378,12 @@ export function EquipmentsPage() {
                 maxLength={255}
               />
             </Form.Group>
+            <Form.Group className="mb-3" controlId="equipment-um-exclusions">
+              <Form.Label>Excluir UMs que contêm</Form.Label>
+              <Form.Control value={form.cep_um_exclusions} maxLength={500} placeholder="Ex.: BOB, TIRA"
+                onChange={event => setForm(prev => ({ ...prev, cep_um_exclusions: event.target.value }))} />
+              <Form.Text>Separe os trechos por vírgulas. Vale para conformidade por UM e produção por turno.</Form.Text>
+            </Form.Group>
             <Form.Group className="mb-3" controlId="equipment-description">
               <Form.Label>Descricao</Form.Label>
               <Form.Control
@@ -319,6 +394,42 @@ export function EquipmentsPage() {
                 maxLength={500}
               />
             </Form.Group>
+            {editing ? (
+            <div className="border rounded p-3 mb-3 bg-light">
+              <h6 className="mb-1">Funcionamento do equipamento no CEP</h6>
+              <Form.Text className="d-block text-muted mb-3">
+                Quando configurada, a análise calcula conformidade somente nos instantes em que esta condição é atendida. Sem tag, o cálculo permanece como hoje.
+              </Form.Text>
+              <Form.Group className="mb-3" controlId="equipment-cep-operating-tag">
+                <Form.Label>Tag de estado</Form.Label>
+                <Form.Control
+                  autoComplete="off"
+                  list="equipment-cep-tag-options"
+                  placeholder="Digite o nome da tag"
+                  value={tagDraft ?? (selectedTag ? tagOptionValue(selectedTag) : form.cep_operating_tag_id ? `Tag #${form.cep_operating_tag_id}` : "")}
+                  onChange={event => updateTag(event.target.value)}
+                />
+                <datalist id="equipment-cep-tag-options">
+                  {tagOptions.map(tag => <option key={tag.id} value={tagOptionValue(tag)} />)}
+                </datalist>
+              </Form.Group>
+              {tagDraft === null && selectedTag && (() => {
+                const numeric = selectedTag.data_type === "NUMERIC";
+                return <div className="d-flex gap-2">
+                  <Form.Select aria-label="Comparador de funcionamento" value={form.cep_operating_operator}
+                    onChange={event => setForm(prev => ({ ...prev, cep_operating_operator: event.target.value as FormState["cep_operating_operator"] }))}>
+                    {numeric ? <><option value="gt">Maior que</option><option value="gte">Maior ou igual</option><option value="eq">Igual</option><option value="ne">Diferente</option><option value="lt">Menor que</option><option value="lte">Menor ou igual</option></>
+                      : <><option value="eq">Igual</option><option value="contains">Contém</option></>}
+                  </Form.Select>
+                  <Form.Control aria-label="Valor de funcionamento" value={form.cep_operating_value}
+                    type={numeric ? "number" : "text"} step="any" required
+                    onChange={event => setForm(prev => ({ ...prev, cep_operating_value: event.target.value }))}
+                    placeholder={numeric ? "Valor numérico" : "Texto esperado"} />
+                </div>;
+              })()}
+            </div>
+
+            ) : <Form.Text className="d-block mb-3">Cadastre o equipamento e sua tag PI para configurar o funcionamento no CEP.</Form.Text>}
             <Form.Check
               type="switch"
               id="equipment-active"

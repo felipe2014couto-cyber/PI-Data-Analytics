@@ -1,0 +1,772 @@
+import { useEffect, useRef, useState } from "react";
+import type { PointerEvent } from "react";
+import { Alert, Button, Form, Modal, ProgressBar } from "react-bootstrap";
+import { cepApi, equipmentsApi, sectionsApi } from "../api";
+import { DashboardTagFields, DashboardTagVisualization, dashboardVisualizations, emptyTagVisualization } from "../components/DashboardTagVisualization";
+import type { TagVisualization } from "../components/DashboardTagVisualization";
+import { EChartsWrapper } from "../components/EChartsWrapper";
+import { PageHeader } from "../components/PageHeader";
+import type { CepAnalysisResult, CepVariableResult, CepVariableSeries, Section } from "../types";
+import { APPLICATION_TIMEZONE, formatDateTimeLocal, resolveTimePeriod } from "../utils/timePeriod";
+import "./Rb3Dashboard.css";
+
+const widgets = [
+  { id: "overall", title: "Conformidade geral", size: 4, target: 90 },
+  { id: "oven", title: "Forno", size: 2, target: 80, section: "FORNO" },
+  { id: "blast", title: "Jatos de granalha", size: 2, target: 90, section: "JATOS DE GRANALHA" },
+  { id: "chemical", title: "Decapagem química", size: 2, target: 90, section: "DECAPAGEM QUIMICA" },
+  { id: "breaker", title: "Quebrador de carepa", size: 2, target: 80, section: "QUEBRADOR DE CAREPA" },
+  { id: "acid1", title: "Decapagem sulfúrica 1", size: 3, target: 85, section: "DECAPAGEM SULFURICA 1" },
+  { id: "acid2", title: "Decapagem sulfúrica 2", size: 3, target: 85, section: "DECAPAGEM SULFURICA 2" },
+  { id: "brushes", title: "Escovadores", size: 3, target: 95, section: "ESCOVADORES" },
+  { id: "speed", title: "Conformidade da velocidade", size: 3 },
+  { id: "ranking", title: "Ranking CEP", size: 7 },
+  { id: "speedTrend", title: "Tendência de velocidade", size: 5 },
+  { id: "unit", title: "Conformidade por UM", size: 4 },
+  { id: "shift", title: "Conformidade por turno", size: 4 },
+  { id: "production", title: "Produção por turno", size: 4 },
+];
+
+type Rectangle = { x: number; y: number; width: number; height: number };
+const newIndicatorId = "unconfigured";
+const manualValueId = "manual-value";
+const tagDataId = "tag-data";
+const sectionIndicatorId = (id: number) => `cep-section:${id}`;
+const isSectionIndicator = (id: string) => /^cep-section:[1-9]\d*$/.test(id);
+const lightBands = [
+  { key: "below", label: "Abaixo do limite inferior" },
+  { key: "within", label: "Entre os limites (inclusive)" },
+  { key: "above", label: "Acima do limite superior" },
+] as const;
+const defaultLight = { enabled: false, lower: "50", upper: "80", below: "#dc3545", within: "#ffc107", above: "#198754" };
+type CepCardSettings = { goal: string; light: typeof defaultLight };
+type Placement = { id: string; size: number; height?: number; rect?: Rectangle; indicatorId?: string; title?: string; value?: string; unit?: string; tagVisualization?: TagVisualization; cepSettings?: CepCardSettings };
+type CardDraft = { id: string; title: string; contentId: string; value: string; unit: string; tagVisualization: TagVisualization; cepSettings: CepCardSettings };
+const resizeEdges = ["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const;
+type ResizeEdge = typeof resizeEdges[number];
+type Gesture = { mode: "move" | ResizeEdge; x: number; y: number; rect: Rectangle; canvasWidth: number; placements: Placement[] };
+type Period = { hours: number; start: string; end: string; refresh: number; fixed: boolean };
+type Snapshot = { result: CepAnalysisResult; sections: Section[]; speed: CepVariableSeries | null; updatedAt: Date };
+const defaults: Period = { hours: 24, start: "", end: "", refresh: 0, fixed: false };
+const layout = widgets.map(({ id, size }) => ({ id, size }));
+const number = new Intl.NumberFormat("pt-BR");
+const percent = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 2 });
+const dateTime = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short", timeZone: "America/Sao_Paulo" });
+const normalize = (value: string) => value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/_/g, " ").toUpperCase();
+const evaluated = (variable: CepVariableResult) => variable.conformant + variable.non_conformant;
+const isSpeed = (variable: CepVariableResult) => /VELOCIDADE|^VEL$/i.test(variable.name) || /(^|_)VEL(OCIDADE)?(_|$)/i.test(variable.code)
+  || /_VEL_PROC_/i.test(variable.reading_tag_name ?? "");
+
+const CARD_GAP = 8;
+
+function pushNeighbors(items: Placement[], id: string, rectangle: Rectangle, direction: 1 | -1): Placement[] {
+  const occupied = [rectangle];
+  const positions = new Map([[id, rectangle]]);
+  const neighbors = items.filter(item => item.id !== id && item.rect)
+    .sort((left, right) => direction * (left.rect!.y - right.rect!.y));
+
+  for (const item of neighbors) {
+    const rect = { ...item.rect! };
+    // Move past each occupied rectangle until the entire card fits.
+    while (true) {
+      const collisions = occupied.filter(other =>
+        rect.x < other.x + other.width - 0.001 && rect.x + rect.width > other.x + 0.001
+        && rect.y < other.y + other.height + CARD_GAP && rect.y + rect.height + CARD_GAP > other.y,
+      );
+      if (!collisions.length) break;
+      if (direction === 1) {
+        rect.y = Math.max(...collisions.map(other => other.y + other.height + CARD_GAP));
+      } else {
+        rect.y = Math.min(...collisions.map(other => other.y - rect.height - CARD_GAP));
+        if (rect.y < 0) return pushNeighbors(items, id, rectangle, 1);
+      }
+    }
+    occupied.push(rect);
+    positions.set(item.id, rect);
+  }
+
+  return items.map(item => positions.has(item.id) ? { ...item, rect: positions.get(item.id) } : item);
+}
+
+function readLayout(key: string): Placement[] {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    if (!Array.isArray(raw)) return layout;
+    const stored: Placement[] = raw.filter(item => item && typeof item.id === "string" && !item.id.startsWith("shape-"));
+    if (new Set(stored.map(item => item.id)).size === stored.length
+      && layout.every(widget => stored.some(item => item.id === widget.id))
+      && stored.every(item => (widgets.some(widget => widget.id === item.id) || item.id.startsWith("indicator-"))
+        && (item.indicatorId === undefined || item.indicatorId === newIndicatorId || item.indicatorId === manualValueId || item.indicatorId === tagDataId
+          || isSectionIndicator(item.indicatorId) || widgets.some(widget => widget.id === item.indicatorId))
+        && (item.title === undefined || typeof item.title === "string")
+        && (item.value === undefined || typeof item.value === "string")
+        && (item.unit === undefined || typeof item.unit === "string")
+        && Number.isInteger(item.size) && item.size >= 2 && item.size <= 12
+        && (item.height === undefined || Number.isFinite(item.height) && item.height >= 140)
+        && (!item.rect || [item.rect.x, item.rect.y, item.rect.width, item.rect.height].every(Number.isFinite)
+          && item.rect.x >= 0 && item.rect.y >= 0 && item.rect.width > 0
+          && item.rect.x + item.rect.width <= 100.01 && item.rect.height >= 100))) return stored;
+  } catch {
+    // Use the initial layout if storage is unavailable.
+  }
+  return layout;
+}
+
+export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; editable: boolean }) {
+  const storageKey = `pi-rb3-grid:${dashboardId}`;
+  const [placements, setPlacements] = useState(() => readLayout(storageKey));
+  const [gridDraft, setGridDraft] = useState<Placement[] | null>(null);
+  const [cardMenu, setCardMenu] = useState<{ item: Placement; x: number; y: number } | null>(null);
+  const [cardDraft, setCardDraft] = useState<CardDraft | null>(null);
+  const grid = useRef<HTMLDivElement>(null);
+  const newIndicator = useRef<string | null>(null);
+  const gesture = useRef<Gesture | null>(null);
+  const [activeWidget, setActiveWidget] = useState<string | null>(null);
+  const [period, setPeriod] = useState(defaults);
+  const [filterDraft, setFilterDraft] = useState<Period | null>(null);
+  const [filterError, setFilterError] = useState("");
+  const [gridError, setGridError] = useState("");
+  const [range, setRange] = useState<{ startTime: string; endTime: string; relativePeriod: boolean } | null>(null);
+  const [catalogSections, setCatalogSections] = useState<Section[]>([]);
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [error, setError] = useState("");
+  const [progress, setProgress] = useState<number | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const [nextRun, setNextRun] = useState<number | null>(null);
+  const [clock, setClock] = useState(Date.now());
+  const [detail, setDetail] = useState<CepVariableResult | null>(null);
+  const [detailPlot, setDetailPlot] = useState<CepVariableSeries | null>(null);
+  const [detailError, setDetailError] = useState("");
+  const dashboard = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    let queryId: string | null = null;
+    let terminal = false;
+    let wake: (() => void) | undefined;
+    let pollingTimer: number | undefined;
+    setProgress(0);
+    setError("");
+    setSnapshot(null);
+    setNextRun(null);
+    async function load() {
+      try {
+        const end = new Date();
+        const range = period.fixed
+          ? resolveTimePeriod({ kind: "absolute", start: period.start, end: period.end, timezone: APPLICATION_TIMEZONE }, end)
+          : { startTime: new Date(end.getTime() - period.hours * 3600000).toISOString(), endTime: end.toISOString() };
+        setRange({ ...range, relativePeriod: !period.fixed });
+        const equipmentPage = await equipmentsApi.list({ search: "RB3", page: 1, page_size: 200 });
+        if (disposed) return;
+        const equipment = equipmentPage.items.find(item => item.code.toUpperCase() === "RB3");
+        if (!equipment) throw new Error("Equipamento RB3 indisponível para esta conta.");
+        const sectionPage = await sectionsApi.list({ equipment_id: equipment.id, page: 1, page_size: 200 });
+        const sections = [...sectionPage.items];
+        for (let page = 2; !disposed && page <= sectionPage.pages; page += 1) {
+          sections.push(...(await sectionsApi.list({ equipment_id: equipment.id, page, page_size: 200 })).items);
+        }
+        if (disposed) return;
+        setCatalogSections(sections.filter(section => section.active));
+        const accepted = await cepApi.startAnalysis({
+          equipment_id: equipment.id, start_time: range.startTime, end_time: range.endTime,
+          align_recent_coverage: !period.fixed,
+          use_registered_tag_limits: true,
+        });
+        queryId = accepted.query_id;
+        if (disposed) {
+          void cepApi.cancelAnalysis(queryId).catch(() => {});
+          return;
+        }
+        while (!disposed) {
+          const status = await cepApi.getStatus(queryId);
+          if (disposed) return;
+          if (status.query_status === "completed") {
+            terminal = true;
+            const furnace = sections.find(section => section.active && normalize(section.code) === "FORNO");
+            const speedVariable = status.variables.find(variable => variable.section_id === furnace?.id && isSpeed(variable))
+              ?? status.variables.find(isSpeed);
+            const speed = speedVariable
+              ? await cepApi.getVariablePlot(queryId, speedVariable.variable_id).catch(() => null)
+              : null;
+            if (!disposed) setSnapshot({ result: status, sections, speed, updatedAt: new Date() });
+            return;
+          }
+          if (status.query_status === "failed" || status.query_status === "cancelled") {
+            terminal = true;
+            throw new Error("A análise CEP não foi concluída para o período selecionado.");
+          }
+          setProgress(status.progress_percent);
+          await new Promise<void>(resolve => {
+            wake = resolve;
+            pollingTimer = window.setTimeout(resolve, 1200);
+          });
+          wake = undefined;
+        }
+      } catch (reason) {
+        if (!disposed) setError(reason instanceof Error ? reason.message : "Não foi possível atualizar o painel.");
+      } finally {
+        if (!disposed) {
+          setProgress(null);
+          if (period.refresh) setNextRun(Date.now() + period.refresh * 60000);
+        }
+      }
+    }
+    void load();
+    return () => {
+      disposed = true;
+      window.clearTimeout(pollingTimer);
+      wake?.();
+      if (queryId && !terminal) void cepApi.cancelAnalysis(queryId).catch(() => {});
+    };
+  }, [period, refresh]);
+
+  useEffect(() => {
+    if (nextRun === null) return;
+    setClock(Date.now());
+    const ticker = window.setInterval(() => setClock(Date.now()), 1000);
+    const timer = window.setTimeout(() => setRefresh(value => value + 1), Math.max(0, nextRun - Date.now()));
+    return () => { window.clearInterval(ticker); window.clearTimeout(timer); };
+  }, [nextRun]);
+
+  useEffect(() => {
+    if (!detail || !snapshot) return;
+    let disposed = false;
+    setDetailPlot(null);
+    setDetailError("");
+    void cepApi.getVariablePlot(snapshot.result.query_id, detail.variable_id)
+      .then(plot => { if (!disposed) setDetailPlot(plot); })
+      .catch(() => { if (!disposed) setDetailError("Não foi possível carregar o detalhe da variável."); });
+    return () => { disposed = true; };
+  }, [detail, snapshot]);
+
+  const variables = snapshot?.result.variables ?? [];
+  const ranked = [...variables].filter(item => evaluated(item) > 0)
+    .sort((a, b) => b.non_conformant / evaluated(b) - a.non_conformant / evaluated(a));
+  const sectionNames = new Map(snapshot?.sections.map(section => [section.id, section.name]));
+  const legacySections = new Map(widgets.flatMap(widget => {
+    if (!widget.section) return [];
+    const section = catalogSections.find(section => normalize(section.code) === widget.section
+      || (widget.id === "acid1" && normalize(section.code) === "DECAPAGEM SULFURICA"));
+    return section ? [[widget.id, section] as const] : [];
+  }));
+  const cepIndicators = [
+    widgets[0],
+    ...catalogSections.map(section => ({
+      id: sectionIndicatorId(section.id), title: section.name, size: 3,
+      target: widgets.find(widget => legacySections.get(widget.id)?.id === section.id)?.target,
+    })),
+    widgets[8],
+  ];
+  const resolveIndicator = (id: string) => {
+    const section = legacySections.get(id);
+    return section ? sectionIndicatorId(section.id) : id;
+  };
+  const availableWidgets = [...cepIndicators, ...widgets.slice(9)];
+  const currentLayout = gridDraft ?? placements;
+
+  const freeLayout = currentLayout.every(item => item.rect);
+  const canvasHeight = freeLayout ? Math.max(320, ...currentLayout.map(item => item.rect!.y + item.rect!.height)) : undefined;
+
+  function measureGrid(items: Placement[]) {
+    const canvas = grid.current;
+    if (!canvas?.clientWidth) return items;
+    const origin = canvas.getBoundingClientRect();
+    const cards = new Map(Array.from(canvas.querySelectorAll<HTMLElement>("[data-widget-id]"))
+      .map(card => [card.dataset.widgetId, card.getBoundingClientRect()]));
+    return items.map(item => {
+      const card = cards.get(item.id);
+      if (item.rect || !card) return item;
+      return { ...item, rect: {
+        x: 100 * (card.left - origin.left) / canvas.clientWidth,
+        y: card.top - origin.top,
+        width: 100 * card.width / canvas.clientWidth,
+        height: Math.max(100, card.height),
+      } };
+    });
+  }
+
+  useEffect(() => {
+    if (!newIndicator.current) return;
+    const card = grid.current?.querySelector<HTMLElement>(`[data-widget-id="${newIndicator.current}"]`);
+    if (!card) return;
+    card.scrollIntoView?.({ block: "nearest" });
+    card.querySelector<HTMLButtonElement>(".rb3-drag")?.focus({ preventScroll: true });
+    newIndicator.current = null;
+  }, [gridDraft]);
+
+  function addIndicator() {
+    const id = `indicator-${Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join("")}`;
+    const existing = measureGrid(currentLayout);
+    const width = grid.current?.clientWidth ?? 0;
+    const item: Placement = { id, indicatorId: newIndicatorId, size: 3, height: 175 };
+    if (width > 0 && existing.every(entry => entry.rect)) {
+      const bottom = Math.max(0, ...existing.map(entry => entry.rect!.y + entry.rect!.height));
+      item.rect = { x: 0, y: bottom + CARD_GAP, width: Math.min(100, 26000 / width), height: 175 };
+    }
+    newIndicator.current = id;
+    setGridDraft([...existing, item]);
+  }
+
+  function openCardMenu(item: Placement, x: number, y: number) {
+    setCardMenu({
+      item, x: Math.max(0, Math.min(x, window.innerWidth - 156)),
+      y: Math.max(0, Math.min(y, window.innerHeight - 50)),
+    });
+  }
+
+  function editCard(item: Placement) {
+    setCardMenu(null);
+    const contentId = resolveIndicator(item.indicatorId ?? item.id);
+    const indicator = cepIndicators.find(widget => widget.id === contentId);
+    setCardDraft({
+      cepSettings: item.cepSettings ?? { goal: String(indicator?.target ?? ""), light: defaultLight },
+      id: item.id, title: item.title ?? "", contentId: availableWidgets.some(widget => widget.id === contentId) || [manualValueId, tagDataId].includes(contentId)
+        ? contentId : newIndicatorId,
+      value: item.value ?? "", unit: item.unit ?? "", tagVisualization: item.tagVisualization ?? emptyTagVisualization,
+    });
+  }
+
+  function changeRect(id: string, rect: Rectangle, direction: 1 | -1 = 1, baseline?: Placement[]) {
+    setGridDraft(current => current ? pushNeighbors(baseline ?? current, id, rect, direction) : null);
+  }
+
+  function startGesture(event: PointerEvent<HTMLButtonElement>, item: Placement, mode: Gesture["mode"]) {
+    const canvasWidth = grid.current?.clientWidth;
+    if (event.button !== 0 || !canvasWidth) return;
+    const measured = measureGrid(currentLayout);
+    const rect = measured.find(entry => entry.id === item.id)?.rect;
+    if (!rect) return;
+    if (!freeLayout) setGridDraft(measured);
+    gesture.current = { mode, x: event.clientX, y: event.clientY, rect, canvasWidth, placements: measured };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setActiveWidget(item.id);
+  }
+
+  function moveGesture(event: PointerEvent<HTMLButtonElement>, id: string) {
+    const start = gesture.current;
+    if (!start || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    const dx = (event.clientX - start.x) * 100 / start.canvasWidth;
+    const dy = event.clientY - start.y;
+    const rect = start.rect;
+    if (start.mode === "move") {
+      changeRect(id, { ...rect, x: Math.max(0, Math.min(100 - rect.width, rect.x + dx)), y: Math.max(0, rect.y + dy) }, dy < 0 ? -1 : 1, start.placements);
+    } else {
+      const minWidth = Math.min(rect.width, 12000 / start.canvasWidth);
+      const minHeight = 100;
+      let { x, y, width, height } = rect;
+      if (start.mode.includes("w")) {
+        x = Math.max(0, Math.min(rect.x + rect.width - minWidth, rect.x + dx));
+        width = rect.x + rect.width - x;
+      }
+      if (start.mode.includes("e")) {
+        width = Math.max(minWidth, Math.min(100 - rect.x, rect.width + dx));
+      }
+      if (start.mode.includes("n")) {
+        y = Math.max(0, Math.min(rect.y + rect.height - minHeight, rect.y + dy));
+        height = rect.y + rect.height - y;
+      }
+      if (start.mode.includes("s")) height = Math.max(minHeight, rect.height + dy);
+      changeRect(id, { x, y, width, height }, y < rect.y ? -1 : 1, start.placements);
+    }
+  }
+
+  function endGesture() {
+    gesture.current = null;
+    setActiveWidget(null);
+  }
+
+  function saveGrid() {
+    if (!gridDraft) return;
+    try {
+      const saved = gridDraft.map(item => {
+        const currentId = item.indicatorId ?? item.id;
+        const resolvedId = resolveIndicator(currentId);
+        return resolvedId === currentId ? item : { ...item, indicatorId: resolvedId };
+      });
+      localStorage.setItem(storageKey, JSON.stringify(saved));
+      setPlacements(saved);
+      setGridDraft(null);
+      setGridError("");
+    } catch {
+      setGridError("Não foi possível salvar a grade neste navegador.");
+    }
+  }
+
+  function exportRanking() {
+    const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
+    const csv = ["Seção;Variável;Avaliadas;Fora dos limites;OOC (%)",
+      ...ranked.map(item => [
+        quote(sectionNames.get(item.section_id) ?? ""), quote(item.name), evaluated(item), item.non_conformant,
+        percent.format(100 * item.non_conformant / evaluated(item)),
+      ].join(";"))].join("\r\n");
+    const url = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "rb3-ranking-cep.csv";
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function trend(series: CepVariableSeries, height = 255) {
+    return <EChartsWrapper height={height} option={{
+      tooltip: { trigger: "axis" },
+      legend: { bottom: 0 },
+      grid: { left: 48, right: 14, top: 20, bottom: 55 },
+      xAxis: { type: "time", axisLabel: { formatter: (value: number) => dateTime.format(value) } },
+      yAxis: { type: "value", scale: true },
+      series: ([
+        ["Medição", "value"], ["Limite inferior", "lower_limit"], ["Limite superior", "upper_limit"],
+      ] as const).map(([name, field]) => ({
+        name, type: "line", showSymbol: false, connectNulls: false,
+        data: series.points.map(point => [Date.parse(point.timestamp), point[field] === -999 ? null : point[field]]),
+      })),
+    }} />;
+  }
+
+  function content(widget: typeof availableWidgets[number], height?: number, settings?: CepCardSettings) {
+    if (widget.id === "ranking") {
+      if (!ranked.length) return <p className="text-muted mb-0">Sem variáveis avaliadas.</p>;
+      return <>
+        <div className="rb3-ranking" style={{ maxHeight: height === undefined ? undefined : Math.max(60, height - 100) }}>
+          <table className="table table-sm align-middle mb-0">
+            <thead><tr><th>Seção</th><th>Variável</th><th>Avaliadas</th><th>Fora dos limites</th></tr></thead>
+            <tbody>{ranked.map(item => {
+              const ooc = 100 * item.non_conformant / evaluated(item);
+              return <tr key={item.variable_id}>
+                <td>{sectionNames.get(item.section_id) ?? "—"}</td>
+                <td><Button variant="link" size="sm" className="p-0 text-start" onClick={() => setDetail(item)}>{item.name}</Button></td>
+                <td>{number.format(evaluated(item))}</td>
+                <td><span>{percent.format(ooc)}%</span><ProgressBar now={ooc} variant="danger" aria-label="Percentual fora dos limites" /></td>
+              </tr>;
+            })}</tbody>
+          </table>
+        </div>
+        <Button size="sm" variant="outline-secondary" className="mt-2" onClick={exportRanking}>Baixar CSV</Button>
+      </>;
+    }
+    if (widget.id === "speedTrend") {
+      return snapshot?.speed ? trend(snapshot.speed, height === undefined ? undefined : Math.max(100, height - 75)) : <p className="text-muted mb-0">Sem série de velocidade avaliada no CEP.</p>;
+    }
+    if (widget.id === "unit" || widget.id === "shift" || widget.id === "production") {
+      const metrics = snapshot?.result.dashboard_metrics;
+      const production = widget.id === "production";
+      const rows = widget.id === "unit" ? metrics?.by_unit : metrics?.by_shift;
+      const items = production
+        ? Object.entries(metrics?.production_by_shift ?? {}).map(([label, value]) => ({ label, value }))
+        : (rows ?? []).map(row => ({
+          label: row.label, value: row.evaluated ? 100 * row.conformant / row.evaluated : null,
+        }));
+      if (!items.length || items.every(item => item.value === null)) {
+        return <p className="text-muted mb-0">{production
+          ? "Sem eventos válidos na tag UM do Forno."
+          : "Sem avaliações associadas no período."}</p>;
+      }
+      const formatValue = (value: number) => production ? number.format(value) : `${percent.format(value)}%`;
+      return <>
+        {production && <div className="small text-muted">UMs distintas pelo turno do primeiro registro na tag do Forno</div>}
+        <EChartsWrapper height={height === undefined ? 255 : Math.max(100, height - 90)} option={{
+          tooltip: { trigger: "axis", valueFormatter: (value: unknown) => typeof value === "number" ? formatValue(value) : "—" },
+          grid: { left: 48, right: 20, top: 18, bottom: widget.id === "unit" ? 68 : 32 },
+          xAxis: { type: "category", data: items.map(item => item.label) },
+          yAxis: { type: "value", max: production ? undefined : 100, minInterval: 1 },
+          dataZoom: widget.id === "unit" && items.length > 12
+            ? [{ type: "slider", end: 1200 / items.length, bottom: 5 }] : undefined,
+          series: [{ type: "bar", data: items.map(item => item.value) }],
+        }} />
+      </>;
+    }
+    const rows = widget.id === "overall" ? variables
+      : widget.id === "speed" ? variables.filter(isSpeed)
+      : variables.filter(item => sectionIndicatorId(item.section_id) === widget.id);
+    const total = rows.reduce((sum, row) => sum + evaluated(row), 0);
+    const value = total ? 100 * rows.reduce((sum, row) => sum + row.conformant, 0) / total : null;
+    const goal = settings?.goal ? Number(settings.goal) : widget.target;
+    const light = settings?.light;
+    const background = light?.enabled && value !== null
+      ? value < Number(light.lower) ? light.below : value > Number(light.upper) ? light.above : light.within
+      : undefined;
+    const tone = value === null || goal === undefined ? "neutral" : value >= goal ? "met" : "missed";
+    const foreground = background && (() => {
+      const channels = [1, 3, 5].map(offset => parseInt(background.slice(offset, offset + 2), 16) / 255)
+        .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+      return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2] > 0.179 ? "#000" : "#fff";
+    })();
+    return <div className={`rb3-kpi rb3-kpi--${tone}`} style={background ? { backgroundColor: background, color: foreground } : undefined}>
+      <strong>{value === null ? "Sem dados" : `${percent.format(value)}%`}</strong>
+      <span>{number.format(total)} avaliações</span>
+      {goal !== undefined && <span>Meta {percent.format(goal)}%{value === null ? "" : value >= goal ? " · Atingida" : " · Abaixo"}</span>}
+    </div>;
+  }
+
+  return <div ref={dashboard} className="rb3-dashboard">
+    <PageHeader title="RB3 · Processo Conforme" subtitle={snapshot
+      ? `${dateTime.format(new Date(snapshot.result.summary.period_start))} a ${dateTime.format(new Date(snapshot.result.summary.period_end))} · Atualizado às ${dateTime.format(snapshot.updatedAt)}`
+      : period.fixed ? "Período fixo selecionado" : `Últimas ${period.hours} horas`}
+      actions={<div className="d-flex flex-wrap gap-2">
+        <Button variant="outline-secondary" disabled={progress !== null} onClick={() => setRefresh(value => value + 1)}>Atualizar</Button>
+        <Button variant="outline-secondary" onClick={() => { setFilterError(""); setFilterDraft(period); }}>Filtrar</Button>
+        {editable && !gridDraft && <Button variant="primary" onClick={() => setGridDraft(measureGrid(placements))}>Editar grade</Button>}
+        <Button variant="outline-secondary" onClick={() => {
+          const action = document.fullscreenElement ? document.exitFullscreen() : dashboard.current?.requestFullscreen?.();
+          void action?.catch(() => setGridError("Tela cheia indisponível."));
+        }}>Tela cheia</Button>
+      </div>} />
+    {nextRun !== null && <p className="small text-muted">Próxima atualização em {Math.max(0, Math.ceil((nextRun - clock) / 1000))} s</p>}
+    {progress !== null && <ProgressBar className="mb-3" animated now={progress} label={`Atualizando · ${progress}%`} />}
+    {error && <Alert variant="warning">{error}{snapshot && " Exibindo a última atualização bem-sucedida."}</Alert>}
+    {gridError && <Alert variant="warning" dismissible onClose={() => setGridError("")}>{gridError}</Alert>}
+    {gridDraft && <div className="d-flex flex-wrap align-items-center gap-2 mb-3">
+      <span className="small">Arraste pela alça para posicionar. Puxe uma borda ou um canto para redimensionar.</span>
+      <Button size="sm" variant="primary" onClick={addIndicator}>Adicionar indicador</Button>
+      <Button size="sm" onClick={saveGrid}>Salvar grade</Button>
+      <Button size="sm" variant="outline-secondary" onClick={() => { setGridDraft(null); setGridError(""); }}>Cancelar</Button>
+      <Button size="sm" variant="outline-secondary" onClick={() => setGridDraft(layout)}>Restaurar padrão</Button>
+    </div>}
+    <div className="rb3-canvas">
+      <div className={`rb3-grid ${freeLayout ? "rb3-grid--free" : ""} ${gridDraft ? "rb3-grid--editing" : ""}`}
+        ref={grid} style={{ height: canvasHeight === undefined ? undefined : canvasHeight + (gridDraft ? 220 : 0) }}>
+        {currentLayout.map(item => {
+          const widget = availableWidgets.find(entry => entry.id === resolveIndicator(item.indicatorId ?? item.id));
+          const tagConfig = item.indicatorId === tagDataId ? item.tagVisualization : undefined;
+          const title = item.title || widget?.title || (tagConfig ? dashboardVisualizations[tagConfig.kind] : item.indicatorId === manualValueId ? "Valor" : "Indicador");
+          const rect = freeLayout ? item.rect : undefined;
+          return <section data-widget-id={item.id} className={`rb3-widget ${activeWidget === item.id ? "rb3-widget--active" : ""}`} key={item.id}
+            onContextMenu={event => {
+              if (!gridDraft) return;
+              event.preventDefault();
+              openCardMenu(item, event.clientX, event.clientY);
+            }}
+            style={rect ? { left: `${rect.x}%`, top: rect.y, width: `${rect.width}%`, height: rect.height }
+              : { gridColumn: `span ${item.size}`, minHeight: item.height }}>
+            <header className="rb3-widget-header">
+              <h2>{title}</h2>
+              {gridDraft && item.id.startsWith("indicator-") && <button type="button" className="rb3-remove-indicator"
+                aria-label={`Remover ${title.toLowerCase()}`} title="Remover indicador"
+                onClick={() => setGridDraft(current => current?.filter(entry => entry.id !== item.id) ?? null)}>
+                <i className="bi bi-x-lg" aria-hidden="true" />
+              </button>}
+              {gridDraft && <button type="button" className="rb3-drag" title="Arrastar componente"
+                aria-label={`Arrastar ${title}`}
+                onPointerDown={event => startGesture(event, item, "move")}
+                onPointerMove={event => moveGesture(event, item.id)}
+                onLostPointerCapture={endGesture}
+                onKeyDown={event => {
+                  if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+                  event.preventDefault();
+                  const bounds = event.currentTarget.getBoundingClientRect();
+                  openCardMenu(item, bounds.left, bounds.bottom);
+                }}><i className="bi bi-grip-horizontal" aria-hidden="true" /></button>}
+            </header>
+            <div className="rb3-widget-body">{tagConfig && range ? <DashboardTagVisualization config={tagConfig}
+              start={range.startTime} end={range.endTime} relativePeriod={range.relativePeriod} height={rect ? Math.max(100, rect.height - 65) : 235} />
+              : widget ? content(widget, rect?.height, item.cepSettings)
+              : <div className="rb3-kpi"><strong>{item.indicatorId === manualValueId && item.value
+                ? `${number.format(Number(item.value))}${item.unit ? ` ${item.unit}` : ""}`
+                : isSectionIndicator(item.indicatorId ?? item.id)
+                  || widgets.some(entry => entry.id === (item.indicatorId ?? item.id) && entry.section)
+                  ? "Seção indisponível" : "Sem dados"}</strong></div>}</div>
+            {gridDraft && resizeEdges.map(edge => <button key={edge} type="button" className={`rb3-resize-handle rb3-resize-handle--${edge}`}
+                tabIndex={edge === "se" ? 0 : -1}
+                aria-label={`Redimensionar ${title}`} title="Puxe para redimensionar"
+                onPointerDown={event => startGesture(event, item, edge)}
+                onPointerMove={event => moveGesture(event, item.id)}
+                onLostPointerCapture={endGesture}
+                onKeyDown={event => {
+                  if (!rect || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                  event.preventDefault();
+                  const widthChange = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+                  const heightChange = event.key === "ArrowDown" ? 10 : event.key === "ArrowUp" ? -10 : 0;
+                  changeRect(item.id, {
+                    ...rect, width: Math.max(Math.min(4, 100 - rect.x), Math.min(100 - rect.x, rect.width + widthChange)),
+                    height: Math.max(100, rect.height + heightChange),
+                  });
+                }} />)}
+          </section>;
+        })}
+      </div>
+    </div>
+    {cardMenu && gridDraft && <div className="rb3-card-menu-overlay" onPointerDown={() => setCardMenu(null)}>
+      <div className="dropdown-menu show rb3-card-menu" style={{ left: cardMenu.x, top: cardMenu.y }}
+        onPointerDown={event => event.stopPropagation()} onKeyDown={event => {
+          if (event.key === "Escape") setCardMenu(null);
+        }}>
+        <button type="button" className="dropdown-item" ref={button => button?.focus({ preventScroll: true })}
+          onClick={() => editCard(cardMenu.item)}>
+          <i className="bi bi-pencil me-2" aria-hidden="true" />Editar
+        </button>
+      </div>
+    </div>}
+    <Modal show={cardDraft !== null} onHide={() => setCardDraft(null)}>
+      {cardDraft && <Form onSubmit={event => {
+        event.preventDefault();
+        const config = cardDraft.tagVisualization;
+        if (cardDraft.contentId === tagDataId && (!config.equipmentId || !config.tagId
+          || (config.kind !== "scatter" && config.extraTagIds?.some(id => !id))
+          || (config.kind === "scatter" && (!config.secondaryTagId || config.tagId === config.secondaryTagId)))) return;
+        setGridDraft(current => current?.map(item => item.id === cardDraft.id ? {
+          ...item, title: cardDraft.title.trim() || undefined, indicatorId: cardDraft.contentId,
+          value: cardDraft.contentId === manualValueId ? cardDraft.value : undefined,
+          unit: cardDraft.contentId === manualValueId ? cardDraft.unit.trim() : undefined,
+          cepSettings: cepIndicators.some(widget => widget.id === cardDraft.contentId) ? cardDraft.cepSettings : undefined,
+          tagVisualization: cardDraft.contentId === tagDataId ? cardDraft.tagVisualization : undefined,
+        } : item) ?? null);
+        setCardDraft(null);
+      }}>
+        <Modal.Header closeButton><Modal.Title>Editar cartão</Modal.Title></Modal.Header>
+        <Modal.Body>
+          <Form.Group controlId="rb3-card-title" className="mb-3">
+            <Form.Label>Título</Form.Label>
+            <Form.Control value={cardDraft.title} maxLength={120}
+              onChange={event => setCardDraft({ ...cardDraft, title: event.target.value })} />
+          </Form.Group>
+          <Form.Group controlId="rb3-card-content" className="mb-3">
+            <Form.Label>Conteúdo</Form.Label>
+            <Form.Select value={cardDraft.contentId === tagDataId ? cardDraft.tagVisualization.kind
+              : cepIndicators.some(widget => widget.id === cardDraft.contentId) ? "cep-indicator" : cardDraft.contentId}
+              onChange={event => {
+                const type = event.target.value;
+                if (Object.prototype.hasOwnProperty.call(dashboardVisualizations, type)) {
+                  setCardDraft({ ...cardDraft, contentId: tagDataId, tagVisualization: {
+                    ...cardDraft.tagVisualization, kind: type as TagVisualization["kind"], tagId: 0, secondaryTagId: 0, extraTagIds: [],
+                  } });
+                } else {
+                  setCardDraft({ ...cardDraft, contentId: type === "cep-indicator" ? "overall" : type,
+                    cepSettings: type === "cep-indicator" ? { ...cardDraft.cepSettings, goal: String(widgets[0].target) } : cardDraft.cepSettings });
+                }
+              }}>
+              <option value={newIndicatorId}>Sem conteúdo</option>
+              <option value={manualValueId}>Valor manual</option>
+              <option value="cep-indicator">Indicador CEP</option>
+              <optgroup label="Visualizações de dados">
+                {Object.entries(dashboardVisualizations).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </optgroup>
+              <optgroup label="Painel RB3">
+                {widgets.slice(9).map(widget => <option key={widget.id} value={widget.id}>{widget.title}</option>)}
+              </optgroup>
+            </Form.Select>
+          </Form.Group>
+          {cepIndicators.some(widget => widget.id === cardDraft.contentId) && <Form.Group controlId="rb3-card-cep" className="mb-3">
+            <Form.Label>Indicador CEP</Form.Label>
+            <Form.Select value={cardDraft.contentId} onChange={event => setCardDraft({
+              ...cardDraft, contentId: event.target.value,
+              cepSettings: { ...cardDraft.cepSettings, goal: String(cepIndicators.find(widget => widget.id === event.target.value)?.target ?? "") },
+            })}>
+              {cepIndicators.map(widget => <option key={widget.id} value={widget.id}>{widget.title}</option>)}
+            </Form.Select>
+          </Form.Group>}
+          {cepIndicators.some(widget => widget.id === cardDraft.contentId) && (() => {
+            const { goal, light } = cardDraft.cepSettings;
+            const update = (changes: Partial<typeof defaultLight>) =>
+              setCardDraft({ ...cardDraft, cepSettings: { goal, light: { ...light, ...changes } } });
+            return <>
+              <Form.Group controlId="rb3-cep-goal" className="mb-3">
+                <Form.Label>Meta de conformidade (%)</Form.Label>
+                <Form.Control type="number" min={0} max={100} step="any" required value={goal}
+                  onChange={event => setCardDraft({ ...cardDraft, cepSettings: { light, goal: event.target.value } })} />
+              </Form.Group>
+              <Form.Check id="rb3-cep-light" type="switch" label="Usar farol por faixa"
+                checked={light.enabled} onChange={event => update({ enabled: event.target.checked })} />
+              {light.enabled && <>
+                <div className="row g-2 my-2">
+                  <Form.Group controlId="rb3-light-lower" className="col">
+                    <Form.Label>Limite inferior (%)</Form.Label>
+                    <Form.Control type="number" min={0} max={light.upper || 100} step="any" required
+                      value={light.lower} onChange={event => update({ lower: event.target.value })} />
+                  </Form.Group>
+                  <Form.Group controlId="rb3-light-upper" className="col">
+                    <Form.Label>Limite superior (%)</Form.Label>
+                    <Form.Control type="number" min={light.lower || 0} max={100} step="any" required
+                      value={light.upper} onChange={event => update({ upper: event.target.value })} />
+                  </Form.Group>
+                </div>
+                {lightBands.map(({ key, label }) => <Form.Group key={key} controlId={`rb3-light-${key}`}
+                  className="d-flex align-items-center justify-content-between gap-2 mb-2">
+                  <Form.Label className="mb-0">{label}</Form.Label>
+                  <Form.Control type="color" value={light[key]} onChange={event => update({ [key]: event.target.value })} />
+                </Form.Group>)}
+              </>}
+            </>;
+          })()}
+          {cardDraft.contentId === tagDataId && <DashboardTagFields value={cardDraft.tagVisualization}
+            onChange={tagVisualization => setCardDraft({ ...cardDraft, tagVisualization })} />}
+          {cardDraft.contentId === manualValueId && <div className="row g-2">
+            <Form.Group className="col" controlId="rb3-card-value">
+              <Form.Label>Valor</Form.Label>
+              <Form.Control type="number" step="any" required value={cardDraft.value}
+                onChange={event => setCardDraft({ ...cardDraft, value: event.target.value })} />
+            </Form.Group>
+            <Form.Group className="col" controlId="rb3-card-unit">
+              <Form.Label>Unidade</Form.Label>
+              <Form.Control value={cardDraft.unit} maxLength={24}
+                onChange={event => setCardDraft({ ...cardDraft, unit: event.target.value })} />
+            </Form.Group>
+          </div>}
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="outline-secondary" onClick={() => setCardDraft(null)}>Cancelar</Button>
+          <Button type="submit">Aplicar ao cartão</Button>
+        </Modal.Footer>
+      </Form>}
+    </Modal>
+    <Modal show={filterDraft !== null} onHide={() => setFilterDraft(null)}>
+      {filterDraft && <Form onSubmit={event => {
+        event.preventDefault();
+        if (filterDraft.fixed) {
+          try {
+            resolveTimePeriod({ kind: "absolute", start: filterDraft.start, end: filterDraft.end, timezone: APPLICATION_TIMEZONE });
+          } catch (reason) {
+            setFilterError(reason instanceof Error ? reason.message : "Período inválido.");
+            return;
+          }
+        }
+        setPeriod(filterDraft);
+        setFilterDraft(null);
+      }}>
+        <Modal.Header closeButton><Modal.Title>Filtrar painel RB3</Modal.Title></Modal.Header>
+        <Modal.Body>
+          {filterError && <Alert variant="danger">{filterError}</Alert>}
+          <Form.Group controlId="rb3-period" className="mb-3">
+            <Form.Label>Período (São Paulo)</Form.Label>
+            <Form.Select value={filterDraft.fixed ? "fixed" : filterDraft.hours} onChange={event => {
+              const value = event.target.value;
+              const now = new Date();
+              setFilterDraft(value === "fixed"
+                ? { ...filterDraft, fixed: true,
+                    start: formatDateTimeLocal(new Date(now.getTime() - filterDraft.hours * 3600000)),
+                    end: formatDateTimeLocal(now) }
+                : { ...filterDraft, fixed: false, hours: Number(value), start: "", end: "" });
+            }}>
+              <option value={8}>Últimas 8 horas</option><option value={24}>Últimas 24 horas</option>
+              <option value={72}>Últimas 72 horas</option><option value="fixed">Datas fixas</option>
+            </Form.Select>
+          </Form.Group>
+          {filterDraft.fixed && <div className="row mb-3">
+            <Form.Group className="col" controlId="rb3-start"><Form.Label>Início</Form.Label>
+              <Form.Control type="datetime-local" required value={filterDraft.start} onChange={event => setFilterDraft({ ...filterDraft, start: event.target.value })} />
+            </Form.Group>
+            <Form.Group className="col" controlId="rb3-end"><Form.Label>Fim</Form.Label>
+              <Form.Control type="datetime-local" required value={filterDraft.end} onChange={event => setFilterDraft({ ...filterDraft, end: event.target.value })} />
+            </Form.Group>
+          </div>}
+          <Form.Group controlId="rb3-refresh">
+            <Form.Label>Atualização automática</Form.Label>
+            <Form.Select value={filterDraft.refresh} onChange={event => setFilterDraft({ ...filterDraft, refresh: Number(event.target.value) })}>
+              <option value={0}>Desativada</option><option value={5}>A cada 5 minutos</option>
+              <option value={15}>A cada 15 minutos</option><option value={30}>A cada 30 minutos</option>
+            </Form.Select>
+          </Form.Group>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="outline-secondary" onClick={() => setFilterDraft(defaults)}>Restaurar padrão</Button>
+          <Button type="submit">Aplicar</Button>
+        </Modal.Footer>
+      </Form>}
+    </Modal>
+    <Modal show={detail !== null} size="lg" onHide={() => setDetail(null)}>
+      <Modal.Header closeButton><Modal.Title>{detail?.name}</Modal.Title></Modal.Header>
+      <Modal.Body>
+        {detailError ? <Alert variant="warning">{detailError}</Alert> : detailPlot ? trend(detailPlot) : <p>Carregando detalhe...</p>}
+      </Modal.Body>
+    </Modal>
+  </div>;
+}

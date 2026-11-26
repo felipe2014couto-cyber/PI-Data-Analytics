@@ -117,7 +117,7 @@ def _make_client(db_session, fake_provider):
                 username="test-admin",
                 normalized_username="test-admin",
                 password_hash="test-hash",
-                role=UserRole.ADMIN,
+                role=UserRole.SUPERADMIN,
                 is_active=True,
                 auth_version=1,
                 must_change_password=False,

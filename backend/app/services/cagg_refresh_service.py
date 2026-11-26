@@ -1,6 +1,7 @@
 """Durable, range-scoped refresh of Plot continuous aggregates."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -104,3 +105,12 @@ def process_one_cagg_refresh() -> bool:
             db.execute(text("UPDATE pi_backfill_jobs SET materialization_status='FAILED', materialization_error=:error WHERE id=:id"), {"id": backfill_job_id, "error": message})
         logger.exception("cagg_refresh_failed job_id=%s", job_id)
         return True
+
+
+
+async def run_cagg_refresh_loop() -> None:
+    """Refresh one aggregate job per cycle without occupying a backfill slot."""
+    while True:
+        if await asyncio.to_thread(cagg_refresh_schema_available):
+            await asyncio.to_thread(process_one_cagg_refresh)
+        await asyncio.sleep(10)

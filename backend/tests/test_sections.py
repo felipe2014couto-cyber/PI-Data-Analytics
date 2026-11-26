@@ -27,6 +27,22 @@ def test_create_section(client: TestClient) -> None:
     assert body["equipment_id"] == equipment["id"]
 
 
+def test_update_section_can_clear_description(client: TestClient) -> None:
+    equipment = _create_equipment(client)
+    created = client.post(
+        "/api/sections",
+        json={"equipment_id": equipment["id"], "code": "FORNO", "name": "Forno", "description": "Principal"},
+    )
+    assert created.status_code == 201, created.text
+    url = f"/api/sections/{created.json()['id']}"
+    preserved = client.put(url, json={"name": "Forno 1"})
+    assert preserved.status_code == 200, preserved.text
+    assert preserved.json()["description"] == "Principal"
+    cleared = client.put(url, json={"description": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["description"] is None
+
+
 def test_duplicate_section_code_in_same_equipment(client: TestClient) -> None:
     equipment = _create_equipment(client)
     client.post(

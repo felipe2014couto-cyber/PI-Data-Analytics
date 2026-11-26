@@ -19,11 +19,14 @@ import asyncio
 import logging
 import math
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+from typing import Awaitable, Callable
 
 from app.core.config import settings
 from app.integrations.pi.errors import PiIntegrationError
 from app.integrations.pi.provider import PiDataProvider, PiValue
 from app.schemas.cep_analysis import (
+    CepAnalysisRequest,
     CepAnalysisMetadata,
     CepAnalysisResult,
     CepAnalysisSummary,
@@ -88,6 +91,7 @@ class CepAnalysisService:
             await store.set_progress(query_id, 0, completed_work_units=1)
 
             reading_tag_ids = {var.reading_tag_id for var in materialized_data.variables}
+            operating_tag_ids = {var.operating_tag_id for var in materialized_data.variables if var.operating_tag_id is not None}
             limit_and_target_ids = set()
             for var in materialized_data.variables:
                 if var.lower_limit_tag_id:
@@ -97,36 +101,41 @@ class CepAnalysisService:
                 if var.target_tag_id:
                     limit_and_target_ids.add(var.target_tag_id)
 
-            # 5. Fetch actual RECORDED events; limits include Outside seed boundary.
+            tag_count = len(unique_tags)
+            acquired = 0
+
+            async def acquisition_progress():
+                nonlocal acquired
+                acquired += 1
+                await store.set_progress(query_id, 0, completed_work_units=1 + min(tag_count, acquired))
+
+            # Each completed tag advances the real progress while the event
+            # loop stays available to HTTP status requests.
             recorded_data, recorded_diagnostics = await self._fetch_recorded_for_analysis(
                 web_ids, materialized_data.request.start_time,
                 materialized_data.request.end_time,
-                limit_tag_ids=limit_and_target_ids,
+                limit_tag_ids=limit_and_target_ids | operating_tag_ids | {
+                    var.um_tag_id for var in materialized_data.variables if var.um_tag_id is not None
+                },
+                on_progress=acquisition_progress,
             )
             acquisition_diagnostics.extend(recorded_diagnostics)
-            await store.set_progress(query_id, 0, completed_work_units=2)
+            await store.set_progress(query_id, 0, completed_work_units=1 + tag_count)
 
             # 6. Calculate compliance for each variable
             variable_results = []
             non_conforming_points: dict[int, list[CepNonConformingPoint]] = {}
             calculated_points_by_var: dict[int, list[CepCalculatedPoint]] = {}
-            # Exclude machine-stopped events from the reading population, while
-            # retaining limit points and the original RECORDED timestamps for chart output.
-            calculation_data = self._exclude_machine_stopped(recorded_data, reading_tag_ids)
-            tag_names = {tag.id: tag.pi_tag_name for tag in materialized_data.unique_tags}
+            tag_names = {tag.id: tag.pi_tag_name for tag in unique_tags}
+            tag_types = {tag.id: tag.data_type for tag in unique_tags}
             for var in materialized_data.variables:
-                # The calculator is deliberately pure and bounded by the CEP
-                # request limits.  Keep it on the event loop instead of using
-                # the process-wide default executor: the service must not
-                # depend on executor lifecycle/reuse for a multi-variable
-                # analysis, and this avoids a stalled second variable when
-                # the host executor is unavailable.
-                result, occurrences, calc_points = self._calculate_variable_compliance(
-                    var,
-                    calculation_data,
-                    tag_variable_map,
+                result, occurrences, calc_points = await asyncio.to_thread(
+                    self._calculate_variable_compliance,
+                    var, recorded_data, tag_variable_map,
                     tag_names=tag_names,
                     start_time=materialized_data.request.start_time,
+                    end_time=materialized_data.request.end_time,
+                    operating_numeric=tag_types.get(var.operating_tag_id) == "NUMERIC",
                 )
                 variable_results.append(result)
                 non_conforming_points[var.id] = occurrences
@@ -134,7 +143,7 @@ class CepAnalysisService:
                 await store.set_progress(
                     query_id,
                     len(variable_results),
-                    completed_work_units=2 + len(variable_results),
+                    completed_work_units=1 + tag_count + len(variable_results),
                 )
                 # Let the status endpoint/polling observe this completed unit
                 # before the next variable starts.
@@ -152,7 +161,7 @@ class CepAnalysisService:
                 await store.set_progress(
                     query_id,
                     len(variable_results),
-                    completed_work_units=3 + len(variable_results),
+                    completed_work_units=2 + tag_count + len(variable_results),
                 )
 
             # 8. Build result
@@ -162,13 +171,23 @@ class CepAnalysisService:
                 recorded_data, len(web_ids), analysis_started_at,
             )
 
-            variable_series = self._build_variable_series(
-                materialized_data.variables,
-                materialized_data.unique_tags,
-                recorded_data,
-                non_conforming_points,
-                calculated_points_by_var,
-            )
+            if materialized_data.request.use_registered_tag_limits:
+                analysis_result.dashboard_metrics = await asyncio.to_thread(
+                    self._dashboard_metrics, materialized_data, recorded_data, calculated_points_by_var,
+                )
+
+            work = 2 + tag_count + len(variable_results) + int(materialized_data.request.include_recorded)
+            await store.set_progress(query_id, len(variable_results), completed_work_units=work)
+            variable_series = {}
+            for index, variable in enumerate(materialized_data.variables, 1):
+                built = await asyncio.to_thread(
+                    self._build_variable_series,
+                    [variable], materialized_data.unique_tags, recorded_data,
+                    non_conforming_points,
+                    {variable.id: calculated_points_by_var.pop(variable.id)},
+                )
+                variable_series.update(built)
+                await store.set_progress(query_id, len(variable_results), completed_work_units=work + index)
 
             # 9. Transition to terminal state
             status = self._determine_status(variable_results)
@@ -193,6 +212,7 @@ class CepAnalysisService:
                 failed_entry.progress_percent if failed_entry else 0,
                 failed_entry.completed_variables if failed_entry else 0,
                 failed_entry.total_variables if failed_entry else 0,
+                failed_entry.request if failed_entry else materialized_data.request,
             )
             await store.set_result(query_id, error_result, "failed")
         finally:
@@ -262,6 +282,7 @@ class CepAnalysisService:
         start_time: datetime,
         end_time: datetime,
         limit_tag_ids: set[int] | None = None,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[dict[str, list[PiValue]], list[CepDiagnostic]]:
         """Fetch RECORDED events. Limits and targets include Outside seed boundary."""
         if not web_ids:
@@ -276,8 +297,20 @@ class CepAnalysisService:
             tag_ids_by_web_id.setdefault(web_id, []).append(tag_id)
         mapped: dict[str, list[PiValue]] = {str(tag_id): [] for tag_id in web_ids}
 
-        # 1. Fetch reading tags with standard batch (Inside window)
-        if reading_web_ids:
+        # Progress-aware calls read one tag at a time, rather than hiding all
+        # acquisition work inside a batch before reporting the first update.
+        if on_progress:
+            for web_id in dict.fromkeys(reading_web_ids):
+                try:
+                    response = await self._provider.get_recorded_values(web_id, start_time, end_time)
+                    for tag_id in tag_ids_by_web_id.get(web_id, []):
+                        if tag_id not in limit_tag_ids:
+                            mapped[str(tag_id)] = response.values
+                except PiIntegrationError:
+                    logger.warning("RECORDED acquisition failed for %s", web_id, exc_info=True)
+                await on_progress()
+        # Retain the batch contract for callers without progress tracking.
+        elif reading_web_ids:
             try:
                 responses = await self._provider.get_recorded_values_batch(
                     web_ids=list(set(reading_web_ids)),
@@ -329,6 +362,9 @@ class CepAnalysisService:
                 except Exception as exc:
                     logger.warning("Limit boundary fetch failed for %s: %s", l_web_id, exc)
 
+                if on_progress:
+                    await on_progress()
+
         diagnostics: list[CepDiagnostic] = []
         for tag_id_text, values in mapped.items():
             if not values:
@@ -362,6 +398,42 @@ class CepAnalysisService:
             ]
             for tag_id, points in recorded_data.items()
         }
+
+    @classmethod
+    def _operating_readings(
+        cls, readings: list[PiValue], states: list[PiValue],
+        operation: str, expected: str, numeric: bool,
+    ) -> list[PiValue]:
+        from operator import eq, ge, gt, le, lt, ne
+
+        if numeric:
+            reference = float(expected)
+            compare = {"eq": eq, "ne": ne, "gt": gt, "gte": ge, "lt": lt, "lte": le}[operation]
+
+            def matches(value: object) -> bool:
+                return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and math.isfinite(value) and compare(value, reference))
+        else:
+            reference_text = expected.casefold()
+
+            def matches(value: object) -> bool:
+                if not isinstance(value, str):
+                    return False
+                normalized = value.casefold()
+                return reference_text in normalized if operation == "contains" else normalized == reference_text
+
+        transitions = iter(sorted(states, key=lambda point: point.timestamp))
+        next_state = next(transitions, None)
+        is_operating = False
+        eligible = []
+        for reading in sorted(readings, key=lambda point: point.timestamp):
+            while next_state is not None and next_state.timestamp <= reading.timestamp:
+                is_operating = (next_state.good and not next_state.questionable
+                                and not cls._is_machine_stopped(next_state) and matches(next_state.value))
+                next_state = next(transitions, None)
+            if is_operating:
+                eligible.append(reading)
+        return eligible
 
     @staticmethod
     def _is_machine_stopped(point: PiValue) -> bool:
@@ -514,10 +586,22 @@ class CepAnalysisService:
         tag_variable_map: dict[int, list[int]],
         tag_names: dict[int, str] | None = None,
         start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        operating_numeric: bool = False,
     ) -> tuple[CepVariableResult, list[CepNonConformingPoint], list[CepCalculatedPoint]]:
         """Calculate compliance for a single variable."""
         tag_names = tag_names or {}
         reading_values = recorded_data.get(str(var.reading_tag_id), [])
+        if end_time is not None:
+            reading_values = [
+                point for point in reading_values
+                if (start_time is None or start_time <= point.timestamp) and point.timestamp < end_time and not self._is_machine_stopped(point)
+            ]
+        if var.operating_tag_id is not None and var.operating_operator and var.operating_value is not None:
+            reading_values = self._operating_readings(
+                reading_values, recorded_data.get(str(var.operating_tag_id), []),
+                var.operating_operator, var.operating_value, operating_numeric,
+            )
         lower_values = recorded_data.get(str(var.lower_limit_tag_id), []) if var.lower_limit_tag_id else []
         upper_values = recorded_data.get(str(var.upper_limit_tag_id), []) if var.upper_limit_tag_id else []
         target_values = recorded_data.get(str(var.target_tag_id), []) if var.target_tag_id else []
@@ -651,6 +735,74 @@ class CepAnalysisService:
             no_data_reasons=no_data_reasons,
             status=status,
         ), occurrences, _points
+
+    @classmethod
+    def _dashboard_metrics(cls, materialized, recorded_data, calculated_points):
+        timezone = ZoneInfo("America/Sao_Paulo")
+        shifts = {"TM": [0, 0], "TT": [0, 0], "TN": [0, 0]}
+        units: dict[str, list[int]] = {}
+
+        def shift_at(timestamp):
+            hour = timestamp.astimezone(timezone).hour
+            return "TM" if 7 <= hour < 15 else "TT" if 15 <= hour < 23 else "TN"
+
+        exclusions_by_tag = {var.um_tag_id: var.um_exclusions for var in materialized.variables}
+
+        def unit_at_event(event, tag_id):
+            if (not event.good or event.questionable or event.substituted
+                    or cls._is_machine_stopped(event) or not isinstance(event.value, str)):
+                return None
+            value = event.value.strip()
+            if not value or value == "-999" or any(
+                fragment in value.casefold() for fragment in exclusions_by_tag.get(tag_id, ())
+            ):
+                return None
+            return value
+
+        unit_events = {
+            tag_id: [(event.timestamp, unit_at_event(event, tag_id)) for event in events]
+            for tag_id, events in (
+                (tag_id, recorded_data.get(str(tag_id), []))
+                for tag_id in {var.um_tag_id for var in materialized.variables if var.um_tag_id is not None}
+            )
+        }
+        for var in materialized.variables:
+            events = iter(unit_events.get(var.um_tag_id, []))
+            event = next(events, None)
+            unit = None
+            for point in calculated_points.get(var.id, []):
+                if point.status.value == "SEM_DADOS":
+                    continue
+                counts = shifts[shift_at(point.timestamp)]
+                counts[0] += int(point.status.value == "CONFORME")
+                counts[1] += 1
+                while event is not None and event[0] <= point.timestamp:
+                    unit = event[1]
+                    event = next(events, None)
+                if unit is not None:
+                    counts = units.setdefault(unit, [0, 0])
+                    counts[0] += int(point.status.value == "CONFORME")
+                    counts[1] += 1
+
+        production = None
+        source_ids = {var.um_tag_id for var in materialized.variables if var.production_reference and var.um_tag_id}
+        if len(source_ids) == 1:
+            events = unit_events.get(next(iter(source_ids)), [])
+            if events:
+                production = {shift: 0 for shift in shifts}
+                previous = None
+                counted_units = set()
+                for timestamp, unit in events:
+                    if timestamp >= materialized.request.start_time and unit and unit != previous and unit not in counted_units:
+                        production[shift_at(timestamp)] += 1
+                        counted_units.add(unit)
+                    previous = unit
+
+        def summarize(groups):
+            return [{"label": label, "conformant": counts[0], "evaluated": counts[1]}
+                    for label, counts in groups.items()]
+
+        return {"by_shift": summarize(shifts), "by_unit": summarize(units), "production_by_shift": production}
 
     def _build_variable_series(
         self,
@@ -850,14 +1002,16 @@ class CepAnalysisService:
         progress_percent: int = 0,
         completed_variables: int = 0,
         total_variables: int = 0,
+        request: CepAnalysisRequest | None = None,
     ) -> CepAnalysisResult:
-        """Build a result for an unhandled error."""
+        """Build a safe error result without exposing SQL or stored samples."""
         now = datetime.now(UTC)
         summary = CepAnalysisSummary(
             analysis_status="failed",
-            total_variables=0,
-            period_start=now,
-            period_end=now,
+            total_variables=total_variables,
+            failed_variables=total_variables,
+            period_start=request.start_time if request else now,
+            period_end=request.end_time if request else now,
         )
         return CepAnalysisResult(
             query_id=query_id,
@@ -870,7 +1024,7 @@ class CepAnalysisService:
                     tag_name="",
                     variable_ids=[],
                     error_code="INTERNAL_ERROR",
-                    message=str(exc),
+                    message="Não foi possível concluir ou salvar a análise. Consulte os logs do servidor e execute novamente.",
                 )
             ],
             metadata=CepAnalysisMetadata(),

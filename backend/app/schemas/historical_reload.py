@@ -16,6 +16,7 @@ class HistoricalReloadRequest(BaseModel):
     equipment_id: int | None = Field(default=None, gt=0)
     variable_id: int | None = Field(default=None, gt=0)
     all_active: bool = False
+    missing_only: bool = False
 
     @field_validator("start_time", "end_time")
     @classmethod

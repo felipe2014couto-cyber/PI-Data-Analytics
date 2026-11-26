@@ -12,6 +12,7 @@ export interface HistoricalReloadRequest {
   equipment_id?: number;
   section_id?: number;
   all_active?: boolean;
+  missing_only?: boolean;
 }
 
 export interface HistoricalReloadJob {
@@ -45,6 +46,10 @@ export interface HistoricalReloadSummary {
 export type PiTagValidationStatus = "PENDING" | "VALID" | "INVALID" | "ERROR";
 
 export interface Equipment {
+  cep_operating_tag_id?: number | null;
+  cep_operating_operator?: "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" | null;
+  cep_um_exclusions?: string | null;
+  cep_operating_value?: string | null;
   id: number;
   code: string;
   name: string;
@@ -55,6 +60,10 @@ export interface Equipment {
 }
 
 export interface EquipmentCreate {
+  cep_operating_tag_id?: number | null;
+  cep_operating_operator?: "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" | null;
+  cep_um_exclusions?: string | null;
+  cep_operating_value?: string | null;
   code: string;
   name: string;
   description?: string | null;
@@ -62,6 +71,10 @@ export interface EquipmentCreate {
 }
 
 export interface EquipmentUpdate {
+  cep_operating_tag_id?: number | null;
+  cep_operating_operator?: "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" | null;
+  cep_um_exclusions?: string | null;
+  cep_operating_value?: string | null;
   code?: string;
   name?: string;
   description?: string | null;
@@ -243,7 +256,7 @@ export interface SipDatabaseTag {
   created_at: string;
   updated_at: string;
 }
-export type SipDatabaseTagCreate = Omit<SipDatabaseTag, "id" | "created_at" | "updated_at">;
+export type SipDatabaseTagCreate = Omit<SipDatabaseTag, "id" | "created_at" | "updated_at"> & { row_limit?: 1 | null };
 
 export interface SipReloadJob {
   id: number;
@@ -305,10 +318,10 @@ export interface ApiError {
   error: ApiErrorBody;
 }
 
-export type UserRole = "admin" | "user";
-export interface AuthUser { id: string; username: string; role: UserRole; is_active: boolean; must_change_password: boolean; created_at: string; updated_at: string; last_login_at: string | null; }
-export interface AdminUserCreate { username: string; password: string; role: UserRole; is_active?: boolean; }
-export interface AdminUserUpdate { username?: string; role?: UserRole; is_active?: boolean; }
+export type UserRole = "superadmin" | "admin" | "operator" | "user";
+export interface AuthUser { equipment_ids?: number[]; id: string; username: string; role: UserRole; is_active: boolean; must_change_password: boolean; created_at: string; updated_at: string; last_login_at: string | null; }
+export interface AdminUserCreate { equipment_ids?: number[]; username: string; password: string; role: UserRole; is_active?: boolean; }
+export interface AdminUserUpdate { equipment_ids?: number[]; username?: string; role?: UserRole; is_active?: boolean; }
 
 export interface ListParams {
   page?: number;
@@ -453,10 +466,26 @@ export interface VisualNormLimitConfiguration {
   width: number;
 }
 
+export type ScaleMode = "common" | "secondary" | "separate";
+
+export interface AxisRangeConfig {
+  auto: boolean;
+  min: number | null;
+  max: number | null;
+}
+
+export interface MetricLimits {
+  lowerSpecification?: number | null;
+  upperSpecification?: number | null;
+  lowerControl?: number | null;
+  upperControl?: number | null;
+}
+
 export interface SeriesVisualConfiguration {
   seriesInstanceId: string;
   limits: VisualLimitLine[];
   normLimit: VisualNormLimitConfiguration | null;
+  axisRange?: AxisRangeConfig;
 }
 
 export interface PiTagNormLimitPoint {
@@ -490,6 +519,9 @@ export interface VisualRulesState {
   selectedSeriesInstanceId: string | null;
   bySeries: Record<string, SeriesVisualConfiguration>;
   queryMode?: TimeSeriesMode;
+  scaleMode?: ScaleMode;
+  yAxisRange?: AxisRangeConfig;
+  secondaryYAxisRange?: AxisRangeConfig;
 }
 
 export interface VisualConfigurationSidebarState {
@@ -911,6 +943,8 @@ export interface CepAnalysisRequest {
   section_id?: number | null;
   variable_ids?: number[] | null;
   include_recorded?: boolean;
+  align_recent_coverage?: boolean;
+  use_registered_tag_limits?: boolean;
 }
 
 export interface CepAnalysisAccepted {
@@ -923,6 +957,7 @@ export interface CepAnalysisAccepted {
 }
 
 export interface CepQueryPending {
+  phase?: string;
   query_id: string;
   query_status: "pending";
   progress_percent: number;
@@ -931,6 +966,7 @@ export interface CepQueryPending {
 }
 
 export interface CepQueryRunning {
+  phase?: string;
   query_id: string;
   query_status: "running";
   started_at: string;
@@ -1045,6 +1081,11 @@ export interface CepAnalysisResult {
   diagnostics: CepDiagnostic[];
   recorded_series?: CepRecordedSeries[] | null;
   metadata: CepAnalysisMetadata;
+  dashboard_metrics?: {
+    by_shift: Array<{ label: string; conformant: number; evaluated: number }>;
+    by_unit: Array<{ label: string; conformant: number; evaluated: number }>;
+    production_by_shift: Record<string, number> | null;
+  } | null;
   progress_percent: number;
   completed_variables: number;
   total_variables: number;
@@ -1057,6 +1098,14 @@ export interface CepVariableSeriesPoint {
   upper_limit: number | null;
 }
 
+export interface CepCursorPoint extends CepVariableSeriesPoint {
+  requested_timestamp: string;
+  um: string | null;
+  um_tag_name: string | null;
+  um_status: string;
+  um_message: string | null;
+}
+
 export interface CepNonConformingPoint {
   timestamp: string;
   value: number;
@@ -1065,12 +1114,18 @@ export interface CepNonConformingPoint {
 }
 
 export interface CepVariableSeries {
+  source_point_count?: number | null;
+  source_evaluated_point_count?: number | null;
+  aggregated?: boolean;
+  period_start?: string | null;
+  period_end?: string | null;
   variable_id: number;
   variable_name: string;
   analysis_tag: string;
   lower_limit: number | null;
   upper_limit: number | null;
   points: CepVariableSeriesPoint[];
+  plot_context_points?: CepVariableSeriesPoint[];
   non_conforming_points: CepNonConformingPoint[];
 }
 

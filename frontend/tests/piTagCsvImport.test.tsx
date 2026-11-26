@@ -23,7 +23,7 @@ describe("PiTagCsvImportModal", () => {
     expect(screen.getByText("tags.csv")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Importar" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Validar arquivo" }));
-    expect(api.validateCsv).toHaveBeenCalledWith(file);
+    expect(api.validateCsv).toHaveBeenCalledWith(file, { create_missing: true, mappings: [] });
     expect(await screen.findByText("Equipamento nao encontrado.")).toBeInTheDocument();
     expect(screen.getByText("equipment_code")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Importar" })).toBeDisabled();
@@ -118,4 +118,47 @@ describe("PiTagCsvImportModal file actions", () => {
     expect(decodedHeader.split(";")).toHaveLength(12);
     expect(decodedHeader).toBe(headerLine);
   });
+});
+
+
+it("edits mapping by column and requires revalidation before importing", async () => {
+  const mapping = { column: "variable_type_code", source: "CORRENTE", target: "CORRENTE", name: "CORRENTE", action: "create" };
+  const valid = { valid: true, total_rows: 1, valid_count: 1, invalid_count: 0, ignored_example_rows: 0, errors: [], preview: [], reference_mappings: [mapping] };
+  api.validateCsv.mockResolvedValueOnce(valid);
+  renderModal();
+  const file = new File(["csv"], "mapped.csv", { type: "text/csv" });
+  fireEvent.change(screen.getByLabelText("Arquivo CSV"), { target: { files: [file] } });
+  fireEvent.click(screen.getByRole("button", { name: "Validar arquivo" }));
+  await screen.findByRole("tab", { name: "De/para" });
+  fireEvent.click(screen.getByRole("tab", { name: "De/para" }));
+  expect(await screen.findByText("De/para dos cadastros")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Importar" })).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("Destino Tipos de variável: CORRENTE"), { target: { value: "CURRENT" } });
+  expect(screen.getByRole("button", { name: "Importar" })).toBeDisabled();
+  const updated = { ...mapping, target: "CURRENT", name: "Corrente", action: "assign" };
+  api.validateCsv.mockResolvedValueOnce({ ...valid, reference_mappings: [updated] });
+  fireEvent.click(screen.getByRole("button", { name: "Validar arquivo" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Importar" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("tab", { name: "De/para" }));
+  expect(screen.getByText("Atribuir")).toBeInTheDocument();
+  expect(api.validateCsv).toHaveBeenLastCalledWith(file, { create_missing: true, mappings: [{ ...mapping, target: "CURRENT" }] });
+  api.importCsv.mockResolvedValueOnce({ imported_count: 1, message: "Importado" });
+  fireEvent.click(screen.getByRole("button", { name: "Importar" }));
+  await waitFor(() => expect(api.importCsv).toHaveBeenLastCalledWith(file, { create_missing: true, mappings: [updated], valid_only: true }));
+});
+
+it("undoes a de/para edit and restores its approved validation", async () => {
+  const mapping = { column: "variable_type_code", source: "CORRENTE", target: "CURRENT", name: "Corrente", action: "assign" };
+  api.validateCsv.mockResolvedValueOnce({ valid: true, total_rows: 1, valid_count: 1, invalid_count: 0, errors: [], preview: [], reference_mappings: [mapping] });
+  renderModal();
+  fireEvent.change(screen.getByLabelText("Arquivo CSV"), { target: { files: [new File(["csv"], "undo.csv")] } });
+  fireEvent.click(screen.getByRole("button", { name: "Validar arquivo" }));
+  await screen.findByRole("tab", { name: "De/para" });
+  fireEvent.click(screen.getByRole("tab", { name: "De/para" }));
+  const field = screen.getByLabelText("Destino Tipos de variável: CORRENTE");
+  fireEvent.change(field, { target: { value: "OTHER" } });
+  expect(screen.getByRole("button", { name: "Importar" })).toBeDisabled();
+  fireEvent.keyDown(field, { key: "z", ctrlKey: true });
+  expect(field).toHaveValue("CURRENT");
+  expect(screen.getByRole("button", { name: "Importar" })).toBeEnabled();
 });

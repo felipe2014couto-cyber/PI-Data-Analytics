@@ -192,7 +192,7 @@ def _parse(content: bytes) -> ParsedCsv:
     return ParsedCsv([], [], message, had_bom=had_bom)
 
 
-def validate_csv(db: Session, content: bytes) -> tuple[PiTagCsvValidationResponse, list[dict[str, Any]]]:
+def validate_csv(db: Session, content: bytes, *, create_missing: bool = False, mappings=None) -> tuple[PiTagCsvValidationResponse, list[dict[str, Any]]]:
     parsed = _parse(content)
     if parsed.error:
         error = PiTagCsvRowError(row=1, message=parsed.error)
@@ -201,16 +201,24 @@ def validate_csv(db: Session, content: bytes) -> tuple[PiTagCsvValidationRespons
     if not rows and not ignored_example_rows:
         error = PiTagCsvRowError(row=1, message="O arquivo não contém linhas de dados.")
         return PiTagCsvValidationResponse(valid=False, total_rows=0, valid_count=0, invalid_count=1, ignored_example_rows=0, detected_encoding=parsed.detected_encoding, detected_delimiter=parsed.detected_delimiter, had_bom=parsed.had_bom, errors=[error], preview=[]), []
-    equipment_codes = {r.get("equipment_code", "") for _, r in rows if r.get("equipment_code")}
-    section_codes = {r.get("section_code", "") for _, r in rows if r.get("section_code")}
-    variable_codes = {r.get("variable_type_code", "") for _, r in rows if r.get("variable_type_code")}
-    equipments = {x.code: x for x in db.query(Equipment).filter(Equipment.code.in_(equipment_codes)).all()} if equipment_codes else {}
-    variables = {x.code: x for x in db.query(VariableType).filter(VariableType.code.in_(variable_codes)).all()} if variable_codes else {}
-    sections = db.query(Section).filter(Section.code.in_(section_codes)).all() if section_codes else []
+    planned, reference_mappings, reference_errors = [], [], []
+    if create_missing:
+        from app.services.pi_import_references import resolve_references
+        rows, catalogs, planned, reference_mappings, reference_errors = resolve_references(db, rows, mappings or [])
+        equipments = {x.code: x for x in catalogs["equipment_code"]}
+        variables = {x.code: x for x in catalogs["variable_type_code"]}
+        sections = catalogs["section_code"]
+    else:
+        equipment_codes = {r.get("equipment_code", "") for _, r in rows if r.get("equipment_code")}
+        section_codes = {r.get("section_code", "") for _, r in rows if r.get("section_code")}
+        variable_codes = {r.get("variable_type_code", "") for _, r in rows if r.get("variable_type_code")}
+        equipments = {x.code: x for x in db.query(Equipment).filter(Equipment.code.in_(equipment_codes)).all()} if equipment_codes else {}
+        variables = {x.code: x for x in db.query(VariableType).filter(VariableType.code.in_(variable_codes)).all()} if variable_codes else {}
+        sections = db.query(Section).filter(Section.code.in_(section_codes)).all() if section_codes else []
     section_lookup = {(x.equipment_id, x.code): x for x in sections}
     sections_by_code = {x.code for x in sections}
     normalized: list[dict[str, Any]] = []
-    errors: list[PiTagCsvRowError] = []
+    errors: list[PiTagCsvRowError] = [PiTagCsvRowError(row=line, column=column, value=value, message=message) for line, column, value, message in reference_errors]
     previews: list[PiTagCsvRowPreview] = []
     seen: dict[tuple[str, str], int] = {}
     for line, raw in rows:
@@ -271,28 +279,64 @@ def validate_csv(db: Session, content: bytes) -> tuple[PiTagCsvValidationRespons
                     if preview.row == item["line"]:
                         previews[idx] = preview.model_copy(update={"valid": False})
                         break
-    valid_count = sum(1 for item in normalized if not any(e.row == item["line"] for e in errors))
+    invalid_lines = {error.row for error in errors}
+    original_rows = dict(parsed.rows)
+    valid_count = sum(1 for item in normalized if item["line"] not in invalid_lines)
     response = PiTagCsvValidationResponse(
         valid=not errors, total_rows=len(rows) + ignored_example_rows, valid_count=valid_count,
         invalid_count=len(rows) - valid_count, ignored_example_rows=ignored_example_rows,
         detected_encoding=parsed.detected_encoding, detected_delimiter=parsed.detected_delimiter, had_bom=parsed.had_bom,
-        errors=errors, preview=previews[:PREVIEW_LIMIT],
+        errors=errors, preview=[item.model_copy(update={"valid": item.row not in invalid_lines, "values": original_rows[item.row]}) for item in (previews if create_missing else previews[:PREVIEW_LIMIT])], reference_mappings=reference_mappings,
     )
+    if normalized:
+        normalized[0]["reference_plan"] = planned
     return response, normalized
 
 
-def import_csv(db: Session, content: bytes) -> PiTagCsvImportResponse:
-    result, normalized = validate_csv(db, content)
-    if not result.valid:
+def import_csv(db: Session, content: bytes, *, create_missing: bool = False, mappings=None, valid_only: bool = False) -> PiTagCsvImportResponse:
+    result, normalized = validate_csv(db, content, create_missing=create_missing, mappings=mappings)
+    if not result.valid and not valid_only:
         raise ValueError("CSV inválido; corrija todos os erros antes de importar.")
+    if not normalized and not result.valid:
+        raise ValueError("Arquivo inválido; corrija os erros antes de importar.")
     if not normalized:
         return PiTagCsvImportResponse(imported_count=0, message="Nenhuma tag nova para importar.")
+    plan = normalized[0].get("reference_plan", [])
+    invalid_rows = {error.row for error in result.errors}
+    selected = [item for item in normalized if item["line"] not in invalid_rows]
+    if not selected:
+        raise ValueError("Nenhuma linha aprovada para importar. Corrija as pendências e valide novamente.")
+    needed = {item["payload"][field] for item in selected for field in ("equipment_id", "section_id", "variable_type_id")}
+    for column, virtual in reversed(plan):
+        if virtual.id in needed and column == "section_code":
+            needed.add(virtual.equipment_id)
+    plan = [(column, virtual) for column, virtual in plan if virtual.id in needed]
+    imported_rows = [item["line"] for item in selected]
+    skipped_count = len(normalized) - len(selected)
+    remaining_csv = None
+    if skipped_count:
+        parsed = _parse(content)
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream, delimiter=";", lineterminator="\r\n")
+        writer.writerow(parsed.headers)
+        for line, values in parsed.rows:
+            if line not in imported_rows:
+                writer.writerow([values.get(header, "") for header in parsed.headers])
+        remaining_csv = "\ufeff" + stream.getvalue()
     try:
-        for entry in normalized:
+        from app.services.pi_import_references import create_references
+        ids = create_references(db, plan)
+        for entry in selected:
+            for field in ("equipment_id", "section_id", "variable_type_id"):
+                entry["payload"][field] = ids.get(entry["payload"][field], entry["payload"][field])
             data = PiTagCreate.model_validate(entry["payload"])
             db.add(PiTag(equipment_id=data.equipment_id, section_id=data.section_id, variable_type_id=data.variable_type_id, pi_server=data.pi_server, pi_tag_name=data.pi_tag_name, tag_kind=PiTagKind.PRIMARY, lower_limit_tag=data.lower_limit_tag, upper_limit_tag=data.upper_limit_tag, display_name=data.display_name, description=data.description, engineering_unit=data.engineering_unit, data_type=data.data_type, active=data.active, validation_status=PiTagValidationStatus.PENDING))
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return PiTagCsvImportResponse(imported_count=len(normalized), message=f"{len(normalized)} tags PI importadas com sucesso.")
+    message = f"{len(selected)} tags PI importadas com sucesso."
+    if skipped_count:
+        message += f" {skipped_count} linhas pendentes mantidas para correção."
+    return PiTagCsvImportResponse(imported_count=len(selected), message=message,
+                                  imported_rows=imported_rows, skipped_count=skipped_count, remaining_csv=remaining_csv)

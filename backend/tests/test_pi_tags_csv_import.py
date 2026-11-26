@@ -189,7 +189,7 @@ def test_import_csv_rolls_back_on_unexpected_commit_error():
     valid = PiTagCsvValidationResponse(
         valid=True, total_rows=1, valid_count=1, invalid_count=0, errors=[], preview=[]
     )
-    normalized = [{"payload": {
+    normalized = [{"line": 2, "payload": {
         "equipment_id": 1, "section_id": None, "variable_type_id": 1,
         "pi_server": "PIMS", "pi_tag_name": "ROLLBACK.TAG", "display_name": "Rollback",
         "lower_limit_tag": None, "upper_limit_tag": None, "engineering_unit": None,
@@ -335,3 +335,128 @@ def test_cp1252_tab_template_without_marker_is_rejected_as_real_duplicate(client
     assert result["valid_count"] == 0
     assert result["invalid_count"] == 1
     assert any("existe" in item["message"] for item in result["errors"])
+
+
+def upload_mapping(client, content, mappings=None, endpoint='/api/pi-tags/import-csv/validate'):
+    import json
+    return client.post(endpoint, files={'file': ('tags.csv', content, 'text/csv')},
+                       data={'create_missing': 'true', 'mappings': json.dumps(mappings or [])})
+
+
+def test_mapping_creates_missing_catalogs_only_when_importing(client):
+    data = b'equipment_code;section_code;variable_type_code;pi_tag_name;display_name\nNEW_EQ;NEW_SECTION;NEW_VAR;MAP.ONE;One\nNEW_EQ;NEW_SECTION;NEW_VAR;MAP.TWO;Two\n'
+    checked = upload_mapping(client, data)
+    assert checked.status_code == 200, checked.text
+    result = checked.json()
+    assert result['valid'], result
+    assert len(result['reference_mappings']) == 3
+    assert all(item['action'] == 'create' for item in result['reference_mappings'])
+    assert client.get('/api/equipments', params={'search': 'NEW_EQ'}).json()['total'] == 0
+    imported = upload_mapping(client, data, endpoint='/api/pi-tags/import-csv')
+    assert imported.status_code == 200, imported.text
+    assert imported.json()['imported_count'] == 2
+    eqs = client.get('/api/equipments', params={'search': 'NEW_EQ'}).json()
+    assert eqs['total'] == 1
+    tags = client.get('/api/pi-tags', params={'search': 'MAP.'}).json()['items']
+    assert tags[0]['equipment_id'] == tags[1]['equipment_id'] == eqs['items'][0]['id']
+    assert tags[0]['section_id'] == tags[1]['section_id']
+    assert tags[0]['variable_type_id'] == tags[1]['variable_type_id']
+
+
+def test_mapping_matches_names_and_overrides_without_creating_duplicates(client):
+    equipment, section, variable = setup_refs(client)
+    data = f'equipment_code;section_code;variable_type_code;pi_tag_name;display_name\ncsv equipment;section;Different;MAP.EXISTING;Existing\n'.encode()
+    overrides = [{'column': 'variable_type_code', 'source': 'Different', 'target': variable['code']}]
+    checked = upload_mapping(client, data, overrides)
+    assert checked.status_code == 200, checked.text
+    result = checked.json()
+    assert result['valid'], result
+    assert all(item['action'] == 'assign' for item in result['reference_mappings'])
+    imported = upload_mapping(client, data, overrides, '/api/pi-tags/import-csv')
+    assert imported.status_code == 200, imported.text
+    tag = client.get('/api/pi-tags', params={'search': 'MAP.EXISTING'}).json()['items'][0]
+    assert (tag['equipment_id'], tag['section_id'], tag['variable_type_id']) == (equipment['id'], section['id'], variable['id'])
+
+
+def test_mapping_sections_are_scoped_to_equipment_and_invalid_import_writes_nothing(client):
+    equipment, section, variable = setup_refs(client)
+    data = f'equipment_code;section_code;variable_type_code;pi_tag_name;display_name;data_type\nOTHER_EQ;{section["code"]};NEW_KIND;MAP.BAD;Bad;NOPE\n'.encode()
+    checked = upload_mapping(client, data).json()
+    assert not checked['valid']
+    assert next(item for item in checked['reference_mappings'] if item['column'] == 'section_code')['action'] == 'create'
+    imported = upload_mapping(client, data, endpoint='/api/pi-tags/import-csv')
+    assert imported.status_code == 422
+    assert client.get('/api/equipments', params={'search': 'OTHER_EQ'}).json()['total'] == 0
+    assert client.get('/api/variable-types', params={'search': 'NEW_KIND'}).json()['total'] == 0
+
+
+def test_mapping_creates_same_section_code_under_correct_new_equipment(client):
+    equipment, section, variable = setup_refs(client)
+    data = f'equipment_code;section_code;variable_type_code;pi_tag_name;display_name\nNEW_MACHINE;{section["code"]};{variable["code"]};MAP.SCOPED;Scoped\n'.encode()
+    imported = upload_mapping(client, data, endpoint='/api/pi-tags/import-csv')
+    assert imported.status_code == 200, imported.text
+    tag = client.get('/api/pi-tags', params={'search': 'MAP.SCOPED'}).json()['items'][0]
+    assert tag['equipment_id'] != equipment['id']
+    assert tag['section_id'] != section['id']
+    assigned = client.get(f'/api/sections/{tag["section_id"]}').json()
+    assert assigned['equipment_id'] == tag['equipment_id']
+    assert assigned['code'] == section['code']
+
+
+def test_mapping_accents_and_case_reuse_existing_names(client):
+    eq = client.post('/api/equipments', json={'code': 'ACC_EQ', 'name': 'Laminação'}).json()
+    var = client.post('/api/variable-types', json={'code': 'CURRENT', 'name': 'Corrente', 'filter_data_type': 'REAL'}).json()
+    data = 'equipment_code;variable_type_code;pi_tag_name;display_name\nlaminacao;CORRENTE;MAP.ACC;Accent\n'.encode()
+    result = upload_mapping(client, data).json()
+    assert result['valid'], result
+    assert {item['target'] for item in result['reference_mappings']} == {eq['code'], var['code']}
+    assert all(item['action'] == 'assign' for item in result['reference_mappings'])
+
+
+def test_partial_import_saves_only_approved_and_needed_references(client):
+    data = b'equipment_code;section_code;variable_type_code;pi_tag_name;display_name;data_type\nPARTIAL_EQ;SECTION_OK;VAR_OK;PARTIAL.GOOD;Good;NUMERIC\nBAD_ONLY_EQ;SECTION_BAD;VAR_BAD;PARTIAL.BAD;Bad;NOPE\n'
+    checked = upload_mapping(client, data).json()
+    assert checked['valid_count'] == 1 and checked['invalid_count'] == 1
+    assert [row['valid'] for row in checked['preview']] == [True, False]
+    # The old all-or-nothing endpoint remains available.
+    assert upload_mapping(client, data, endpoint='/api/pi-tags/import-csv').status_code == 422
+    result = client.post('/api/pi-tags/import-csv', files={'file': ('tags.csv', data, 'text/csv')},
+                         data={'create_missing': 'true', 'valid_only': 'true'} )
+    assert result.status_code == 200, result.text
+    result = result.json()
+    assert result['imported_count'] == 1 and result['skipped_count'] == 1
+    assert result['imported_rows'] == [2]
+    assert 'PARTIAL.BAD' in result['remaining_csv'] and 'PARTIAL.GOOD' not in result['remaining_csv']
+    assert client.get('/api/pi-tags', params={'search': 'PARTIAL.'}).json()['total'] == 1
+    assert client.get('/api/equipments', params={'search': 'BAD_ONLY_EQ'}).json()['total'] == 0
+    assert client.get('/api/variable-types', params={'search': 'VAR_BAD'}).json()['total'] == 0
+    # After fixing the remaining row it can be imported without resubmitting approved rows.
+    fixed = result['remaining_csv'].replace('NOPE', 'NUMERIC').encode('utf-8')
+    assert upload_mapping(client, fixed, endpoint='/api/pi-tags/import-csv').status_code == 200
+    assert client.get('/api/pi-tags', params={'search': 'PARTIAL.'}).json()['total'] == 2
+
+
+def test_partial_import_excludes_existing_tags_and_returns_every_row_status(client):
+    equipment, _, variable = setup_refs(client)
+    header = 'equipment_code;variable_type_code;pi_tag_name;display_name\n'
+    existing = f'{equipment["code"]};{variable["code"]};ALREADY.THERE;Exists\n'
+    assert upload_mapping(client, (header + existing).encode(), endpoint='/api/pi-tags/import-csv').status_code == 200
+    data = (header + existing + ''.join(f'{equipment["code"]};{variable["code"]};NEW.{i};New\n' for i in range(25))).encode()
+    checked = upload_mapping(client, data).json()
+    assert checked['valid_count'] == 25 and checked['invalid_count'] == 1
+    assert len(checked['preview']) == 26
+    assert checked['preview'][0]['valid'] is False
+    response = client.post('/api/pi-tags/import-csv', files={'file': ('tags.csv', data, 'text/csv')},
+                           data={'create_missing': 'true', 'valid_only': 'true'})
+    assert response.status_code == 200, response.text
+    assert response.json()['imported_count'] == 25
+    assert response.json()['skipped_count'] == 1
+
+
+def test_partial_import_rolls_back_catalog_creation_if_commit_fails(db_session):
+    from app.models.equipment import Equipment
+    data = b'equipment_code;variable_type_code;pi_tag_name;display_name\nROLL_EQ;ROLL_VAR;ROLL.NEW;Rollback\n'
+    with patch.object(db_session, 'commit', side_effect=RuntimeError('commit failed')):
+        with pytest.raises(RuntimeError, match='commit failed'):
+            import_csv(db_session, data, create_missing=True, valid_only=True)
+    assert db_session.query(Equipment).filter(Equipment.code == 'ROLL_EQ').count() == 0

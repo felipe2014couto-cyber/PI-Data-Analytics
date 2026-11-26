@@ -108,20 +108,6 @@ describe("series assignments", () => {
     expect(setLineAxis(createInitialAssignments(tags), 10, "secondary")[0].lineAxis).toBe("secondary");
   });
 
-  it("accepts compatible units on one axis", () => {
-    expect(validateAssignments(createInitialAssignments(tags.slice(0, 2)), tags.slice(0, 2), false).validAxes).toBe(true);
-  });
-
-  it("rejects incompatible units on one axis", () => {
-    const assignments = setLineAxis(createInitialAssignments(tags), 30, "primary");
-    expect(validateAssignments(assignments, tags, false).axisErrors[0]).toContain("incompatíveis");
-  });
-
-  it("allows tags without units together", () => {
-    const noUnit = [{ tagId: 1, unit: null, numeric: true }, { tagId: 2, unit: " ", numeric: true }];
-    expect(validateAssignments(createInitialAssignments(noUnit), noUnit, false).validAxes).toBe(true);
-  });
-
   it("initializes X and Y from the configured order once", () => {
     const initialized = initializeScatterAssignments(createInitialAssignments(tags), [10, 20, 30]);
     expect(initialized.find((entry) => entry.scatterRole === "x")?.tagId).toBe(10);

@@ -16,6 +16,10 @@ class EquipmentBase(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     description: Optional[str] = Field(default=None, max_length=500)
     active: bool = True
+    cep_operating_tag_id: Optional[int] = Field(default=None, gt=0)
+    cep_operating_operator: Optional[str] = None
+    cep_um_exclusions: Optional[str] = Field(default=None, max_length=500)
+    cep_operating_value: Optional[str] = Field(default=None, max_length=255)
 
     @field_validator("code")
     @classmethod
@@ -51,6 +55,10 @@ class EquipmentUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=255)
     description: Optional[str] = Field(default=None, max_length=500)
     active: Optional[bool] = None
+    cep_operating_tag_id: Optional[int] = Field(default=None, gt=0)
+    cep_operating_operator: Optional[str] = None
+    cep_um_exclusions: Optional[str] = Field(default=None, max_length=500)
+    cep_operating_value: Optional[str] = Field(default=None, max_length=255)
 
     @field_validator("code")
     @classmethod
@@ -89,5 +97,9 @@ class EquipmentResponse(BaseModel):
     name: str
     description: Optional[str] = None
     active: bool
+    cep_operating_tag_id: Optional[int] = Field(default=None, gt=0)
+    cep_operating_operator: Optional[str] = None
+    cep_um_exclusions: Optional[str] = Field(default=None, max_length=500)
+    cep_operating_value: Optional[str] = Field(default=None, max_length=255)
     created_at: datetime
     updated_at: datetime

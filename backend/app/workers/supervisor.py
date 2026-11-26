@@ -427,7 +427,7 @@ class WorkerSupervisor:
             return
 
         from app.workers.ingestion_worker import run_ingestion_loop
-        from app.workers.backfill_worker import run_backfill_loop
+        from app.workers.backfill_worker import run_backfill_loop, run_immediate_backfill_loop
 
         self._stop = asyncio.Event()
 
@@ -465,6 +465,21 @@ class WorkerSupervisor:
                 ),
             )
             self._tasks.append(t)
+            immediate_lock = _AdvisoryLock(2147483607, "backfill_immediate")
+            self._locks.append(immediate_lock)
+            self._tasks.append(asyncio.create_task(_run_supervised(
+                "backfill_immediate", run_immediate_backfill_loop, self._stop,
+                _WorkerStatus("backfill_immediate"), lock=immediate_lock,
+            )))
+            from app.database.session import engine
+            if engine.dialect.name == "postgresql":
+                from app.services.cagg_refresh_service import run_cagg_refresh_loop
+                refresh_lock = _AdvisoryLock(2147483608, "cagg_refresh")
+                self._locks.append(refresh_lock)
+                self._tasks.append(asyncio.create_task(_run_supervised(
+                    "cagg_refresh", run_cagg_refresh_loop, self._stop,
+                    _WorkerStatus("cagg_refresh"), lock=refresh_lock,
+                )))
             logger.info("supervisor_backfill_scheduled")
 
         from app.workers.sip_reload_worker import run_sip_reload_loop
@@ -473,6 +488,14 @@ class WorkerSupervisor:
         self._tasks.append(asyncio.create_task(_run_supervised(
             "sip_reload", lambda: run_sip_reload_loop(self._stop), self._stop,
             _WorkerStatus("sip_reload"), lock=sip_lock,
+        )))
+
+        from app.workers.deletion_worker import run_deletion_loop
+        deletion_lock = _AdvisoryLock(2147483606, "deletion")
+        self._locks.append(deletion_lock)
+        self._tasks.append(asyncio.create_task(_run_supervised(
+            "deletion", lambda: run_deletion_loop(), self._stop,
+            _WorkerStatus("deletion"), lock=deletion_lock,
         )))
 
         if getattr(settings, "worker_norm_limit_reload_enabled", True):

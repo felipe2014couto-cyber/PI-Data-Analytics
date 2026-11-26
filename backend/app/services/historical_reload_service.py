@@ -10,7 +10,7 @@ from app.models.cep_variable import CepVariable
 from app.models.equipment import Equipment
 from app.models.section import Section
 from app.models.pi_tag import PiTag
-from app.models.postgres import PiBackfillJob, PiIngestionCoverage
+from app.models.postgres import BACKFILL_GAP_PREFIX, PiBackfillJob, PiIngestionCoverage
 from app.models.cep_variable_tag_dependency import CepVariableTagDependency
 from app.schemas.historical_reload import HistoricalReloadRequest
 from app.services.coverage_service import CoverageService
@@ -115,38 +115,56 @@ class HistoricalReloadService:
         mode, seconds = "RECORDED", None
         tags = self._tags(payload)
         jobs: list[PiBackfillJob] = []
-        for tag in tags:
+        for tag in sorted(tags, key=lambda item: item.id):
             if self.db.bind is not None and self.db.bind.dialect.name == "postgresql":
                 # Serialize requests for one tag so two admins cannot both
                 # enqueue the same missing interval concurrently.
                 self.db.execute(text("SELECT pg_advisory_xact_lock(2147483001, :tag_id)"), {"tag_id": tag.id})
-            missing = CoverageService.get_missing_intervals(self.db, tag.id, payload.start_time, payload.end_time, mode, seconds)
-            if not missing:
-                # Already covered, but admin requested an explicit reload: reload requested range
-                start, end = payload.start_time, payload.end_time
-            elif len(missing) == 1:
-                start, end = missing[0]
-            else:
-                # Multiple fragmented micro-gaps exist: unify them into a single continuous range
-                # to avoid creating dozens of 1-minute micro-jobs. The idempotent upsert and
-                # coverage merge will cleanly fill all gaps in standard chunks.
-                start = min(m[0] for m in missing)
-                end = max(m[1] for m in missing)
-
-            duplicate = self.db.scalar(select(PiBackfillJob).where(
+            start, end = payload.start_time, payload.end_time
+            active_jobs = select(PiBackfillJob).where(
                 PiBackfillJob.tag_id == tag.id,
                 PiBackfillJob.mode == mode,
                 PiBackfillJob.interval_seconds == seconds,
-                PiBackfillJob.target_start == start,
-                PiBackfillJob.target_end == end,
-                PiBackfillJob.status.in_(("PENDING", "RUNNING")),
-            ))
-            if duplicate:
-                jobs.append(duplicate)
-                continue
-            job = PiBackfillJob(tag_id=tag.id, mode=mode, interval_seconds=seconds, target_start=start, target_end=end, next_start=start, checkpoint_start=start, stage="PENDING", status="PENDING")
-            self.db.add(job)
-            jobs.append(job)
+                PiBackfillJob.status.in_(("PENDING", "RUNNING", "PAUSED")),
+            )
+            windows = [(start, end, "PENDING")]
+            if payload.missing_only:
+                gaps = CoverageService.get_missing_intervals(self.db, tag.id, start, end, mode, seconds)
+                scheduled = self.db.scalars(active_jobs.where(
+                    PiBackfillJob.target_start < end, PiBackfillJob.target_end > start,
+                    PiBackfillJob.status != "PAUSED",
+                ).order_by(PiBackfillJob.id)).all()
+                for existing in scheduled:
+                    cursor = existing.checkpoint_start or existing.next_start or existing.target_start
+                    left, right = (value.replace(tzinfo=UTC) if value.tzinfo is None else value
+                                   for value in (cursor, existing.target_end))
+                    if left >= right:
+                        continue
+                    if not any(a < right and b > left for a, b in gaps):
+                        continue
+                    jobs.append(existing)
+                    gaps = [piece for a, b in gaps
+                            for piece in ((a, min(b, left)), (max(a, right), b))
+                            if piece[0] < piece[1]]
+
+                recent_start = end - timedelta(days=1)
+                windows = [(max(a, recent_start), b, "PRIORITY") for a, b in gaps if b > recent_start]
+                windows.extend((a, min(b, recent_start), "PENDING") for a, b in gaps if a < recent_start)
+
+            for left, right, stage in windows:
+                duplicate = self.db.scalar(active_jobs.where(
+                    PiBackfillJob.target_start == left, PiBackfillJob.target_end == right,
+                ).order_by(PiBackfillJob.id).limit(1))
+                if duplicate is not None:
+                    jobs.append(duplicate)
+                    continue
+                job = PiBackfillJob(
+                    tag_id=tag.id, mode=mode, interval_seconds=seconds,
+                    target_start=left, target_end=right, next_start=left, checkpoint_start=left,
+                    stage=stage, status="PENDING",
+                )
+                self.db.add(job)
+                jobs.append(job)
         self.db.commit()
         for job in jobs:
             self.db.refresh(job)
@@ -168,6 +186,47 @@ class HistoricalReloadService:
             raise NotFoundError("Job de recarga não encontrado.", details={"job_id": job_id})
         return job
 
+    def control(self, job_ids: list[int], action: str) -> list[PiBackfillJob]:
+        jobs = list(self.db.scalars(select(PiBackfillJob).where(
+            PiBackfillJob.id.in_(job_ids), PiBackfillJob.round_name.is_(None),
+        ).order_by(PiBackfillJob.id).with_for_update()).all())
+        changed = []
+        for job in jobs:
+            if action == "retry" and job.status == "FAILED":
+                job.status = "PENDING"
+                job.stage = "PENDING"
+                if not (job.error_message or "").startswith(BACKFILL_GAP_PREFIX):
+                    job.error_message = None
+                job.consecutive_failures = 0
+                job.last_error_at = None
+                job.next_attempt_at = None
+                job.lease_owner = None
+                job.lease_expires_at = None
+                job.heartbeat_at = None
+            elif action == "run-now" and job.status in ("PENDING", "PAUSED"):
+                job.status = "PENDING"
+                job.stage = "RUN_NOW"
+            elif action == "focus" and job.status in ("PENDING", "RUNNING"):
+                job.stage = "FOCUS"
+            elif action == "prioritize" and job.status in ("PENDING", "RUNNING"):
+                job.stage = "PRIORITY"
+            elif action == "pause" and job.status in ("PENDING", "RUNNING"):
+                job.status = "PAUSED"
+                job.stage = "PAUSED"
+                job.lease_owner = None
+                job.lease_expires_at = None
+                job.heartbeat_at = None
+            elif action == "resume" and job.status == "PAUSED":
+                job.status = "PENDING"
+                job.stage = "PENDING"
+            else:
+                continue
+            changed.append(job)
+        if not changed:
+            raise ConflictError("Nenhuma recarga está disponível para esta ação.")
+        self.db.commit()
+        return changed
+
     def cancel(self, job_id: int) -> PiBackfillJob:
         job = self.get(job_id)
         if job.status in ("COMPLETED", "FAILED", "CANCELLED"):
@@ -185,7 +244,7 @@ class HistoricalReloadService:
     def cancel_many(self, job_ids: list[int]) -> list[PiBackfillJob]:
         jobs = list(self.db.scalars(select(PiBackfillJob).where(PiBackfillJob.id.in_(job_ids))).all())
         for job in jobs:
-            if job.status in ("PENDING", "RUNNING"):
+            if job.status in ("PENDING", "RUNNING", "PAUSED"):
                 job.status = "CANCELLED"
                 job.stage = "CANCELLED"
                 job.lease_owner = None
@@ -208,7 +267,7 @@ class HistoricalReloadService:
     def delete_terminal(self, job_id: int) -> None:
         """Remove one finished reload record without touching samples or coverage."""
         job = self.get(job_id)
-        if job.status in ("PENDING", "RUNNING"):
+        if job.status in ("PENDING", "RUNNING", "PAUSED"):
             raise ConflictError("Uma recarga ativa não pode ser removida.")
         self.db.delete(job)
         self.db.commit()

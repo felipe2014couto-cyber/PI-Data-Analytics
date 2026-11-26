@@ -2,6 +2,7 @@
 from typing import List, Optional
 from unicodedata import combining, normalize
 
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -12,9 +13,10 @@ from app.core.exceptions import (
     InvalidSectionError,
     NotFoundError,
 )
+from app.models.cep_variable import CepVariable
+from app.models.pi_tag import PiTag, PiTagDataType
 from app.models.section import Section
 from app.models.section_analysis_tag import SectionAnalysisFilterType, SectionAnalysisTag
-from app.models.pi_tag import PiTag, PiTagDataType
 from app.models.variable_type import VariableFilterDataType, VariableType
 from app.repositories.equipment_repository import EquipmentRepository
 from app.repositories.section_repository import SectionRepository
@@ -303,7 +305,7 @@ class SectionService:
             section.code = payload.code
         if payload.name is not None:
             section.name = payload.name
-        if payload.description is not None:
+        if "description" in payload.model_fields_set:
             section.description = payload.description
         if payload.active is not None:
             section.active = payload.active
@@ -360,5 +362,21 @@ class SectionService:
                 "Utilize a desativacao logica.",
                 details={"section_id": section_id, "pi_tags": tags_count},
             )
-        self.repo.delete(section)
-        self.db.commit()
+        cep_count = self.db.scalar(
+            select(func.count()).select_from(CepVariable).where(CepVariable.section_id == section_id)
+        )
+        if cep_count:
+            raise DependencyExistsError(
+                f"A seção tem {cep_count} variáveis CEP vinculadas. "
+                "Reatribua essas variáveis ou desative a seção.",
+                details={"section_id": section_id, "cep_variables": cep_count},
+            )
+        try:
+            self.repo.delete(section)
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise DependencyExistsError(
+                "A seção possui registros vinculados. Revise os vínculos ou desative a seção.",
+                details={"section_id": section_id},
+            ) from exc

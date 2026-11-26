@@ -1,7 +1,7 @@
 """PiTag API endpoints."""
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db_session, get_norm_limits_service, get_pi_service
@@ -18,9 +18,16 @@ from app.schemas.pi import (
 from app.schemas.pi_tag import PiTagCreate, PiTagResponse, PiTagUpdate
 from app.services.pi_norm_limits_service import PiNormLimitsService
 from app.services.pi_service import PiService
-from app.schemas.pi_tag_import import PiTagCsvImportResponse, PiTagCsvValidationResponse
+from app.schemas.pi_tag_import import PiTagCsvImportResponse, PiTagCsvValidationResponse, PiTagReferenceOverride
 from app.services.pi_tag_import_service import csv_template, import_csv, validate_csv
 from app.services.pi_tag_service import PiTagService
+
+from pydantic import BaseModel, Field, PositiveInt
+
+
+class PiTagDeleteBatch(BaseModel):
+    tag_ids: List[PositiveInt] = Field(min_length=1, max_length=500)
+
 
 router = APIRouter(prefix="/pi-tags", tags=["pi-tags"])
 
@@ -80,18 +87,51 @@ def download_csv_template():
     )
 
 
+def _reference_overrides(value: str):
+    import json
+    from pydantic import TypeAdapter, ValidationError
+    try:
+        return TypeAdapter(list[PiTagReferenceOverride]).validate_python(json.loads(value))
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail="De/para inválido.") from exc
+
+
 @router.post("/import-csv/validate", response_model=PiTagCsvValidationResponse, summary="Validar CSV de tags PI")
-async def validate_pi_tag_csv(file: UploadFile, db: Session = Depends(get_db_session)) -> PiTagCsvValidationResponse:
-    result, _ = validate_csv(db, _validate_and_read_csv(file))
-    return result
+async def validate_pi_tag_csv(file: UploadFile, db: Session = Depends(get_db_session), create_missing: bool = Form(False), mappings: str = Form("[]")) -> PiTagCsvValidationResponse:
+    try:
+        result, _ = validate_csv(db, _validate_and_read_csv(file), create_missing=create_missing, mappings=_reference_overrides(mappings))
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/import-csv", response_model=PiTagCsvImportResponse, summary="Importar tags PI de CSV")
-async def import_pi_tag_csv(file: UploadFile, db: Session = Depends(get_db_session)) -> PiTagCsvImportResponse:
+async def import_pi_tag_csv(file: UploadFile, db: Session = Depends(get_db_session), create_missing: bool = Form(False), mappings: str = Form("[]"), valid_only: bool = Form(False)) -> PiTagCsvImportResponse:
     try:
-        return import_csv(db, _validate_and_read_csv(file))
+        return import_csv(db, _validate_and_read_csv(file), create_missing=create_missing, mappings=_reference_overrides(mappings), valid_only=valid_only)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.post("/delete-batch", summary="Excluir tags PI selecionadas")
+def delete_pi_tags_batch(payload: PiTagDeleteBatch, db: Session = Depends(get_db_session)):
+    from app.core.exceptions import AppError
+    import logging
+    results = []
+    for tag_id in dict.fromkeys(payload.tag_ids):
+        try:
+            outcome = PiTagService(db).delete(tag_id)
+            results.append({"id": tag_id, "status": outcome})
+        except AppError as exc:
+            db.rollback()
+            results.append({"id": tag_id, "status": "failed", "message": exc.message})
+        except Exception:
+            db.rollback()
+            logging.getLogger(__name__).exception("pi_tag_batch_delete_failed tag_id=%s", tag_id)
+            results.append({"id": tag_id, "status": "failed", "message": "Não foi possível excluir esta tag. Tente novamente."})
+    return {"results": results, "deleted_count": sum(r["status"] == "deleted" for r in results),
+            "pending_count": sum(r["status"] == "pending" for r in results),
+            "failed_count": sum(r["status"] == "failed" for r in results)}
 
 
 @router.get("/{pi_tag_id}", summary="Obter tag PI")

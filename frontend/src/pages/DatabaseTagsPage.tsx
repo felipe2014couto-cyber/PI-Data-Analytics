@@ -11,6 +11,7 @@ export function DatabaseTagsPage() {
   const [sections, setSections] = useState<Section[]>([]);
   const [variables, setVariables] = useState<VariableType[]>([]);
   const [editing, setEditing] = useState<number | null>(null);
+  const [rowLimit, setRowLimit] = useState<"1" | "none">("1");
   const [form, setForm] = useState<SipDatabaseTagCreate>(empty);
   const [columns, setColumns] = useState<string[]>([]);
   const [show, setShow] = useState(false);
@@ -28,6 +29,7 @@ export function DatabaseTagsPage() {
   useEffect(() => { void load().catch(() => setError("Não foi possível carregar as Tags de Banco.")); }, []);
   const open = (tag?: SipDatabaseTag) => {
     setEditing(tag?.id ?? null);
+    setRowLimit("1");
     setForm(tag ? { equipment_id: tag.equipment_id, section_id: tag.section_id, variable_type_id: tag.variable_type_id,
       name: tag.name, sql_text: tag.sql_text, value_column: tag.value_column, active: tag.active } : empty);
     setColumns(tag ? [tag.value_column] : []); setError(""); setShow(true);
@@ -41,8 +43,9 @@ export function DatabaseTagsPage() {
   const save = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError("");
     try {
-      if (editing) await sipDatabaseTagsApi.update(editing, form);
-      else await sipDatabaseTagsApi.create(form);
+      const payload = { ...form, row_limit: rowLimit === "1" ? 1 as const : null };
+      if (editing) await sipDatabaseTagsApi.update(editing, payload);
+      else await sipDatabaseTagsApi.create(payload);
       setShow(false); await load();
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
@@ -71,6 +74,12 @@ export function DatabaseTagsPage() {
       <Form.Group className="col-12"><Form.Label>SQL de leitura (SELECT)</Form.Label><Form.Control as="textarea" rows={7} required value={form.sql_text} onChange={(e) => { setForm({ ...form, sql_text: e.target.value, value_column: "" }); setColumns([]); }} /><Form.Text>O SQL deve retornar um único valor atual. Nenhuma coluna Timestamp é necessária.</Form.Text></Form.Group>
       <div className="col-12"><Button type="button" variant="outline-primary" disabled={busy || !form.sql_text} onClick={() => void inspect()}>Ler colunas do SQL</Button></div>
       <Form.Group className="col-md-6"><Form.Label>Coluna Value</Form.Label><Form.Select required value={form.value_column} onChange={(e) => setForm({ ...form, value_column: e.target.value })}><option value="">Selecione...</option>{columns.map((column) => <option key={column} value={column}>{column}</option>)}</Form.Select></Form.Group>
+      <Form.Group className="col-md-6" controlId="database-tag-row-limit"><Form.Label>Limite de linhas</Form.Label>
+        <Form.Select value={rowLimit} disabled={busy} onChange={event => setRowLimit(event.target.value as "1" | "none")}>
+          <option value="1">1 — primeira linha do resultado</option><option value="none">Sem limitador</option>
+        </Form.Select>
+        <Form.Text>{rowLimit === "1" ? "Retorna a primeira linha após a ordenação do SQL. Use ORDER BY para escolher o valor mais recente." : "Sem limitador, o SQL precisa retornar um único registro."}</Form.Text>
+      </Form.Group>
       <div className="col-12"><Form.Check type="switch" label="Ativo" checked={form.active} onChange={(e) => setForm({ ...form, active: e.target.checked })} /></div></div>
     </Modal.Body><Modal.Footer><Button variant="outline-secondary" onClick={() => setShow(false)}>Cancelar</Button><Button type="submit" disabled={busy}>Salvar</Button></Modal.Footer></Form></Modal>
   </>;

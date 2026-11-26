@@ -29,6 +29,14 @@ NOW = datetime(2026, 9, 17, 14, 32, 35, tzinfo=UTC_TZ)
 def _stub_recent_features(monkeypatch):
     monkeypatch.setattr(iw, "_ingest_recent_minute", AsyncMock(return_value=0))
     monkeypatch.setattr(iw, "_reconcile_recent", AsyncMock(return_value=0))
+    # These ingestion fixtures model ordinary readings, with no CEP limit links.
+    monkeypatch.setattr(iw, "needs_limit_seed", lambda db, tag: False)
+    from app.workers import deletion_worker
+
+    async def idle_deletion_loop():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(deletion_worker, "run_deletion_loop", idle_deletion_loop)
 
     # Supervisor.start() also schedules the SIP reload worker. Keep tests focused
     # on the worker under test instead of launching its real to_thread DB cycle.

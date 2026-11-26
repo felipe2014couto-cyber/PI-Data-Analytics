@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/felipe/dev/Dev_analytics/PI-Data-Analytics/frontend
-ExecStart=/usr/bin/npm run dev -- --host 0.0.0.0 --port 5173
+ExecStart=/usr/bin/npm run dev -- --host 0.0.0.0 --port 9001
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

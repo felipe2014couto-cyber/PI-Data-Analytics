@@ -1,10 +1,86 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Badge, Button, ButtonGroup, Card, Form, ProgressBar, Table } from "react-bootstrap";
 import { useSearchParams } from "react-router-dom";
 
 import { equipmentsApi, historicalReloadApi, piTagsApi, sectionsApi } from "../api";
 import { SipReloadPanel } from "./SipReloadPanel";
 import type { HistoricalReloadJob, HistoricalReloadRequest, HistoricalReloadSummary, PiTag, Section } from "../types";
+
+const SELECTABLE_STATUSES = ["PENDING", "RUNNING", "PAUSED", "FAILED"];
+
+const ETA_WINDOW_MS = 5 * 60_000;
+const ETA_MIN_SAMPLE_MS = 30_000;
+const ETA_STALE_MS = 60_000;
+
+async function loadAllPages<T>(
+  loadPage: (page: number) => Promise<{ items: T[]; pages: number }>,
+): Promise<T[]> {
+  const first = await loadPage(1);
+  const items = [...first.items];
+  for (let page = 2; page <= first.pages; page += 1) {
+    items.push(...(await loadPage(page)).items);
+  }
+  return items;
+}
+
+function isRunnable(job: HistoricalReloadJob) {
+  return job.status === "PENDING" || job.status === "RUNNING";
+}
+
+function remainingHistoryMs(job: HistoricalReloadJob) {
+  const duration = Date.parse(job.target_end) - Date.parse(job.target_start);
+  return Math.max(0, duration * (1 - Math.min(100, Math.max(0, job.progress_percent ?? 0)) / 100));
+}
+
+function useReloadEta(jobs: HistoricalReloadJob[], scope: Set<number>) {
+  const history = useRef<{
+    scope: Set<number>;
+    previous: Map<number, HistoricalReloadJob>;
+    samples: { at: number; advanced: number }[];
+  } | null>(null);
+  const [minutes, setMinutes] = useState<number | null>(null);
+
+  useEffect(() => {
+    const now = Date.now();
+    const current = new Map(jobs.filter(job => !scope.size || scope.has(job.id)).map(job => [job.id, job]));
+    const previous = history.current;
+    const runnable = [...current.values()].filter(isRunnable);
+    const reset = !previous || previous.scope !== scope ||
+      runnable.some(job => {
+        const old = previous.previous.get(job.id);
+        return !old || !isRunnable(old) || remainingHistoryMs(job) > remainingHistoryMs(old);
+      });
+    let samples = reset ? [{ at: now, advanced: 0 }] : previous.samples;
+    if (!reset && previous) {
+      let advanced = 0;
+      for (const old of previous.previous.values()) {
+        const job = current.get(old.id);
+        if (job && isRunnable(old) && (isRunnable(job) || job.status === "COMPLETED" || job.status === "PARTIAL")) {
+          advanced += Math.max(0, remainingHistoryMs(old) - remainingHistoryMs(job));
+        }
+      }
+      samples = [...samples.filter(sample => now - sample.at <= ETA_WINDOW_MS), { at: now, advanced }];
+    }
+    history.current = { scope, previous: current, samples };
+
+    const elapsed = now - samples[0].at;
+    const advanced = samples.slice(1).reduce((sum, sample) => sum + sample.advanced, 0);
+    const hasRecentProgress = samples.some(sample => sample.advanced > 0 && now - sample.at <= ETA_STALE_MS);
+    const remaining = runnable.reduce((sum, job) => sum + remainingHistoryMs(job), 0);
+    setMinutes(elapsed >= ETA_MIN_SAMPLE_MS && advanced > 0 && hasRecentProgress && remaining > 0
+      ? Math.max(1, Math.ceil(remaining * elapsed / advanced / 60_000))
+      : null);
+  }, [jobs, scope]);
+
+  return minutes;
+}
+
+function formatReloadEta(minutes: number) {
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor(minutes % 1440 / 60);
+  const rest = minutes % 60;
+  return [days && `${days} d`, hours && `${hours} h`, rest && `${rest} min`].filter(Boolean).join(" ");
+}
 
 type SortField = "id" | "equipment" | "tag" | "progress" | "mode" | "period" | "status";
 type SortDirection = "asc" | "desc";
@@ -22,16 +98,13 @@ type HistoricalReloadGroup = {
 };
 
 function groupReloadJobs(jobs: HistoricalReloadJob[]): HistoricalReloadGroup[] {
-  const runningJobs = jobs.filter((job) => job.status === "RUNNING");
-  let activeJobId: number | null = null;
-  if (runningJobs.length > 0) {
-    const sorted = [...runningJobs].sort((a, b) => {
-      const timeA = new Date(a.heartbeat_at || a.updated_at).getTime();
-      const timeB = new Date(b.heartbeat_at || b.updated_at).getTime();
-      return timeB - timeA;
-    });
-    activeJobId = sorted[0].id;
-  }
+  const now = Date.now();
+  const activeJobIds = new Set(jobs.filter(job => {
+    const heartbeat = Date.parse(job.heartbeat_at ?? "");
+    const leaseExpires = Date.parse(job.lease_expires_at ?? "");
+    // Ignore stale RUNNING rows left behind after a worker restart.
+    return job.status === "RUNNING" && leaseExpires > now && now - heartbeat <= 90_000;
+  }).map(job => job.id));
 
   const groups: HistoricalReloadGroup[] = [];
   const ordered = [...jobs].sort((left, right) => left.id - right.id);
@@ -61,15 +134,16 @@ function groupReloadJobs(jobs: HistoricalReloadJob[]): HistoricalReloadGroup[] {
     });
   }
   for (const group of groups) {
-    group.cancellableJobs = group.jobs.filter((job) => ["PENDING", "RUNNING"].includes(job.status));
+    group.cancellableJobs = group.jobs.filter((job) => ["PENDING", "RUNNING", "PAUSED"].includes(job.status));
     group.status = group.jobs.some((job) => job.status === "RUNNING")
       ? "RUNNING"
       : group.jobs.some((job) => job.status === "PENDING")
         ? "PENDING"
+        : group.jobs.some((job) => job.status === "PAUSED") ? "PAUSED"
         : group.jobs.every((job) => job.status === "COMPLETED")
           ? "COMPLETED"
-          : group.jobs[0].status;
-    group.isActivelyProcessing = group.status === "RUNNING" && group.jobs.some((job) => job.id === activeJobId);
+          : group.jobs.some(job => job.status === "PARTIAL") ? "PARTIAL" : group.jobs[0].status;
+    group.isActivelyProcessing = group.status === "RUNNING" && group.jobs.some((job) => activeJobIds.has(job.id));
     group.progressPercent = group.status === "COMPLETED"
       ? 100
       : Math.min(100, Math.max(0, group.jobs.reduce((total, job) => total + (job.status === "COMPLETED" ? 100 : (job.progress_percent || 0)), 0) / group.jobs.length));
@@ -96,6 +170,7 @@ export function HistoricalReloadPage() {
   const [tagId, setTagId] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
+  const [missingOnly, setMissingOnly] = useState(false);
   const [tags, setTags] = useState<PiTag[]>([]);
   const [sections, setSections] = useState<Section[]>([]);
   const [equipmentNames, setEquipmentNames] = useState<Record<number, string>>({});
@@ -109,11 +184,24 @@ export function HistoricalReloadPage() {
   const [sortField, setSortField] = useState<SortField>("id");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
 
+  const [menu, setMenu] = useState<{ ids: number[]; x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [menu]);
+
   const load = async () => {
     try {
       const [nextJobs, nextSummary] = await Promise.all([historicalReloadApi.list(), historicalReloadApi.summary()]);
       setJobs(nextJobs); setSummary(nextSummary); setError(null);
-      setSelectedJobIds((previous) => new Set([...previous].filter((id) => nextJobs.some((job) => job.id === id && ["PENDING", "RUNNING"].includes(job.status)))));
+      setSelectedJobIds((previous) => new Set([...previous].filter((id) => nextJobs.some((job) => job.id === id && SELECTABLE_STATUSES.includes(job.status)))));
     } catch { setError("Não foi possível carregar o estado das recargas."); }
   };
   useEffect(() => { void load(); const timer = window.setInterval(() => void load(), 10000); return () => window.clearInterval(timer); }, []);
@@ -121,14 +209,14 @@ export function HistoricalReloadPage() {
   useEffect(() => {
     setTagsLoading(true);
     void Promise.all([
-      piTagsApi.list({ active: true, include_dependencies: true, page: 1, page_size: 200 }),
-      equipmentsApi.list({ active: true, page: 1, page_size: 200 }),
-      sectionsApi.list({ page: 1, page_size: 200 }),
+      loadAllPages(page => piTagsApi.list({ active: true, include_dependencies: true, page, page_size: 200 })),
+      loadAllPages(page => equipmentsApi.list({ active: true, page, page_size: 200 })),
+      loadAllPages(page => sectionsApi.list({ page, page_size: 200 })),
     ])
-      .then(([tagResponse, equipmentResponse, sectionResponse]) => {
-        setTags(tagResponse.items ?? []);
-        setEquipmentNames(Object.fromEntries((equipmentResponse.items ?? []).map((equipment) => [equipment.id, equipment.name || equipment.code])));
-        setSections(sectionResponse.items ?? []);
+      .then(([loadedTags, loadedEquipments, loadedSections]) => {
+        setTags(loadedTags);
+        setEquipmentNames(Object.fromEntries(loadedEquipments.map((equipment) => [equipment.id, equipment.name || equipment.code])));
+        setSections(loadedSections);
       })
       .catch(() => setError("Não foi possível carregar as tags e zonas ativas."))
       .finally(() => setTagsLoading(false));
@@ -139,6 +227,7 @@ export function HistoricalReloadPage() {
     if (tagIds) {
       setReloadScope("tag");
       setTagId(tagIds.split(",")[0].trim());
+      setMissingOnly(true);
     }
     setStart(inputFromIso(searchParams.get("start_time")));
     setEnd(inputFromIso(searchParams.get("end_time")));
@@ -251,24 +340,34 @@ export function HistoricalReloadPage() {
     );
   };
 
-  const activeJobs = jobs.filter((job) => ["PENDING", "RUNNING"].includes(job.status));
+  const activeJobs = jobs.filter((job) => ["PENDING", "RUNNING", "PAUSED"].includes(job.status));
   const activeGroups = jobGroups.filter((group) => group.cancellableJobs.length > 0);
-  const activelyProcessingGroup = jobGroups.find((group) => group.isActivelyProcessing);
-  const activeTag = activelyProcessingGroup ? tags.find((item) => item.id === activelyProcessingGroup.representative.tag_id) : null;
-  const allSelected = activeGroups.length > 0 && activeGroups.every((group) => group.cancellableJobs.every((job) => selectedJobIds.has(job.id)));
+  const processingGroups = jobGroups.filter(group => group.isActivelyProcessing);
+  const processingLabels = processingGroups.map(({ representative }) => {
+    const tag = tags.find(item => item.id === representative.tag_id);
+    return tag ? `#${representative.id} ${tag.display_name}` : `#${representative.id}`;
+  });
+  const selectableJobs = jobs.filter(job => SELECTABLE_STATUSES.includes(job.status));
+  const pauseIds = activeJobs.filter(job => job.status !== "PAUSED" && selectedJobIds.has(job.id)).map(job => job.id);
+  const resumeIds = activeJobs.filter(job => job.status === "PAUSED" && selectedJobIds.has(job.id)).map(job => job.id);
+  const retryIds = selectableJobs.filter(job => job.status === "FAILED" && selectedJobIds.has(job.id)).map(job => job.id);
+  const allSelected = selectableJobs.length > 0 && selectableJobs.every(job => selectedJobIds.has(job.id));
   const selectedGroupCount = activeGroups.filter((group) => group.cancellableJobs.some((job) => selectedJobIds.has(job.id))).length;
   const progressJobs = currentReloadJobIds.size
     ? jobs.filter((job) => currentReloadJobIds.has(job.id))
     : activeJobs;
+  const etaMinutes = useReloadEta(jobs, currentReloadJobIds);
+  const hasRunnableProgressJobs = progressJobs.some(isRunnable);
+  const hasPausedProgressJobs = progressJobs.some(job => job.status === "PAUSED");
   const progressPercent = progressJobs.length
     ? Math.min(100, Math.max(0, progressJobs.reduce((total, job) => total + (job.status === "COMPLETED" ? 100 : (job.progress_percent || 0)), 0) / progressJobs.length))
     : 0;
 
-  const toggleGroupSelection = (group: HistoricalReloadGroup) => {
+  const toggleGroupSelection = (selectable: HistoricalReloadJob[]) => {
     setSelectedJobIds((previous) => {
       const next = new Set(previous);
-      const selected = group.cancellableJobs.every((job) => next.has(job.id));
-      group.cancellableJobs.forEach((job) => {
+      const selected = selectable.every((job) => next.has(job.id));
+      selectable.forEach((job) => {
         if (selected) next.delete(job.id); else next.add(job.id);
       });
       return next;
@@ -276,7 +375,7 @@ export function HistoricalReloadPage() {
   };
 
   const toggleSelectAll = () => {
-    setSelectedJobIds(allSelected ? new Set() : new Set(activeGroups.flatMap((group) => group.cancellableJobs.map((job) => job.id))));
+    setSelectedJobIds(allSelected ? new Set() : new Set(selectableJobs.map(job => job.id)));
   };
 
   const submit = async (event: FormEvent) => {
@@ -336,6 +435,7 @@ export function HistoricalReloadPage() {
       end_time: isoFromInput(end),
       mode: "recorded",
       all_active: false,
+      missing_only: missingOnly,
       ...(reloadScope === "equipment" ? { equipment_id: Number(equipmentId) } : {}),
       ...(reloadScope === "section" ? { section_id: Number(sectionId) } : {}),
       ...(reloadScope === "tag" ? { tag_id: Number(tagId) } : {}),
@@ -344,10 +444,37 @@ export function HistoricalReloadPage() {
     try {
       const created = await historicalReloadApi.create(payload);
       setCurrentReloadJobIds(new Set(created.map((job) => job.id)));
-      setMessage(`Recarga iniciada com sucesso (${created.length} tag(s) configurada(s)).`);
+      setMessage(created.length
+        ? `${created.length} intervalo(s) na fila para ${new Set(created.map((job) => job.tag_id)).size} tag(s).`
+        : "O período selecionado já tem cobertura completa.");
       await load();
     } catch {
       setError("Recarga rejeitada. Verifique o período UTC, a seleção e o limite de um ano.");
+    }
+  };
+
+  const [pausing, setPausing] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const [retryingJobId, setRetryingJobId] = useState<number | null>(null);
+  const controlReload = async (action: "pause" | "resume" | "prioritize" | "run-now" | "retry" | "focus", ids: number[]) => {
+    setMenu(null);
+    if (action === "pause") setPausing(true);
+    if (action === "resume") setResuming(true);
+    if (action === "retry") setRetryingJobId(ids[0]);
+    try {
+      await historicalReloadApi.control(action, ids);
+      if (action === "retry") {
+        const retried = new Set(ids);
+        setSelectedJobIds(previous => new Set([...previous].filter(id => !retried.has(id))));
+      }
+      await load();
+      setMessage({ pause: "Recarga pausada.", resume: "Recarga recolocada na fila.", prioritize: "Prioridade aplicada à recarga.", "run-now": "Início imediato solicitado.", retry: "Recarga recolocada na fila a partir do progresso salvo.", focus: "Recarga reservada para execução até concluir." }[action]);
+    } catch {
+      setError("Não foi possível alterar a recarga. Atualize a lista e tente novamente.");
+    } finally {
+      if (action === "pause") setPausing(false);
+      if (action === "resume") setResuming(false);
+      if (action === "retry") setRetryingJobId(null);
     }
   };
 
@@ -363,14 +490,15 @@ export function HistoricalReloadPage() {
   };
 
   const cancelSelected = async () => {
-    const ids = [...selectedJobIds];
+    const ids = activeJobs.filter(job => selectedJobIds.has(job.id)).map(job => job.id);
     if (!ids.length) return;
     if (!window.confirm(`Cancelar ${ids.length} job(s) selecionado(s)?`)) return;
     setError(null); setMessage(null);
     try {
       const cancelled = await historicalReloadApi.cancelBatch(ids);
       const count = cancelled.filter((job) => job.status === "CANCELLED").length;
-      setSelectedJobIds(new Set());
+      const cancelledIds = new Set(cancelled.filter(job => job.status === "CANCELLED").map(job => job.id));
+      setSelectedJobIds(previous => new Set([...previous].filter(id => !cancelledIds.has(id))));
       setMessage(`${count} job(s) cancelado(s).`);
       await load();
     } catch { setError("Não foi possível cancelar os jobs selecionados."); }
@@ -387,7 +515,7 @@ export function HistoricalReloadPage() {
   };
 
   const removeJob = async (job: HistoricalReloadJob) => {
-    if (["PENDING", "RUNNING"].includes(job.status)) return;
+    if (["PENDING", "RUNNING", "PAUSED"].includes(job.status)) return;
     if (!window.confirm(`Remover somente o registro da recarga #${job.id}? As amostras históricas e a cobertura serão preservadas.`)) return;
     setError(null); setMessage(null);
     try {
@@ -539,9 +667,15 @@ export function HistoricalReloadPage() {
           />
         </Form.Group>
 
-        <Form.Group controlId="reload-mode" className={reloadScope === "equipment" ? "col-md-2" : "col-md-3"}>
+        <Form.Group controlId="reload-mode" className="col-md-4">
           <Form.Label>Modo</Form.Label>
-          <Form.Control value="Recorded bruto (fonte dos agregados)" readOnly />
+          <Form.Select value={missingOnly ? "missing" : "reconcile"} onChange={(event) => setMissingOnly(event.target.value === "missing")}>
+            <option value="reconcile">Sincronizar período com o PI</option>
+            <option value="missing">Preencher apenas lacunas</option>
+          </Form.Select>
+          <Form.Text>{missingOnly
+            ? "Carrega os intervalos sem cobertura, com prioridade para as últimas 24 horas do período."
+            : "Relê o período e aplica as inclusões, alterações e remoções do histórico PI."}</Form.Text>
         </Form.Group>
 
         <div className="col-12 mt-2">
@@ -590,8 +724,32 @@ export function HistoricalReloadPage() {
         </div>
       </div>
       <div className="d-flex gap-2 flex-wrap justify-content-end">
-        <Button size="sm" variant="outline-secondary" onClick={toggleSelectAll} disabled={!activeGroups.length}>{allSelected ? "Desmarcar todos" : "Selecionar todos"}</Button>
-        <Button size="sm" variant="outline-danger" onClick={() => void cancelSelected()} disabled={!selectedJobIds.size}>Cancelar selecionados ({selectedGroupCount})</Button>
+        <Button size="sm" variant="outline-secondary" onClick={toggleSelectAll} disabled={!selectableJobs.length}>{allSelected ? "Desmarcar todos" : "Selecionar todos"}</Button>
+        {menu && <div role="group" aria-label="Ações da recarga" className="dropdown-menu show shadow"
+          style={{ position: "fixed", left: menu.x, top: menu.y, zIndex: 1060 }}>
+          {(["pause", "resume", "prioritize", "run-now", "focus"] as const).map(action => (
+            <button key={action} type="button" className="dropdown-item"
+              disabled={!jobs.some(job => menu.ids.includes(job.id) && (action === "resume"
+                ? job.status === "PAUSED" : action === "run-now"
+                  ? ["PENDING", "PAUSED"].includes(job.status) : ["PENDING", "RUNNING"].includes(job.status)))}
+              onClick={() => void controlReload(action, menu.ids)}>
+              {{ pause: "Pausar", resume: "Continuar", prioritize: "Dar prioridade", "run-now": "Executar agora", focus: "Recarregar até concluir" }[action]}
+            </button>
+          ))}
+        </div>}
+        <Button size="sm" variant="outline-secondary" onClick={() => void controlReload("pause", pauseIds)}
+          disabled={!pauseIds.length || pausing}>
+          {pausing ? "Pausando…" : `Pausar selecionadas (${pauseIds.length})`}
+        </Button>
+        <Button size="sm" variant="outline-secondary" onClick={() => void controlReload("resume", resumeIds)}
+          disabled={!resumeIds.length || resuming}>
+          {resuming ? "Retomando…" : `Continuar selecionadas (${resumeIds.length})`}
+        </Button>
+        <Button size="sm" variant="outline-danger" onClick={() => void cancelSelected()} disabled={!selectedGroupCount}>Cancelar selecionados ({selectedGroupCount})</Button>
+        <Button size="sm" variant="outline-primary" onClick={() => void controlReload("retry", retryIds)}
+          disabled={!retryIds.length || retryingJobId !== null}>
+          {retryingJobId !== null ? "Reenfileirando…" : `Tentar novamente (${retryIds.length})`}
+        </Button>
         <Button size="sm" variant="outline-secondary" onClick={() => void clearTerminal()}>Limpar concluídos/cancelados</Button>
       </div>
     </Card.Header><Card.Body>
@@ -601,19 +759,27 @@ export function HistoricalReloadPage() {
             <div>
               <span>Progresso da recarga: </span>
               <strong>{progressPercent.toFixed(1)}% concluída</strong>
-              {activelyProcessingGroup && (
+              {processingLabels.length > 0 && (
                 <span className="ms-2 text-primary fw-semibold small">
                   <span className="spinner-grow spinner-grow-sm text-primary me-1" role="status" aria-hidden="true" style={{ width: "0.55rem", height: "0.55rem" }} />
-                  Processando agora: {activeTag ? `${activeTag.display_name} (${activeTag.pi_tag_name})` : `#${activelyProcessingGroup.representative.id}`}
+                  Processando agora: {processingLabels.join(" · ")}
                 </span>
               )}
             </div>
             {activeGroups.length > 1 && (
               <span className="text-muted small">
-                {activeGroups.length} recargas no lote (execução sequencial)
+                {activeGroups.length} recargas no lote
               </span>
             )}
           </div>
+          {(hasRunnableProgressJobs || hasPausedProgressJobs) && (
+            <div className="small text-muted mb-1" title="Estimativa baseada no avanço recente das recargas em fila ou em execução.">
+              {hasRunnableProgressJobs
+                ? (etaMinutes === null ? "Estimativa de término em cálculo…" : `Tempo restante estimado: ${formatReloadEta(etaMinutes)}`)
+                : "Recargas pausadas"}
+              {hasRunnableProgressJobs && hasPausedProgressJobs && " · Recargas pausadas fora da estimativa"}
+            </div>
+          )}
           <ProgressBar
             now={progressPercent}
             variant={progressPercent >= 100 ? "success" : "primary"}
@@ -627,7 +793,7 @@ export function HistoricalReloadPage() {
       <Table responsive size="sm" className="align-middle">
         <thead>
           <tr>
-            <th><Form.Check type="checkbox" checked={allSelected} onChange={toggleSelectAll} disabled={!activeGroups.length} aria-label="Selecionar todas as recargas canceláveis" /></th>
+            <th><Form.Check type="checkbox" checked={allSelected} onChange={toggleSelectAll} disabled={!selectableJobs.length} aria-label="Selecionar todas as recargas disponíveis" /></th>
             <th role="button" style={{ cursor: "pointer", userSelect: "none" }} onClick={() => handleSort("id")} title="Clique para ordenar por Recarga">Recarga {renderSortIcon("id")}</th>
             <th role="button" style={{ cursor: "pointer", userSelect: "none" }} onClick={() => handleSort("equipment")} title="Clique para ordenar por Equipamento">Equipamento {renderSortIcon("equipment")}</th>
             <th role="button" style={{ cursor: "pointer", userSelect: "none" }} onClick={() => handleSort("tag")} title="Clique para ordenar por Tag (ordem alfabética)">Tag {renderSortIcon("tag")}</th>
@@ -649,6 +815,7 @@ export function HistoricalReloadPage() {
             const isQueued = group.status === "RUNNING" && !isActivelyProcessing;
             const isPending = group.status === "PENDING";
             const isFailed = group.status === "FAILED";
+            const selectable = group.jobs.filter(item => SELECTABLE_STATUSES.includes(item.status));
             const isCancelled = group.status === "CANCELLED";
             const variant = isCompleted
               ? "success"
@@ -665,9 +832,17 @@ export function HistoricalReloadPage() {
             return (
               <tr
                 key={job.id}
+                onContextMenu={(event) => {
+                  if (!cancellable) { setMenu(null); return; }
+                  event.preventDefault();
+                  window.getSelection()?.removeAllRanges();
+                  setMenu({ ids: group.cancellableJobs.map(item => item.id),
+                    x: Math.max(0, Math.min(event.clientX, window.innerWidth - 190)),
+                    y: Math.max(0, Math.min(event.clientY, window.innerHeight - 195)) });
+                }}
                 className={isActivelyProcessing ? "table-primary" : undefined}
               >
-                <td>{cancellable ? <Form.Check type="checkbox" checked={group.cancellableJobs.every((item) => selectedJobIds.has(item.id))} onChange={() => toggleGroupSelection(group)} aria-label={`Selecionar recarga ${job.id}`} /> : null}</td>
+                <td>{selectable.length > 0 ? <Form.Check type="checkbox" checked={selectable.every((item) => selectedJobIds.has(item.id))} onChange={() => toggleGroupSelection(selectable)} aria-label={`Selecionar recarga ${job.id}`} /> : null}</td>
                 <td>#{job.id}</td>
                 <td>
                   {tag ? (equipmentNames[tag.equipment_id] ?? `#${tag.equipment_id}`) : "—"}
@@ -708,18 +883,25 @@ export function HistoricalReloadPage() {
                       Executando agora
                     </Badge>
                   ) : isQueued ? (
-                    <Badge bg="info" text="dark">Na fila</Badge>
+                    <Badge bg="info" text="dark">Aguardando recuperação</Badge>
                   ) : isPending ? (
-                    <Badge bg="warning" text="dark">Pendente</Badge>
+                    <Badge bg="warning" text="dark">Na fila</Badge>
+                  ) : group.status === "PAUSED" ? (
+                    <Badge bg="secondary">Pausada</Badge>
                   ) : isFailed ? (
                     <Badge bg="danger">Falhou</Badge>
+                  ) : group.status === "PARTIAL" ? (
+                    <Badge bg="warning" text="dark">Concluído com lacunas</Badge>
                   ) : isCancelled ? (
                     <Badge bg="secondary">Cancelado</Badge>
                   ) : (
                     <Badge bg="secondary">{group.status}</Badge>
                   )}
                 </td>
-                <td>{cancellable ? <Button size="sm" variant="outline-danger" onClick={() => void cancelGroup(group)}>Cancelar</Button> : <Button size="sm" variant="outline-secondary" aria-label={`Remover job #${job.id}`} onClick={() => void removeJob(job)}>Remover</Button>}</td>
+                <td>{group.status === "PARTIAL" && <details className="mb-1">
+                  <summary>Ver trechos pulados (UTC)</summary>
+                  <pre className="small mb-0" style={{ whiteSpace: "pre-wrap" }}>{group.jobs.map(item => item.error_message).filter(Boolean).join("\n")}</pre>
+                </details>}{group.jobs.some(item => item.stage === "FOCUS") && <Badge bg="info" className="me-2">Até concluir</Badge>}{group.jobs.some(item => item.stage === "RUN_NOW") && <Badge bg="primary" className="me-2">Início imediato</Badge>}{group.jobs.some(item => item.stage === "PRIORITY") && <Badge bg="info" className="me-2">Prioridade</Badge>}{cancellable ? <Button size="sm" variant="outline-danger" onClick={() => void cancelGroup(group)}>Cancelar</Button> : <Button size="sm" variant="outline-secondary" aria-label={`Remover job #${job.id}`} onClick={() => void removeJob(job)}>Remover</Button>}</td>
               </tr>
             );
           })}

@@ -168,3 +168,159 @@ def test_delete_active_reload_is_rejected(client, db_session):
 
     assert response.status_code == 409
     assert db_session.get(PiBackfillJob, job.id) is not None
+
+
+def test_reload_controls_preserve_checkpoint(db_session):
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    service = HistoricalReloadService(db_session)
+    job = service.create(HistoricalReloadRequest(start_time=start, end_time=start + timedelta(hours=2), tag_id=tag.id))[0]
+    job.status = "RUNNING"
+    job.lease_owner = "worker"
+    job.checkpoint_start = start + timedelta(hours=1)
+    db_session.commit()
+    checkpoint = job.checkpoint_start
+    assert service.control([job.id], "pause")[0].status == "PAUSED"
+    assert job.lease_owner is None
+    assert service.control([job.id], "resume")[0].status == "PENDING"
+    assert service.control([job.id], "prioritize")[0].stage == "PRIORITY"
+    assert job.checkpoint_start == checkpoint
+
+    assert service.control([job.id], "pause")[0].status == "PAUSED"
+    immediate = service.control([job.id], "run-now")[0]
+    assert (immediate.status, immediate.stage, immediate.checkpoint_start) == ("PENDING", "RUN_NOW", checkpoint)
+
+
+def test_worker_reloads_covered_period(db_session, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from app.workers import backfill_worker
+    from tests.conftest import TestingSessionLocal
+
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(hours=4)
+    service = HistoricalReloadService(db_session)
+    request = HistoricalReloadRequest(start_time=start, end_time=end, tag_id=tag.id)
+    job_id = service.create(request)[0].id
+    for offset in (0, 2):
+        left = start + timedelta(hours=offset)
+        db_session.add(PiIngestionCoverage(
+            tag_id=tag.id, range_start=left, range_end=left + timedelta(hours=1),
+            mode="RECORDED", status="COMPLETE",
+        ))
+    db_session.commit()
+    fetch = AsyncMock(return_value=True)
+    monkeypatch.setattr(backfill_worker, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(backfill_worker, "backfill_tag_interval", fetch)
+
+    async def run():
+        await backfill_worker._resume_job_by_id(job_id, asyncio.Semaphore(1))
+
+    asyncio.run(run())
+    assert fetch.await_args.args[:3] == (tag.id, start, end)
+    db_session.expire_all()
+    assert backfill_worker._job_cursor(db_session.get(PiBackfillJob, job_id)) == start
+
+
+def test_reconciliation_deletes_only_missing_recorded_events_in_window(db_session):
+    from app.workers.backfill_worker import _delete_missing_samples
+
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    middle = start + timedelta(minutes=1)
+    end = start + timedelta(minutes=2)
+    db_session.add_all([
+        PiSample(tag_id=tag.id, ts=ts, source_mode=mode, value_type="double", value_double=1)
+        for ts, mode in ((start, "RECORDED"), (middle, "RECORDED"), (end, "RECORDED"), (middle, "INTERPOLATED"))
+    ])
+    db_session.flush()
+    _delete_missing_samples(db_session, tag.id, start, end, [start])
+    remaining = {(row.ts.replace(tzinfo=UTC), row.source_mode) for row in db_session.query(PiSample).all()}
+    assert remaining == {(start, "RECORDED"), (end, "RECORDED"), (middle, "INTERPOLATED")}
+    _delete_missing_samples(db_session, tag.id, start, end, [])
+    assert db_session.query(PiSample).count() == 2
+
+
+def test_admin_finishes_each_job_and_refills_free_slot(db_session, monkeypatch):
+    import asyncio
+
+    from app.workers import backfill_worker as worker
+    from tests.conftest import TestingSessionLocal
+
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    jobs = [
+        PiBackfillJob(tag_id=tag.id, mode="RECORDED", status="PENDING", stage="PENDING",
+                      target_start=start + timedelta(hours=i), target_end=start + timedelta(hours=i + 1))
+        for i in range(3)
+    ]
+    db_session.add_all(jobs)
+    db_session.commit()
+    first, second, third = [job.id for job in jobs]
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(worker.settings, "backfill_admin_concurrency", 2)
+    monkeypatch.setattr(worker.settings, "pi_query_concurrency", 2)
+
+    async def run():
+        third_started = asyncio.Event()
+        completed = []
+        second_windows = 0
+
+        async def process(job_id, semaphore, *, explicit=False):
+            nonlocal second_windows
+            if job_id == second:
+                second_windows += 1
+                if second_windows == 1:
+                    return True
+            if job_id == first:
+                await third_started.wait()
+            if job_id == third:
+                assert completed == [second]
+                third_started.set()
+            with TestingSessionLocal.begin() as db:
+                db.get(PiBackfillJob, job_id).status = "COMPLETED"
+            completed.append(job_id)
+            return True
+
+        monkeypatch.setattr(worker, "_resume_job_by_id", process)
+        assert await asyncio.wait_for(worker._run_admin_jobs(), timeout=5)
+        assert completed == [second, third, first]
+        assert second_windows == 2
+
+    asyncio.run(run())
+
+
+def test_retry_failed_reload_preserves_checkpoint_and_clears_failure(client, db_session):
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    checkpoint = start + timedelta(hours=1)
+    job = PiBackfillJob(
+        tag_id=tag.id, mode="RECORDED", target_start=start, target_end=start + timedelta(hours=2),
+        next_start=checkpoint, checkpoint_start=checkpoint, status="FAILED", stage="FAILED",
+        error_message="Falha no PI", consecutive_failures=2,
+    )
+    db_session.add(job)
+    db_session.commit()
+    response = client.post("/api/admin/historical-reloads/control/retry", json={"job_ids": [job.id]})
+    assert response.status_code == 200, response.text
+    result = response.json()[0]
+    assert result["id"] == job.id and result["status"] == "PENDING"
+    assert result["error_message"] is None and result["progress_percent"] == 50
+    db_session.expire_all()
+    assert job.checkpoint_start.replace(tzinfo=UTC) == checkpoint
+    assert job.consecutive_failures == 0
+
+
+def test_backfill_window_grows_only_after_sustained_sparse_reads(monkeypatch):
+    from app.workers import backfill_worker as worker
+
+    monkeypatch.setattr(worker, "_recorded_window_hints", {})
+    worker._learn_recorded_window(1, timedelta(minutes=90), 5400, 10000)
+    dense_window, _ = worker._recorded_window_hints[1]
+    for _ in range(2):
+        worker._learn_recorded_window(1, dense_window, 0, 10000)
+        assert worker._recorded_window_hints[1][0] == dense_window
+    worker._learn_recorded_window(1, dense_window, 0, 10000)
+    assert worker._recorded_window_hints[1][0] == dense_window * 1.25

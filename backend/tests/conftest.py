@@ -120,7 +120,7 @@ def client(fake_provider):
                 username="test-admin",
                 normalized_username="test-admin",
                 password_hash=_ADMIN_TEST_HASH,
-                role=UserRole.ADMIN,
+                role=UserRole.SUPERADMIN,
                 is_active=True,
                 auth_version=1,
                 must_change_password=False,
@@ -166,7 +166,7 @@ def client(fake_provider):
         try:
             user = db.query(User).filter(User.normalized_username == "test-admin").first()
             if not user:
-                user = User(username="test-admin", normalized_username="test-admin", password_hash=_ADMIN_TEST_HASH, role=UserRole.ADMIN, is_active=True, auth_version=1, must_change_password=False)
+                user = User(username="test-admin", normalized_username="test-admin", password_hash=_ADMIN_TEST_HASH, role=UserRole.SUPERADMIN, is_active=True, auth_version=1, must_change_password=False)
                 db.add(user); db.commit(); db.refresh(user)
             db.expunge(user)
             return user

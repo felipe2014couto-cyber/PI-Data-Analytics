@@ -59,3 +59,16 @@ describe("CEP analysis page", () => {
     expect(JSON.stringify(chartSeries)).not.toContain("-999");
   });
 });
+
+describe("CEP area zoom", () => {
+  it("leaves zoom gestures to the CEP overlay and fixes the time axis to the selected viewport", () => {
+    const option = buildCepSeriesChartOption({
+      variable_id: 1, variable_name: "V", analysis_tag: "PV", lower_limit: 0, upper_limit: 20,
+      points: [], non_conforming_points: [],
+      period_start: "2026-11-01T00:00:00Z", period_end: "2026-11-02T00:00:00Z",
+    });
+    expect(option.dataZoom).toBeUndefined();
+    expect(option.toolbox).toBeUndefined();
+    expect(option.xAxis).toMatchObject({ min: Date.parse("2026-11-01T00:00:00Z"), max: Date.parse("2026-11-02T00:00:00Z") });
+  });
+});

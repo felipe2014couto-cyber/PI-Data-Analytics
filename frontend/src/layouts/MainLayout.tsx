@@ -4,6 +4,9 @@ import { Button, Form, Modal } from "react-bootstrap";
 
 import { APP_NAME } from "../utils/app";
 import { useAuth } from "../auth/AuthContext";
+import { canManage, canAnalyze } from "../auth/permissions";
+import type { UserRole } from "../types";
+import type { DashboardItem } from "../pages/DashboardMenuPage";
 import { authApi } from "../api";
 
 interface NavItem {
@@ -23,9 +26,36 @@ const CADASTROS_ITEMS: NavItem[] = [
 const ANALISES_ITEMS: NavItem[] = [
   { to: "/analises/visualizacao", label: "Visualização de Dados", icon: "bi-graph-up" },
   { to: "/analises/cep", label: "Análise CEP", icon: "bi-clipboard-data" },
+  { to: "/analises/kanban", label: "Kanban", icon: "bi-kanban" },
 ];
 
-function Sidebar({ open, onClose, admin }: { open: boolean; onClose: () => void; admin: boolean }) {
+function DashboardLinks({ items, parentId, onClose }: {
+  items: DashboardItem[];
+  parentId: string | null;
+  onClose: () => void;
+}) {
+  return <>{items.filter(item => item.parentId === parentId).map(item => {
+    const hasChildren = items.some(child => child.parentId === item.id);
+    if (hasChildren) return <details key={item.id} className="app-sidebar__dashboard">
+      <summary className="app-sidebar__link">
+        <i className="bi bi-list-ul" aria-hidden="true" />
+        <span className="app-sidebar__link-label text-break">{item.name}</span>
+        <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
+      </summary>
+      <div className="app-sidebar__dashboard-children">
+        <DashboardLinks items={items} parentId={item.id} onClose={onClose} />
+      </div>
+    </details>;
+    return <NavLink key={item.id} to={`/dashboards/${item.id}`}
+      className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}>
+      <i className="bi bi-list-ul" aria-hidden="true" />
+      <span className="app-sidebar__link-label text-break">{item.name}</span>
+      <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
+    </NavLink>;
+  })}</>;
+}
+
+function Sidebar({ open, onClose, role, dashboards }: { open: boolean; onClose: () => void; role?: UserRole; dashboards: DashboardItem[] }) {
   return (
     <>
       {open ? <div className="app-sidebar__backdrop" onClick={onClose} /> : null}
@@ -35,8 +65,8 @@ function Sidebar({ open, onClose, admin }: { open: boolean; onClose: () => void;
           <span className="app-sidebar__brand-name">{APP_NAME}</span>
         </Link>
         <nav className="app-sidebar__nav">
-          <div className="app-sidebar__section">Cadastros</div>
-          {CADASTROS_ITEMS.map((item) => (
+          {canManage(role) && <div className="app-sidebar__section">Cadastros</div>}
+          {canManage(role) && CADASTROS_ITEMS.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -48,8 +78,8 @@ function Sidebar({ open, onClose, admin }: { open: boolean; onClose: () => void;
               <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
             </NavLink>
           ))}
-          <div className="app-sidebar__section app-sidebar__section--divided">Análises</div>
-          {ANALISES_ITEMS.map((item) => (
+          {canAnalyze(role) && <div className="app-sidebar__section app-sidebar__section--divided">Análises</div>}
+          {canAnalyze(role) && ANALISES_ITEMS.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -61,10 +91,18 @@ function Sidebar({ open, onClose, admin }: { open: boolean; onClose: () => void;
               <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
             </NavLink>
           ))}
-          {admin ? <>
+          <div className="app-sidebar__section app-sidebar__section--divided">Dashboards</div>
+          <DashboardLinks items={dashboards} parentId={null} onClose={onClose} />
+          {canManage(role) ? <>
+            <div className="app-sidebar__section app-sidebar__section--divided">Sistema</div>
+            <NavLink to="/admin/dashboards" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}>
+              <i className="bi bi-display" aria-hidden="true" />
+              <span className="app-sidebar__link-label">Configurar Dashboards</span>
+              <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
+            </NavLink>
             <NavLink to="/admin/usuarios" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-people" aria-hidden="true" /><span className="app-sidebar__link-label">Usuários</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>
             <NavLink to="/admin/recargas-historicas" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-cloud-download" aria-hidden="true" /><span className="app-sidebar__link-label">Recargas históricas</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>
-            <NavLink to="/admin/saude-banco" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-database-check" aria-hidden="true" /><span className="app-sidebar__link-label">Saúde do Banco</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>
+            {role === "superadmin" && <NavLink to="/admin/saude-banco" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-database-check" aria-hidden="true" /><span className="app-sidebar__link-label">Saúde do Banco</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>}
           </> : null}
         </nav>
       </aside>
@@ -98,17 +136,29 @@ function Topbar({ onToggleSidebar, pageTitle, username, onLogout, onPassword }: 
 
 export function MainLayout() {
   const { user, logout } = useAuth();
+  const [dashboards, setDashboards] = useState<DashboardItem[]>(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem("pi-dashboard-menu") ?? "[]");
+      return Array.isArray(stored) ? stored : [];
+    } catch {
+      return [];
+    }
+  });
+  const saveDashboards = (items: DashboardItem[]) => {
+    localStorage.setItem("pi-dashboard-menu", JSON.stringify(items));
+    setDashboards(items);
+  };
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false); const [currentPassword, setCurrentPassword] = useState(""); const [newPassword, setNewPassword] = useState(""); const [passwordError, setPasswordError] = useState<string | null>(null);
   const pageTitle = "PI Analytics Data";
 
   return (
     <div className="app-shell">
-      <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} admin={user?.role === "admin"} />
+      <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} role={user?.role} dashboards={dashboards} />
       <div className="app-main">
         <Topbar onToggleSidebar={() => setSidebarOpen((open) => !open)} pageTitle={pageTitle} username={user?.username ?? ""} onLogout={() => void logout()} onPassword={() => setShowPassword(true)} />
         <main className="app-content">
-          <Outlet />
+          <Outlet context={{ dashboards, saveDashboards }} />
         </main>
         <footer className="app-footer d-flex justify-content-between flex-wrap gap-2">
           <span>{APP_NAME} - Fase 1 (POC de cadastros).</span>

@@ -85,7 +85,12 @@ def get_current_user(user: User = Depends(get_authenticated_user)) -> User:
 
 
 def require_admin(user: User = Depends(get_current_user)) -> User:
-    if user.role != UserRole.ADMIN: raise AuthorizationError()
+    if user.role not in (UserRole.ADMIN, UserRole.SUPERADMIN): raise AuthorizationError()
+    return user
+
+
+def require_superadmin(user: User = Depends(get_current_user)) -> User:
+    if user.role != UserRole.SUPERADMIN: raise AuthorizationError()
     return user
 
 

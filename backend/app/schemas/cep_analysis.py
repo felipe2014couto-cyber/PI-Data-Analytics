@@ -26,6 +26,8 @@ class CepAnalysisRequest(BaseModel):
     section_id: int | None = None
     variable_ids: list[int] | None = None
     include_recorded: bool = False
+    align_recent_coverage: bool = False
+    use_registered_tag_limits: bool = False
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -66,6 +68,7 @@ class CepQueryPending(BaseModel):
 
     query_id: str
     query_status: Literal["pending"]
+    phase: str = "preparing"
     progress_percent: int = 0
     completed_variables: int = 0
     total_variables: int = 0
@@ -76,6 +79,7 @@ class CepQueryRunning(BaseModel):
 
     query_id: str
     query_status: Literal["running"]
+    phase: str = "preparing"
     started_at: datetime
     progress_percent: int = 0
     completed_variables: int = 0
@@ -209,6 +213,7 @@ class CepAnalysisResult(BaseModel):
     diagnostics: list[CepDiagnostic] = Field(default_factory=list)
     recorded_series: list[CepRecordedSeries] | None = None
     metadata: CepAnalysisMetadata
+    dashboard_metrics: dict | None = None
     progress_percent: int = 0
     completed_variables: int = 0
     total_variables: int = 0
@@ -221,6 +226,14 @@ class CepVariableSeriesPoint(BaseModel):
     value: float | None = None
     lower_limit: float | None = None
     upper_limit: float | None = None
+
+
+class CepCursorPoint(CepVariableSeriesPoint):
+    requested_timestamp: datetime
+    um: str | None = None
+    um_tag_name: str | None = None
+    um_status: str = "unavailable"
+    um_message: str | None = None
 
 
 class CepNonConformingPoint(BaseModel):
@@ -241,7 +254,13 @@ class CepVariableSeries(BaseModel):
     lower_limit: float | None = None
     upper_limit: float | None = None
     points: list[CepVariableSeriesPoint] = Field(default_factory=list)
+    plot_context_points: list[CepVariableSeriesPoint] = Field(default_factory=list)
     non_conforming_points: list[CepNonConformingPoint] = Field(default_factory=list)
+    source_point_count: int | None = None
+    source_evaluated_point_count: int | None = None
+    aggregated: bool = False
+    period_start: datetime | None = None
+    period_end: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +294,12 @@ class MaterializedVariable:
     lower_limit_tag_id: int
     upper_limit_tag_id: int
     target_tag_id: int | None = None
+    operating_tag_id: int | None = None
+    operating_operator: str | None = None
+    operating_value: str | None = None
+    um_tag_id: int | None = None
+    production_reference: bool = False
+    um_exclusions: tuple[str, ...] = ()
 
 
 @dataclass
@@ -285,6 +310,7 @@ class MaterializedTag:
     pi_tag_name: str
     pi_server: str
     pi_web_id: str | None = None
+    data_type: str = "NUMERIC"
 
 
 @dataclass

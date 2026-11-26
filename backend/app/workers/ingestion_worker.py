@@ -532,6 +532,7 @@ async def _reconcile_recent(
     now: datetime,
     *,
     provider: Any = None,
+    previous_cycle: datetime | None = None,
 ) -> int:
     """Re-ingest the last N completed minutes to capture late-arriving events.
 
@@ -558,50 +559,30 @@ async def _reconcile_recent(
             p = provider or get_pi_data_provider()
             if p is None:
                 return 0
-            subtotal = 0
-            for offset in range(recon_minutes, 0, -1):
-                interval_start = limit - MINUTE * offset
-                interval_end = interval_start + MINUTE
-                try:
-                    stats = FetchStats()
-                    task = asyncio.create_task(
-                        _fetch_complete_interval(
-                            p, web_id, interval_start, interval_end,
-                            max_count=settings.ingestion_recorded_max_points,
-                            stats=stats,
-                            page_budget=settings.ingestion_tag_request_budget,
-                        )
+            interval_start = limit - MINUTE * recon_minutes
+            if previous_cycle is not None:
+                interval_start = min(interval_start, _minute_floor(previous_cycle))
+            try:
+                points = await asyncio.wait_for(
+                    _fetch_complete_interval(
+                        p, web_id, interval_start, limit,
+                        max_count=settings.ingestion_recorded_max_points,
+                        stats=FetchStats(),
+                        page_budget=settings.ingestion_tag_request_budget,
+                    ),
+                    timeout=settings.ingestion_tag_timeout_seconds,
+                )
+                with SessionLocal() as tx:
+                    _persist_points(tx, tag_id, points, "RECORDED")
+                    CoverageService.record_coverage(
+                        tx, tag_id, interval_start, limit, "RECORDED", None,
+                        status="COMPLETE" if points else "EMPTY_CONFIRMED", pi_web_id=web_id,
                     )
-                    points = await asyncio.wait_for(
-                        task,
-                        timeout=settings.ingestion_tag_timeout_seconds,
-                    )
-                    if points:
-                        with SessionLocal() as tx:
-                            _persist_points(tx, tag_id, points, "RECORDED")
-                            CoverageService.record_coverage(
-                                tx, tag_id, interval_start, interval_end,
-                                "RECORDED", None, pi_web_id=web_id,
-                            )
-                            tx.commit()
-                        subtotal += len(points)
-                except asyncio.TimeoutError:
-                    task.cancel()
-                    try:
-                        await task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                    with SessionLocal() as fdb:
-                        _record_failure(fdb, tag_id, "RECORDED", now, "TAG_TIMEOUT",
-                                        "Turno de reconciliacao excedeu o timeout de ingestao")
-                    logger.warning("reconcile_minute_timeout tag_id=%s timeout=%.1fs", tag_id, settings.ingestion_tag_timeout_seconds)
-                    break
-                except Exception:
-                    logger.debug(
-                        "reconcile_minute_failed tag_id=%s minute=%s",
-                        tag_id, interval_start.isoformat(), exc_info=True,
-                    )
-            return subtotal
+                    tx.commit()
+                return len(points)
+            except Exception:
+                logger.warning("reconcile_recent_failed tag_id=%s start=%s end=%s", tag_id, interval_start, limit, exc_info=True)
+                return 0
 
     results = await asyncio.gather(*(_one(tid) for tid in sorted(tag_ids)), return_exceptions=True)
     for r in results:
@@ -635,6 +616,7 @@ async def run_ingestion_loop(
       3. Processes catch-up from the watermark forward (bounded budget).
     """
     interval_seconds = interval_seconds or settings.ingestion_cycle_seconds
+    previous_cycle = None
     while True:
         if stop_event is not None and stop_event.is_set():
             break
@@ -674,21 +656,11 @@ async def run_ingestion_loop(
                 # Session is closed: all HTTP calls happen with NO open DB session.
 
                 if tag_ids:
-                    # Step 1: Recent-first — ingest the last completed
-                    # minute so current data appears immediately.
-                    recent_points = await _ingest_recent_minute(
-                        tag_ids, cycle_started,
-                    )
-                    if recent_points:
-                        logger.info(
-                            "recent_first_completed events=%d tags=%d",
-                            recent_points, len(tag_ids),
-                        )
-
-                    # Step 2: Reconciliation — re-query last N minutes
-                    # for late-arriving events (idempotent via UPSERT).
                     if settings.ingestion_reconciliation_minutes > 0:
-                        await _reconcile_recent(tag_ids, cycle_started)
+                        await _reconcile_recent(tag_ids, cycle_started, previous_cycle=previous_cycle)
+                    else:
+                        await _ingest_recent_minute(tag_ids, cycle_started)
+                    previous_cycle = cycle_started
 
                 # Step 3: Catch-up / normal ingestion from watermark.
                 semaphore = asyncio.Semaphore(settings.ingestion_tag_concurrency)

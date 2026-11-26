@@ -733,6 +733,32 @@ class PiWebApiDataProvider(PiDataProvider):
                 "Resposta nao-JSON do PI Web API."
             ) from exc
 
+        items = _first_value(payload, "Items", "items") if isinstance(payload, dict) else None
+        links = _first_value(payload, "Links", "links") if isinstance(payload, dict) else None
+        has_next_page = isinstance(links, dict) and bool(_first_value(links, "Next", "next"))
+        null_value_errors = isinstance(items, list) and any(
+            isinstance(item, dict)
+            and bool(_first_value(item, "Errors", "errors"))
+            and ("Value" in item or "value" in item)
+            and _first_value(item, "Value", "value") is None
+            for item in items
+        )
+        if (
+            not isinstance(items, list)
+            or bool(_first_value(payload, "Errors", "errors"))
+            or has_next_page
+            or any(
+                not isinstance(item, dict)
+                or not ("Timestamp" in item or "timestamp" in item)
+                or not ("Value" in item or "value" in item)
+                or bool(_first_value(item, "Errors", "errors"))
+                for item in items
+            )
+        ):
+            raise PiInvalidResponseError(
+                "Resposta RECORDED incompleta ou inválida.",
+                details={"null_value_error": null_value_errors, "has_next_page": has_next_page},
+            )
         values = self._parse_values(payload)
 
         return PiRecordedValues(

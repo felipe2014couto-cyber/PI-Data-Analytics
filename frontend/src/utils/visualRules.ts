@@ -1,7 +1,18 @@
-import type { SeriesVisualConfiguration, VisualNormLimitConfiguration } from "../types";
+import type {
+  AxisRangeConfig,
+  ScaleMode,
+  SeriesVisualConfiguration,
+  VisualNormLimitConfiguration,
+} from "../types";
+
+export const DEFAULT_SCALE_MODE: ScaleMode = "common";
+export const DEFAULT_AXIS_RANGE: AxisRangeConfig = { auto: true, min: null, max: null };
 
 export const EMPTY_VISUAL_CONFIGURATION = (seriesInstanceId: string): SeriesVisualConfiguration => ({
-  seriesInstanceId, limits: [], normLimit: null,
+  seriesInstanceId,
+  limits: [],
+  normLimit: null,
+  axisRange: { ...DEFAULT_AXIS_RANGE },
 });
 
 export function isValidColor(color: string): boolean {

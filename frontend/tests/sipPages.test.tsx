@@ -36,6 +36,7 @@ describe("SIP pages", () => {
     render(<DatabaseTagsPage />);
     fireEvent.click(await screen.findByRole("button", { name: /Nova Tag de Banco/ }));
     expect(screen.queryByText("Coluna Timestamp")).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Limite de linhas" })).toHaveValue("1");
     const selects = screen.getAllByRole("combobox");
     fireEvent.change(selects[0], { target: { value: "1" } });
     fireEvent.change(selects[2], { target: { value: "2" } });
@@ -47,7 +48,7 @@ describe("SIP pages", () => {
     fireEvent.change(screen.getAllByRole("combobox")[3], { target: { value: "VALUE" } });
     fireEvent.click(screen.getByRole("button", { name: "Salvar" }));
     await waitFor(() => expect(sipDatabaseTagsApi.create).toHaveBeenCalledWith(expect.objectContaining({
-      equipment_id: 1, variable_type_id: 2, name: "Lote atual", value_column: "VALUE",
+      equipment_id: 1, variable_type_id: 2, name: "Lote atual", value_column: "VALUE", row_limit: 1,
     })));
     expect(vi.mocked(sipDatabaseTagsApi.create).mock.calls[0][0]).not.toHaveProperty("timestamp_column");
   });

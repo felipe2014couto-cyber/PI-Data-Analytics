@@ -89,3 +89,30 @@ def test_sip_reload_api_contract(client, db_session):
     assert any(item["id"] == job_id for item in client.get("/api/admin/sip-reloads").json())
     cancelled = client.post(f"/api/admin/sip-reloads/{job_id}/cancel")
     assert cancelled.status_code == 200 and cancelled.json()["status"] == "CANCELLED"
+
+
+def test_database_tag_row_limit_is_saved_in_sql_without_schema_changes(client, db_session, monkeypatch):
+    from app.api import sip as sip_api
+    from app.models import Equipment, VariableType, SipDatabaseTag
+    equipment = Equipment(code='LIMIT-EQ', name='Limit')
+    kind = VariableType(code='LIMIT-TYPE', name='Limit')
+    db_session.add_all([equipment, kind]); db_session.commit()
+    seen = []
+    monkeypatch.setattr(sip_api, '_columns', lambda _sql: ['PI_VALUE'])
+    monkeypatch.setattr(sip_api.SipOracleService, 'fetch_value', lambda _service, sql, _column: seen.append(sql) or 'first')
+    payload = {'equipment_id': equipment.id, 'variable_type_id': kind.id, 'name': 'Current',
+        'sql_text': 'SELECT CODIGO AS PI_VALUE FROM HISTORICOS_UM ORDER BY TS DESC', 'value_column': 'PI_VALUE', 'row_limit': 1}
+    response = client.post('/api/sip/database-tags', json=payload)
+    assert response.status_code == 201, response.text
+    tag_id = response.json()['id']
+    stored = db_session.get(SipDatabaseTag, tag_id)
+    assert stored.sql_text.endswith('WHERE ROWNUM <= 1')
+    assert 'ORDER BY TS DESC' in stored.sql_text
+    assert seen[0] == stored.sql_text
+    payload['sql_text'] = stored.sql_text
+    assert client.put(f'/api/sip/database-tags/{tag_id}', json=payload).status_code == 200
+    db_session.expire_all()
+    assert db_session.get(SipDatabaseTag, tag_id).sql_text.count('ROWNUM') == 1
+    assert client.get(f'/api/sip/database-tags/{tag_id}/value').json()['value'] == 'first'
+    payload['row_limit'] = 2
+    assert client.post('/api/sip/database-tags', json=payload).status_code == 422

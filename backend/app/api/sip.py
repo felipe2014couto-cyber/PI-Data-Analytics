@@ -7,7 +7,7 @@ from app.api.deps import get_db_session, require_admin
 from app.core.exceptions import InvalidEquipmentError, InvalidSectionError, InvalidVariableTypeError, NotFoundError, ValidationError
 from app.models import Equipment, Section, SipSource, SipDatabaseTag, SipReloadJob, VariableType
 from app.schemas.sip import SipColumnsRequest, SipColumnsResponse, SipSourceCreate, SipSourceResponse, SipSourceUpdate, SipDatabaseTagCreate, SipDatabaseTagResponse
-from app.services.sip_oracle_service import SipOracleService, validated_select
+from app.services.sip_oracle_service import SipOracleService, validated_select, limited_scalar_select
 
 router = APIRouter(prefix="/sip", tags=["sip"])
 
@@ -93,13 +93,13 @@ def list_database_tags(db: Session = Depends(get_db_session)):
 @router.post("/database-tags", response_model=SipDatabaseTagResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
 def create_database_tag(payload: SipDatabaseTagCreate, db: Session = Depends(get_db_session)):
     _references(db, payload.equipment_id, payload.section_id, payload.variable_type_id)
-    safe_sql = validated_select(payload.sql_text)
+    safe_sql = limited_scalar_select(payload.sql_text, payload.row_limit)
     if payload.value_column.upper() not in {column.upper() for column in _columns(safe_sql)}:
         raise ValidationError("Escolha uma coluna Value retornada pelo SQL.")
     # Validate that the query currently returns at most one scalar value.
     # fetch_value also rejects temporal binds and uses an Oracle read-only transaction.
     SipOracleService().fetch_value(safe_sql, payload.value_column)
-    tag = SipDatabaseTag(**{**payload.model_dump(), "sql_text": safe_sql})
+    tag = SipDatabaseTag(**{**payload.model_dump(exclude={"row_limit"}), "sql_text": safe_sql})
     db.add(tag)
     db.commit()
     db.refresh(tag)
@@ -112,13 +112,13 @@ def update_database_tag(tag_id: int, payload: SipDatabaseTagCreate, db: Session 
     if tag is None:
         raise NotFoundError("Tag de Banco não encontrada.")
     _references(db, payload.equipment_id, payload.section_id, payload.variable_type_id)
-    safe_sql = validated_select(payload.sql_text)
+    safe_sql = limited_scalar_select(payload.sql_text, payload.row_limit)
     if payload.value_column.upper() not in {column.upper() for column in _columns(safe_sql)}:
         raise ValidationError("Escolha uma coluna Value retornada pelo SQL.")
     # Validate that the query currently returns at most one scalar value.
     # fetch_value also rejects temporal binds and uses an Oracle read-only transaction.
     SipOracleService().fetch_value(safe_sql, payload.value_column)
-    for key, value in {**payload.model_dump(), "sql_text": safe_sql}.items():
+    for key, value in {**payload.model_dump(exclude={"row_limit"}), "sql_text": safe_sql}.items():
         setattr(tag, key, value)
     db.commit()
     db.refresh(tag)

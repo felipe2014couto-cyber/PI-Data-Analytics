@@ -172,3 +172,22 @@ def test_sip_catalog_and_chart_endpoint(client, db_session, monkeypatch):
 
     write = client.post("/api/sip/columns", json={"sql_text": "DELETE FROM MEDICOES"})
     assert write.status_code == 422
+
+
+def test_scalar_row_limit_applies_after_ordering_and_does_not_nest_on_edit():
+    from sqlglot import parse_one, exp
+    from app.services.sip_oracle_service import limited_scalar_select
+    sql = "SELECT TS, CODIGO || '@' || VALOR AS PI_VALUE FROM HISTORICOS_UM ORDER BY TS DESC, CODIGO DESC;"
+    limited = limited_scalar_select(sql, 1)
+    tree = parse_one(limited, read='oracle')
+    assert tree.args['where'].this.this.name.upper() == 'ROWNUM'
+    assert tree.args['where'].this.expression.this == '1'
+    inner = tree.find(exp.Subquery).this
+    assert inner.args['order'] is not None
+    assert 'ORDER BY TS DESC' in inner.sql(dialect='oracle')
+    assert limited_scalar_select(limited, 1) == limited
+    assert limited_scalar_select(sql, None) == validated_select(sql)
+    with pytest.raises(ValidationError):
+        limited_scalar_select(sql, 2)
+    with pytest.raises(ValidationError):
+        limited_scalar_select('DELETE FROM HISTORICOS_UM', 1)

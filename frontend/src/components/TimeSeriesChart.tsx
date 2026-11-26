@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EChartsOption, ECharts } from "echarts";
+import { Overlay, Popover } from "react-bootstrap";
 
 import { EChartsWrapper } from "./EChartsWrapper";
+import { ScaleConfigurationPanel, type ScaleSeriesInfo } from "./ScaleConfigurationPanel";
 import type { ChartBuildResult, ChartSeries } from "../utils/chartData";
 import { resolveNormLimitStateAtTimestamp, type NormLimitSeries } from "../utils/normLimitSeries";
 import type { UmChartSeries } from "../utils/umChartSeries";
-import type { SeriesVisualConfiguration, TimeSeriesMode, VisualRulesState } from "../types";
+import type {
+  AxisRangeConfig,
+  MetricLimits,
+  ScaleMode,
+  SeriesAssignment,
+  SeriesAxis,
+  SeriesVisualConfiguration,
+  TimeSeriesMode,
+  VisualizationType,
+  VisualRulesState,
+} from "../types";
 import { formatNumericValue } from "../utils/values";
 import { resolveNumericCursorValue } from "../utils/cursorValue";
 import { findProductionUnitSegment, formatOocValue, formatProductionUnitValue, productionUnitRuleLabel, productionUnitTooltip } from "../utils/productionUnitChart";
@@ -114,6 +126,20 @@ export interface TimeSeriesChartProps {
   loading?: boolean;
   titleLabel?: string;
   visualRules?: VisualRulesState;
+  scaleMode?: ScaleMode;
+  onScaleModeChange?: (mode: ScaleMode) => void;
+  yAxisRange?: AxisRangeConfig;
+  onYAxisRangeChange?: (range: AxisRangeConfig) => void;
+  secondaryYAxisRange?: AxisRangeConfig;
+  onSecondaryYAxisRangeChange?: (range: AxisRangeConfig) => void;
+  onFitScaleToVisible?: () => void;
+  onSeriesAxisChange?: (seriesId: string | number, axis: SeriesAxis) => void;
+  scaleSeries?: ScaleSeriesInfo[];
+  seriesAssignments?: SeriesAssignment[];
+  visualization?: VisualizationType;
+  metricLimits?: MetricLimits | null;
+  metricLabel?: string | null;
+  enableScaleControl?: boolean;
   limitSeries?: ChartSeries[];
   normLimitSeries?: NormLimitSeries[];
   hidePhysicalNormLimits?: boolean;
@@ -122,6 +148,8 @@ export interface TimeSeriesChartProps {
   pinnedCursorTs?: number | null;
   onClearCursor?: () => void;
   onPinnedCursorChange?: (ts: number | null) => void;
+  markers?: number[];
+  onMarkersChange?: (markers: number[]) => void;
   syncGroup?: string;
   enableZoomKeyboardUndo?: boolean;
   zoomUndoAvailable?: boolean;
@@ -535,6 +563,9 @@ function buildStateOption(props: TimeSeriesChartProps): EChartsOption {
     },
     toolbox: {
       right: 16,
+      top: 8,
+      itemSize: 15,
+      itemGap: 10,
       feature: {
         dataZoom: {
           yAxisIndex: "none",
@@ -674,17 +705,39 @@ export function buildTimeSeriesChartOption(props: TimeSeriesChartProps, getUnitH
   let stringYAxisIndex = -1;
 
   if (hasNumericAxes) {
-    yAxis = chart.yAxisLabels.map((label, index) => ({
-      type: "value" as const,
-      name: label,
-      nameTextStyle: { padding: [0, 0, 0, 24] },
-      position: (index === 0 ? "left" : "right") as "left" | "right",
-      ...(chart.series.some((series) => series.unitAggregation) ? { offset: Math.max(0, index - 1) * 60 } : {}),
-      ...(chart.series.some(series => series.unitAggregation?.rule === "OOC") ? { min: 0, max: 100, axisLabel: { formatter: "{value}%" } } : {}),
-      alignTicks: true,
-      scale: true,
-      axisPointer: { show: false },
-    }));
+    const effectiveScaleMode = props.scaleMode ?? props.visualRules?.scaleMode ?? "common";
+    yAxis = chart.yAxisLabels.map((label, index) => {
+      const isSecondary = index === 1;
+      const primaryRange = props.yAxisRange ?? props.visualRules?.yAxisRange;
+      const secondaryRange = props.secondaryYAxisRange ?? props.visualRules?.secondaryYAxisRange;
+      const range = isSecondary ? secondaryRange : primaryRange;
+      const isManual = Boolean(range && !range.auto && (range.min !== null || range.max !== null));
+      const isOocPercent = chart.series.some((series) => series.unitAggregation?.rule === "OOC");
+
+      let axisName = label;
+      if (effectiveScaleMode === "secondary" && !label.toLowerCase().includes("eixo")) {
+        axisName = index === 0 ? `Eixo esquerdo (${label})` : `Eixo direito (${label})`;
+      }
+
+      return {
+        type: "value" as const,
+        name: axisName,
+        nameTextStyle: { padding: [0, 0, 0, 24] },
+        position: (index === 0 ? "left" : "right") as "left" | "right",
+        ...(chart.series.some((series) => series.unitAggregation) ? { offset: Math.max(0, index - 1) * 60 } : {}),
+        ...(isOocPercent
+          ? { min: 0, max: 100, axisLabel: { formatter: "{value}%" } }
+          : isManual
+          ? {
+              min: range?.min !== null && range?.min !== undefined ? range.min : undefined,
+              max: range?.max !== null && range?.max !== undefined ? range.max : undefined,
+            }
+          : {}),
+        alignTicks: true,
+        scale: !isManual,
+        axisPointer: { show: false },
+      };
+    });
     if (stringCategories.length > 0) {
       yAxis.push({
         type: "category" as const,
@@ -811,10 +864,100 @@ export function buildTimeSeriesChartOption(props: TimeSeriesChartProps, getUnitH
     }
   }
 
+  const metricLimitsSeriesOption: Array<Record<string, unknown>> = [];
+  const metricLimitsLegend: string[] = [];
+
+  if (props.metricLimits) {
+    const { lowerSpecification, upperSpecification, lowerControl, upperControl } = props.metricLimits;
+    const startMs = start.getTime();
+    const endMs = end.getTime();
+
+    if (lowerSpecification != null && Number.isFinite(lowerSpecification)) {
+      const name = `LIE (${formatNumericValue(lowerSpecification)})`;
+      metricLimitsLegend.push(name);
+      metricLimitsSeriesOption.push({
+        id: "metric-limit:lie",
+        name,
+        type: "line" as const,
+        yAxisIndex: 0,
+        showSymbol: false,
+        symbol: "none",
+        sampling: undefined,
+        connectNulls: true,
+        lineStyle: { color: "#1976d2", width: 2, type: "dashed" as const, opacity: 0.9 },
+        itemStyle: { color: "#1976d2" },
+        emphasis: { focus: "none" as const },
+        z: 6,
+        data: [[startMs, lowerSpecification], [endMs, lowerSpecification]],
+      });
+    }
+
+    if (upperSpecification != null && Number.isFinite(upperSpecification)) {
+      const name = `LSE (${formatNumericValue(upperSpecification)})`;
+      metricLimitsLegend.push(name);
+      metricLimitsSeriesOption.push({
+        id: "metric-limit:lse",
+        name,
+        type: "line" as const,
+        yAxisIndex: 0,
+        showSymbol: false,
+        symbol: "none",
+        sampling: undefined,
+        connectNulls: true,
+        lineStyle: { color: "#1976d2", width: 2, type: "dashed" as const, opacity: 0.9 },
+        itemStyle: { color: "#1976d2" },
+        emphasis: { focus: "none" as const },
+        z: 6,
+        data: [[startMs, upperSpecification], [endMs, upperSpecification]],
+      });
+    }
+
+    if (lowerControl != null && Number.isFinite(lowerControl)) {
+      const name = `LIC (${formatNumericValue(lowerControl)})`;
+      metricLimitsLegend.push(name);
+      metricLimitsSeriesOption.push({
+        id: "metric-limit:lic",
+        name,
+        type: "line" as const,
+        yAxisIndex: 0,
+        showSymbol: false,
+        symbol: "none",
+        sampling: undefined,
+        connectNulls: true,
+        lineStyle: { color: "#d32f2f", width: 2, type: "dotted" as const, opacity: 0.9 },
+        itemStyle: { color: "#d32f2f" },
+        emphasis: { focus: "none" as const },
+        z: 6,
+        data: [[startMs, lowerControl], [endMs, lowerControl]],
+      });
+    }
+
+    if (upperControl != null && Number.isFinite(upperControl)) {
+      const name = `LSC (${formatNumericValue(upperControl)})`;
+      metricLimitsLegend.push(name);
+      metricLimitsSeriesOption.push({
+        id: "metric-limit:lsc",
+        name,
+        type: "line" as const,
+        yAxisIndex: 0,
+        showSymbol: false,
+        symbol: "none",
+        sampling: undefined,
+        connectNulls: true,
+        lineStyle: { color: "#d32f2f", width: 2, type: "dotted" as const, opacity: 0.9 },
+        itemStyle: { color: "#d32f2f" },
+        emphasis: { focus: "none" as const },
+        z: 6,
+        data: [[startMs, upperControl], [endMs, upperControl]],
+      });
+    }
+  }
+
   const legendData: string[] = [
     ...chart.series.map((s) => s.displayName),
     ...(props.limitSeries ?? []).map((s) => s.displayName),
     ...normLimitLegend,
+    ...metricLimitsLegend,
   ];
   if (umSeries) legendData.push(umSeries.displayName);
 
@@ -857,6 +1000,9 @@ export function buildTimeSeriesChartOption(props: TimeSeriesChartProps, getUnitH
     yAxis: yAxis as EChartsOption["yAxis"],
     toolbox: {
       right: 16,
+      top: 8,
+      itemSize: 15,
+      itemGap: 10,
       feature: {
         dataZoom: {
           yAxisIndex: "none",
@@ -913,6 +1059,7 @@ export function buildTimeSeriesChartOption(props: TimeSeriesChartProps, getUnitH
       ...((seriesOption ?? []) as unknown[]),
       ...((limitSeriesOption ?? []) as unknown[]),
       ...((normLimitSeriesOption ?? []) as unknown[]),
+      ...((metricLimitsSeriesOption ?? []) as unknown[]),
       ...(umSeriesOption as unknown[]),
       ...(props.unitBands?.length ? [buildUnitBandOption(props.unitBands, buildTooltip(chart, tooltipState, start.toLocaleString("pt-BR"), end.toLocaleString("pt-BR"), undefined, stringCategoryIndex))] : []),
     ] as EChartsOption["series"],
@@ -1287,15 +1434,74 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
   const hasUnitAggregates = chart.series.some((series) => series.unitAggregation);
   const stringCategoryIndex = useMemo(() => buildStringCategoryIndex(chart).index, [chart]);
 
-  const [markers, setMarkers] = useState<number[]>(() => {
+  const [localMarkers, setLocalMarkers] = useState<number[]>(() => {
+    if (props.markers !== undefined) {
+      return props.markers;
+    }
     if (props.pinnedCursorTs !== null && props.pinnedCursorTs !== undefined) {
       return [props.pinnedCursorTs];
     }
     return [];
   });
+  const markers = props.markers !== undefined ? props.markers : localMarkers;
+  const markersRef = useRef<number[]>(markers);
+  markersRef.current = markers;
+
+  const updateMarkers = useCallback(
+    (action: number[] | ((prev: number[]) => number[])) => {
+      const nextMarkers = typeof action === "function" ? action(markersRef.current) : action;
+      if (props.onMarkersChange) {
+        props.onMarkersChange(nextMarkers);
+      } else {
+        setLocalMarkers(nextMarkers);
+      }
+    },
+    [props.onMarkersChange],
+  );
   const [, setRenderTick] = useState(0);
   const [hasZoomHistory, setHasZoomHistory] = useState(false);
   const [isDraggingState, setIsDraggingState] = useState(false);
+
+  const scaleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [showScalePopover, setShowScalePopover] = useState(false);
+
+  useEffect(() => {
+    if (!showScalePopover) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowScalePopover(false);
+      }
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [showScalePopover]);
+
+  const hasScaleControl =
+    props.enableScaleControl !== false &&
+    Boolean(props.onScaleModeChange || props.onYAxisRangeChange);
+
+  const scaleSeries = useMemo<ScaleSeriesInfo[]>(() => {
+    if (props.scaleSeries) return props.scaleSeries;
+    return chart.series.map((s) => ({
+      tagId: s.tagId,
+      seriesInstanceId: s.seriesInstanceId ?? undefined,
+      displayName: s.displayName,
+      tagName: s.tagName,
+      unit: s.unit ?? null,
+      numeric: s.dataType !== "STRING",
+    }));
+  }, [props.scaleSeries, chart.series]);
+
+  const assignments = useMemo<SeriesAssignment[]>(() => {
+    if (props.seriesAssignments) return props.seriesAssignments;
+    return chart.series.map((s, idx) => ({
+      tagId: s.tagId,
+      seriesInstanceId: s.seriesInstanceId ?? undefined,
+      order: idx,
+      lineAxis: s.yAxisIndex === 1 ? ("secondary" as const) : ("primary" as const),
+      scatterRole: "none" as const,
+    }));
+  }, [props.seriesAssignments, chart.series]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const unitHoverTimestampRef = useRef<number | null>(null);
@@ -1303,7 +1509,6 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
   const instanceRef = useRef<ECharts | null>(null);
   const isDraggingRef = useRef(false);
   const draggingMarkerIdxRef = useRef<number | null>(null);
-  const markersRef = useRef<number[]>(markers);
   const areaPointerRef = useRef<AreaPointerCandidate | null>(null);
   // Synchronous source of truth for interaction arbitration: pointerdown and
   // pointerup can land before React commits a state update, so closures over
@@ -1334,18 +1539,18 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
   // Sync external pinnedCursorTs if changed
   useEffect(() => {
     if (props.pinnedCursorTs !== undefined && props.pinnedCursorTs !== null) {
-      setMarkers((prev) => (prev.length > 0 && prev[0] === props.pinnedCursorTs ? prev : [props.pinnedCursorTs!]));
+      updateMarkers((prev) => (prev.length > 0 && prev[0] === props.pinnedCursorTs ? prev : [props.pinnedCursorTs!]));
     }
-  }, [props.pinnedCursorTs]);
+  }, [props.pinnedCursorTs, updateMarkers]);
 
   const handleClearAllMarkers = useCallback(() => {
-    setMarkers([]);
+    updateMarkers([]);
     props.onClearCursor?.();
-  }, [props.onClearCursor]);
+  }, [props.onClearCursor, updateMarkers]);
 
   const handleRemoveMarker = useCallback(
     (idx: number) => {
-      setMarkers((prev) => {
+      updateMarkers((prev) => {
         const next = prev.filter((_, i) => i !== idx);
         if (next.length === 0) {
           props.onClearCursor?.();
@@ -1356,7 +1561,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
         return next;
       });
     },
-    [props.onClearCursor, props.onPinnedCursorChange],
+    [props.onClearCursor, props.onPinnedCursorChange, updateMarkers],
   );
 
   const handleInit = useCallback((inst: ECharts) => {
@@ -1407,15 +1612,15 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
 
 
   const handleAddFirstMarker = useCallback(() => {
-    setMarkers((prev) => {
+    updateMarkers((prev) => {
       if (prev.length > 0) return prev;
       const centerTs = Math.round((start.getTime() + end.getTime()) / 2);
       return [centerTs];
     });
-  }, [start, end]);
+  }, [start, end, updateMarkers]);
 
   const handleAddSecondMarker = useCallback(() => {
-    setMarkers((prev) => {
+    updateMarkers((prev) => {
       if (prev.length >= 2) return prev;
       const base = prev[0] ?? (start.getTime() + end.getTime()) / 2;
       const offset = (end.getTime() - start.getTime()) * 0.15;
@@ -1426,7 +1631,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
       secondTs = Math.max(start.getTime(), Math.min(end.getTime(), Math.round(secondTs)));
       return [base, secondTs];
     });
-  }, [start, end]);
+  }, [start, end, updateMarkers]);
 
   // option DOES NOT depend on real-time dragging markers, keeping ECharts canvas completely stationary and performant
   const option = useMemo(
@@ -1762,7 +1967,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
       const targetIdx = draggingMarkerIdxRef.current;
       const clampedTs = Math.round(rawTs);
 
-      setMarkers((prev) => {
+      updateMarkers((prev) => {
         if (targetIdx >= prev.length) return prev;
         if (prev[targetIdx] === clampedTs) return prev;
         const next = [...prev];
@@ -1770,7 +1975,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
         return next;
       });
     },
-    [getGridBounds],
+    [getGridBounds, updateMarkers],
   );
 
   const handleGlobalPointerUp = useCallback(() => {
@@ -1899,14 +2104,14 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     const clickedTs = Math.round(rawTs);
 
     if (markersRef.current.length < 2) {
-      setMarkers([clickedTs]);
+      updateMarkers([clickedTs]);
       props.onPinnedCursorChange?.(clickedTs);
       return;
     }
     const px0 = inst.convertToPixel({ xAxisIndex: 0 }, markersRef.current[0]);
     const px1 = inst.convertToPixel({ xAxisIndex: 0 }, markersRef.current[1]);
     const targetIdx = Math.abs(candidate.startX - px0) <= Math.abs(candidate.startX - px1) ? 0 : 1;
-    setMarkers((prev) => {
+    updateMarkers((prev) => {
       const next = [...prev];
       next[targetIdx] = clickedTs;
       return next;
@@ -2062,6 +2267,132 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
           >
             + Marcador
           </button>
+        </div>
+      )}
+
+      {/* Scale and Limits Button and Popover */}
+      {hasScaleControl && (
+        <div
+          data-testid="chart-scale-control-container"
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{
+            position: "absolute",
+            top: 13,
+            right: props.pinnedCursorTs !== null && props.pinnedCursorTs !== undefined && props.onClearCursor ? 160 : 135,
+            zIndex: 15,
+            pointerEvents: "auto",
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <button
+            ref={scaleButtonRef}
+            type="button"
+            style={{
+              height: 18,
+              width: 18,
+              padding: 0,
+              margin: 0,
+              border: "none",
+              background: "transparent",
+              boxShadow: "none",
+              outline: "none",
+              color: showScalePopover || (props.yAxisRange && !props.yAxisRange.auto) ? "#1976d2" : "#555555",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: "14px",
+              lineHeight: 1,
+              cursor: "pointer",
+              transition: "color 0.15s ease",
+            }}
+            onMouseEnter={(e) => {
+              e.currentTarget.style.color = "#1976d2";
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.color =
+                showScalePopover || (props.yAxisRange && !props.yAxisRange.auto) ? "#1976d2" : "#555555";
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowScalePopover((prev) => !prev);
+            }}
+            data-testid="chart-scale-button"
+            aria-label="Configurar escala e limites do gráfico"
+            title={
+              props.yAxisRange && !props.yAxisRange.auto && props.yAxisRange.min !== null && props.yAxisRange.max !== null
+                ? `Escala manual: [${props.yAxisRange.min}, ${props.yAxisRange.max}]`
+                : "Escala e limites: Modo Automático"
+            }
+          >
+            <i className="bi bi-sliders" aria-hidden="true" />
+          </button>
+          <Overlay
+            target={scaleButtonRef.current}
+            show={showScalePopover}
+            placement="bottom-end"
+            rootClose
+            transition={false}
+            onHide={() => setShowScalePopover(false)}
+          >
+            <Popover
+              id="chart-scale-popover"
+              data-testid="chart-scale-popover"
+              style={{
+                maxWidth: 380,
+                width: "min(380px, calc(100vw - 32px))",
+                zIndex: 1060,
+                boxShadow: "0 6px 18px rgba(0,0,0,0.18)",
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setShowScalePopover(false);
+                }
+              }}
+            >
+              <Popover.Header className="d-flex justify-content-between align-items-center py-2 px-3 bg-light">
+                <span className="fw-semibold">
+                  <i className="bi bi-sliders me-2 text-primary" />
+                  Escala e Limites
+                </span>
+                <button
+                  type="button"
+                  className="btn-close btn-close-sm"
+                  aria-label="Fechar"
+                  onClick={() => setShowScalePopover(false)}
+                  data-testid="close-scale-popover-btn"
+                />
+              </Popover.Header>
+              <Popover.Body className="p-3" style={{ maxHeight: "calc(100vh - 120px)", overflowY: "auto" }}>
+                <ScaleConfigurationPanel
+                  compact
+                  onClose={() => setShowScalePopover(false)}
+                  scaleMode={props.scaleMode ?? "common"}
+                  onScaleModeChange={(mode) => {
+                    props.onScaleModeChange?.(mode);
+                  }}
+                  yAxisRange={props.yAxisRange ?? { auto: true, min: null, max: null }}
+                  onYAxisRangeChange={(range) => {
+                    props.onYAxisRangeChange?.(range);
+                  }}
+                  secondaryYAxisRange={props.secondaryYAxisRange}
+                  onSecondaryYAxisRangeChange={props.onSecondaryYAxisRangeChange}
+                  onFitScaleToVisible={() => {
+                    props.onFitScaleToVisible?.();
+                  }}
+                  series={scaleSeries}
+                  assignments={assignments}
+                  onLineAxisChange={props.onSeriesAxisChange}
+                  visualization={props.visualization ?? "line"}
+                  metricLimits={props.metricLimits}
+                  metricLabel={props.metricLabel}
+                />
+              </Popover.Body>
+            </Popover>
+          </Overlay>
         </div>
       )}
 

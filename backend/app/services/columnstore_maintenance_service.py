@@ -282,7 +282,7 @@ class ColumnstoreMaintenanceService:
 
         now = _now()
         q = """
-        SELECT id, tag_id, round_name, target_start, target_end, status, stage,
+        SELECT id, tag_id, round_name, target_start, target_end, checkpoint_start, next_start, status, stage,
                lease_owner, lease_expires_at, heartbeat_at, next_attempt_at, consecutive_failures
         FROM pi_backfill_jobs
         WHERE target_start < :range_end AND target_end > :range_start
@@ -313,6 +313,15 @@ class ColumnstoreMaintenanceService:
                 next_attempt_at = r.get("next_attempt_at")
                 round_name = r.get("round_name")
                 tag_id = r.get("tag_id")
+
+                # A resumed admin reload can write only at or after its checkpoint.
+                if round_name is None and status in ("PENDING", "RUNNING", "PAUSED"):
+                    remaining_start = r.get("checkpoint_start") or r.get("next_start")
+                    if remaining_start is not None and remaining_start >= range_end:
+                        continue
+
+                if status == "PARTIAL" and round_name is None and next_attempt_at is None:
+                    continue
 
                 # 1. CANCELLED is terminal and non-blocking
                 if status == "CANCELLED" or stage == "CANCELLED":

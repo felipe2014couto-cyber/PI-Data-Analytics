@@ -1,6 +1,7 @@
 """CEP data provider backed exclusively by the TimescaleDB hypertable."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 from sqlalchemy import text
@@ -113,7 +114,8 @@ class TimescaleCepProvider(PiDataProvider):
         return values
 
     async def get_recorded_values(self, web_id: str, start_time: datetime, end_time: datetime, max_count: int | None = None) -> PiRecordedValues:
-        return PiRecordedValues(web_id=web_id, values=self._values(web_id, start_time, end_time, max_count, include_seed=False))
+        values = await asyncio.to_thread(self._values, web_id, start_time, end_time, max_count, include_seed=False) if self.session_factory else self._values(web_id, start_time, end_time, max_count, include_seed=False)
+        return PiRecordedValues(web_id=web_id, values=values)
 
     async def get_recorded_values_boundary(
         self,
@@ -125,7 +127,5 @@ class TimescaleCepProvider(PiDataProvider):
         max_count: int | None = None,
     ) -> PiRecordedValues:
         include_seed = (boundary_type == "Outside")
-        return PiRecordedValues(
-            web_id=web_id,
-            values=self._values(web_id, start_time, end_time, max_count, include_seed=include_seed),
-        )
+        values = await asyncio.to_thread(self._values, web_id, start_time, end_time, max_count, include_seed=include_seed) if self.session_factory else self._values(web_id, start_time, end_time, max_count, include_seed=include_seed)
+        return PiRecordedValues(web_id=web_id, values=values)

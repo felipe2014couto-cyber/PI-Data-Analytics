@@ -1,0 +1,131 @@
+import { useState } from "react";
+import { Button, Form } from "react-bootstrap";
+import { Link, useOutletContext, useParams } from "react-router-dom";
+import { PageHeader } from "../components/PageHeader";
+import { useAuth } from "../auth/AuthContext";
+import { canManage } from "../auth/permissions";
+import { Rb3Dashboard } from "./Rb3Dashboard";
+import { NotFoundPage } from "./NotFoundPage";
+
+export interface DashboardItem {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
+export interface DashboardMenuContext {
+  dashboards: DashboardItem[];
+  saveDashboards: (items: DashboardItem[]) => void;
+}
+
+function descendants(items: DashboardItem[], id: string): Set<string> {
+  const ids = new Set([id]);
+  const branches = [id];
+  while (branches.length) {
+    const parent = branches.pop();
+    for (const item of items) {
+      if (item.parentId === parent && !ids.has(item.id)) {
+        ids.add(item.id);
+        branches.push(item.id);
+      }
+    }
+  }
+  return ids;
+}
+
+export function DashboardMenuPage() {
+  const { dashboards, saveDashboards } = useOutletContext<DashboardMenuContext>();
+  const [editing, setEditing] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [parentId, setParentId] = useState("");
+  const [error, setError] = useState("");
+  const excluded = editing ? descendants(dashboards, editing) : new Set<string>();
+
+  function setForm(item?: DashboardItem, parent = "") {
+    setEditing(item?.id ?? null);
+    setName(item?.name ?? "");
+    setParentId(item?.parentId ?? parent);
+    setError("");
+  }
+
+  function persist(items: DashboardItem[]) {
+    try {
+      saveDashboards(items);
+      setForm();
+    } catch {
+      setError("Não foi possível salvar a configuração neste navegador.");
+    }
+  }
+
+  function renderItems(parent: string | null) {
+    const items = dashboards.filter(item => item.parentId === parent);
+    if (!items.length) return null;
+    return <ul className="list-unstyled ms-3">
+      {items.map(item => {
+        const hasChildren = dashboards.some(child => child.parentId === item.id);
+        return <li key={item.id} className="mt-2">
+          <div className="d-flex align-items-center flex-wrap gap-2">
+            <Link to={`/dashboards/${item.id}`}>{item.name}</Link>
+            <Button size="sm" variant="outline-secondary" onClick={() => setForm(item)}>Editar</Button>
+            <Button size="sm" variant="outline-primary" onClick={() => setForm(undefined, item.id)}>Adicionar filho</Button>
+            <Button size="sm" variant="outline-danger" disabled={hasChildren}
+              title={hasChildren ? "Mova ou remova os filhos primeiro" : undefined}
+              onClick={() => persist(dashboards.filter(entry => entry.id !== item.id))}>Remover</Button>
+          </div>
+          {renderItems(item.id)}
+        </li>;
+      })}
+    </ul>;
+  }
+
+  return <>
+    <PageHeader title="Configurar Dashboards" />
+    <div className="card piad-card p-3 mb-3">
+      <Form onSubmit={event => {
+        event.preventDefault();
+        const trimmed = name.trim();
+        if (!trimmed || excluded.has(parentId)) return;
+        const item = { id: editing ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join(""), name: trimmed, parentId: parentId || null };
+        persist(editing ? dashboards.map(entry => entry.id === editing ? item : entry) : [...dashboards, item]);
+      }}>
+        <div className="row g-2 align-items-end">
+          <Form.Group className="col-md" controlId="dashboard-name">
+            <Form.Label>Nome</Form.Label>
+            <Form.Control value={name} onChange={event => setName(event.target.value)} required maxLength={120} />
+          </Form.Group>
+          <Form.Group className="col-md" controlId="dashboard-parent">
+            <Form.Label>Dashboard pai</Form.Label>
+            <Form.Select value={parentId} onChange={event => setParentId(event.target.value)}>
+              <option value="">Nível principal</option>
+              {dashboards.filter(item => !excluded.has(item.id)).map(item =>
+                <option key={item.id} value={item.id}>{item.name}</option>,
+              )}
+            </Form.Select>
+          </Form.Group>
+          <div className="col-auto d-flex gap-2">
+            <Button type="submit" disabled={!name.trim()}>{editing ? "Salvar alterações" : "Adicionar dashboard"}</Button>
+            {editing && <Button variant="outline-secondary" onClick={() => setForm()}>Cancelar</Button>}
+          </div>
+        </div>
+        {error && <p className="text-danger mt-2 mb-0" role="alert">{error}</p>}
+      </Form>
+    </div>
+    {renderItems(null)}
+  </>;
+}
+
+export function DashboardEntryPage() {
+  const { dashboardId } = useParams();
+  const { user } = useAuth();
+  const { dashboards } = useOutletContext<DashboardMenuContext>();
+  const item = dashboards.find(entry => entry.id === dashboardId);
+  if (!item) return <NotFoundPage />;
+  if (item.name.trim().toUpperCase() === "RB3") return <Rb3Dashboard key={item.id} dashboardId={item.id} editable={canManage(user?.role)} />;
+  const children = dashboards.filter(entry => entry.parentId === item.id);
+  return <>
+    <PageHeader title={item.name} />
+    {children.length > 0 && <ul className="list-group">
+      {children.map(child => <li key={child.id} className="list-group-item"><Link to={`/dashboards/${child.id}`}>{child.name}</Link></li>)}
+    </ul>}
+  </>;
+}

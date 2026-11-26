@@ -497,3 +497,22 @@ body {
     width: 100%;
   }
 }
+
+.app-sidebar__dashboard > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.app-sidebar__dashboard > summary::-webkit-details-marker {
+  display: none;
+}
+
+.app-sidebar__dashboard[open] > summary .app-sidebar__chevron {
+  transform: rotate(90deg);
+}
+
+.app-sidebar__dashboard-children {
+  margin-left: 10px;
+  padding-left: 6px;
+  border-left: 1px solid rgba(142, 184, 235, 0.35);
+}

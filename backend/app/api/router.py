@@ -6,7 +6,8 @@ from app.api.auth import router as auth_router
 from app.api.cep import router as cep_router
 from app.api.cep_dependencies import router as cep_dependencies_router
 from app.api.database_health import router as database_health_router
-from app.api.deps import get_current_user, validate_csrf
+from app.api.deps import validate_csrf
+from app.api.access import enforce_access
 from app.api.equipments import router as equipments_router
 from app.api.health import router as health_router
 from app.api.historical_reload import router as historical_reload_router
@@ -29,7 +30,7 @@ api_router.include_router(admin_users_router)
 api_router.include_router(historical_reload_router)
 api_router.include_router(sip_reloads_router)
 api_router.include_router(cep_dependencies_router)
-protected = [Depends(get_current_user), Depends(validate_csrf)]
+protected = [Depends(enforce_access), Depends(validate_csrf)]
 api_router.include_router(classification_tags_router, dependencies=protected)
 api_router.include_router(pi_router, dependencies=protected)
 api_router.include_router(equipments_router, dependencies=protected)

@@ -10,6 +10,7 @@ import { ErrorAlert } from "../components/ErrorAlert";
 import { FeedbackAlert } from "../components/FeedbackAlert";
 import { LoadingState } from "../components/LoadingState";
 import { PageHeader } from "../components/PageHeader";
+import { SectionSheetModal } from "../components/SectionSheetModal";
 import { Pagination } from "../components/Pagination";
 import { formatDateTime } from "../utils/format";
 
@@ -105,6 +106,7 @@ export function SectionsPage() {
   const [variableTypes, setVariableTypes] = useState<VariableType[]>([]);
 
 
+  const [showSheet, setShowSheet] = useState(false);
   const [showFormModal, setShowFormModal] = useState(false);
   const [showAddTagModal, setShowAddTagModal] = useState(false);
   const [selectedVariableTypeId, setSelectedVariableTypeId] = useState<string>("");
@@ -121,6 +123,7 @@ export function SectionsPage() {
   );
 
   const [confirmDelete, setConfirmDelete] = useState<Section | null>(null);
+  const [deleteError, setDeleteError] = useState<unknown>(null);
   const [deleting, setDeleting] = useState(false);
 
   const activeParam = useMemo<boolean | undefined>(() => {
@@ -171,7 +174,12 @@ export function SectionsPage() {
     setLoadingPiTags(true);
     try {
       const response = await piTagsApi.list({ page: 1, page_size: 200, active: true });
-      setPiTags(response.items ?? []);
+      const tags = [...(response.items ?? [])];
+      for (let page = 2; page <= response.pages; page += 1) {
+        const next = await piTagsApi.list({ page, page_size: 200, active: true });
+        tags.push(...(next.items ?? []));
+      }
+      setPiTags(tags);
     } catch (err) {
       setError(err);
     } finally {
@@ -310,6 +318,7 @@ export function SectionsPage() {
 
   const handleDelete = async () => {
     if (!confirmDelete) return;
+    setDeleteError(null);
     setDeleting(true);
     try {
       await sectionsApi.remove(confirmDelete.id);
@@ -317,7 +326,7 @@ export function SectionsPage() {
       setConfirmDelete(null);
       await loadList();
     } catch (err) {
-      setError(err);
+      setDeleteError(err);
     } finally {
       setDeleting(false);
     }
@@ -425,12 +434,23 @@ export function SectionsPage() {
         title="Secoes"
         subtitle="Secoes vinculadas aos equipamentos"
         actions={
-          <Button variant="primary" className="btn-piad-primary" onClick={openCreate}>
-            <i className="bi bi-plus-lg me-1" /> Nova secao
-          </Button>
+          <div className="d-flex gap-2">
+            <Button variant="outline-primary" onClick={() => setShowSheet(true)}>
+              <i className="bi bi-table me-1" /> Modo planilha
+            </Button>
+            <Button variant="primary" className="btn-piad-primary" onClick={openCreate}>
+              <i className="bi bi-plus-lg me-1" /> Nova secao
+            </Button>
+          </div>
         }
       />
       <FeedbackAlert variant="success" message={successMessage} />
+      {showSheet && <SectionSheetModal equipmentFilter={equipmentFilter} onClose={() => setShowSheet(false)}
+        onSaved={count => {
+          setSuccessMessage(`${count} seção(ões) salva(s).`);
+          void loadList();
+        }} />}
+
 
       <div className="piad-filter-bar">
         <div className="flex-grow-1">
@@ -857,14 +877,18 @@ export function SectionsPage() {
         show={Boolean(confirmDelete)}
         title="Excluir secao"
         message={
-          <span>
+          <div>
+            <ErrorAlert error={deleteError} onClose={() => setDeleteError(null)} />
             Tem certeza que deseja excluir a secao <strong>{confirmDelete?.code}</strong>?
             Esta acao nao podera ser desfeita.
-          </span>
+          </div>
         }
         busy={deleting}
         onConfirm={handleDelete}
-        onCancel={() => setConfirmDelete(null)}
+        onCancel={() => {
+          setConfirmDelete(null);
+          setDeleteError(null);
+        }}
       />
     </div>
   );

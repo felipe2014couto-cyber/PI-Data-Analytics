@@ -79,7 +79,7 @@ def test_database_health_requires_admin_role(auth_client, db_session):
 
 def test_database_health_admin_success(auth_client, db_session):
     """Ensure 200 is returned for administrators."""
-    _create_user(db_session, username="admin_health", role="admin")
+    _create_user(db_session, username="admin_health", role="superadmin")
     _login(auth_client, "admin_health")
 
     res = auth_client.get("/api/database/health")
@@ -102,7 +102,7 @@ def test_database_health_admin_success(auth_client, db_session):
 
 def test_database_health_sanitization(auth_client, db_session):
     """Ensure sensitive credentials, tokens and host details are never leaked."""
-    _create_user(db_session, username="admin_sanitize", role="admin")
+    _create_user(db_session, username="admin_sanitize", role="superadmin")
     _login(auth_client, "admin_sanitize")
 
     res = auth_client.get("/api/database/health")

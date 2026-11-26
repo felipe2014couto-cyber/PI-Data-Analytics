@@ -62,6 +62,9 @@ class PiIngestionState(Base):
     last_error_message = Column(String, nullable=True)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
+BACKFILL_GAP_PREFIX = "Trechos pulados por erro no PI:"
+
+
 class PiBackfillJob(Base):
     __tablename__ = "pi_backfill_jobs"
 

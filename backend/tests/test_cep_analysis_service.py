@@ -454,9 +454,9 @@ async def test_cancellation_during_execution():
 
     # Create a provider that delays to allow cancellation
     class SlowProvider(FakePiDataProvider):
-        async def get_recorded_values_batch(self, web_ids, start_time, end_time, max_count=None):
+        async def get_recorded_values(self, web_id, start_time, end_time, max_count=None):
             await asyncio.sleep(1.0)  # Slow enough to be cancelled
-            return await super().get_recorded_values_batch(web_ids, start_time, end_time, max_count)
+            return await super().get_recorded_values(web_id, start_time, end_time, max_count)
 
     provider = SlowProvider(
         recorded={
@@ -810,3 +810,72 @@ async def test_as_of_boundary_seed_and_evaluation_coverage():
     assert var_series.points[1].lower_limit == 40.0
     assert var_series.points[1].upper_limit == 60.0
 
+
+
+@pytest.mark.asyncio
+async def test_progress_remains_observable_during_calculation(monkeypatch):
+    import threading
+    started = threading.Event()
+    release = threading.Event()
+    provider = FakePiDataProvider(recorded={
+        "W10": [make_value("2026-01-01T00:05:00Z", 50)],
+        "W11": [make_value("2026-01-01T00:05:00Z", 40)],
+        "W12": [make_value("2026-01-01T00:05:00Z", 60)],
+    })
+    service = CepAnalysisService(provider)
+    calculate = service._calculate_variable_compliance
+
+    def slow_calculation(*args, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("calculation was blocking status updates")
+        return calculate(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_calculate_variable_compliance", slow_calculation)
+    materialized = _make_materialized([_make_variable()], [
+        _make_tag(10, "reading", "W10"), _make_tag(11, "lower", "W11"), _make_tag(12, "upper", "W12"),
+    ])
+    store, registry = CepQueryStore(), QueryRegistry()
+    entry = await store.register("q-live-progress", materialized.request, total_variables=1, total_work_units=8)
+    task = asyncio.create_task(service.run_analysis(entry.query_id, materialized, store, registry))
+    await registry.register(entry.query_id, main_task=task)
+    entry.ready_event.set()
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait, 2), timeout=3)
+        observed = await asyncio.wait_for(store.get(entry.query_id), timeout=0.5)
+        assert observed.query_status == "running"
+        assert 0 < observed.progress_percent < 100
+        assert observed.completed_variables == 0
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
+    assert (await store.get(entry.query_id)).progress_percent == 100
+
+
+@pytest.mark.parametrize("state,operation,reference,numeric", [
+    (12, "gt", "10", True),
+    ("Linha EM OPERAÇÃO", "contains", "em operação", False),
+])
+def test_operating_condition_keeps_only_eligible_readings_and_preserves_invalid_limits(
+    state, operation, reference, numeric,
+):
+    variable = _make_variable()
+    variable.operating_tag_id = 13
+    variable.operating_operator = operation
+    variable.operating_value = reference
+    service = CepAnalysisService(FakePiDataProvider())
+    recorded = {
+        "10": [make_value(_ts(hour=hour).isoformat(), value)
+               for hour, value in [(1, 8), (2, 8), (3, 8), (4, -999), (5, 8)]],
+        "11": [make_value(_ts().isoformat(), -999), make_value(_ts(hour=3).isoformat(), 5)],
+        "12": [make_value(_ts().isoformat(), 10)],
+        "13": [make_value(_ts(hour=2).isoformat(), state),
+               make_value(_ts(hour=5).isoformat(), state, good=False)],
+    }
+    result, _, _ = service._calculate_variable_compliance(
+        variable, recorded, {}, start_time=_ts(), end_time=_ts(day=2),
+        operating_numeric=numeric,
+    )
+    assert result.total_points == 2
+    assert result.conformant == 1
+    assert result.no_data == 1

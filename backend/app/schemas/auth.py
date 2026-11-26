@@ -23,6 +23,12 @@ class UserPublic(BaseModel):
     id: str
     username: str
     role: UserRole
+    equipment_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def public_role(cls, value):
+        return UserRole.OPERATOR if value in (UserRole.USER, "user") else value
     is_active: bool
     created_at: datetime
     updated_at: datetime
@@ -40,7 +46,12 @@ class UserCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=5, max_length=128)
-    role: Literal["admin", "user"] = "user"
+    role: Literal["superadmin", "admin", "operator"] = "operator"
+    equipment_ids: list[int] = Field(default_factory=list, max_length=1000)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def legacy_role(cls, value): return "operator" if value == "user" else value
     is_active: bool = True
     _username = field_validator("username")(normalize_username)
 
@@ -48,7 +59,12 @@ class UserCreate(BaseModel):
 class UserUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str | None = Field(default=None, min_length=1, max_length=64)
-    role: Literal["admin", "user"] | None = None
+    role: Literal["superadmin", "admin", "operator"] | None = None
+    equipment_ids: list[int] | None = Field(default=None, max_length=1000)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def legacy_role(cls, value): return "operator" if value == "user" else value
     is_active: bool | None = None
     _username = field_validator("username")(lambda value: normalize_username(value) if value is not None else value)
 

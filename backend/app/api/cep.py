@@ -10,11 +10,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Query
 from fastapi.responses import JSONResponse
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db_session, get_query_registry_dep
@@ -29,6 +29,8 @@ from app.core.exceptions import (
 from app.database.session import SessionLocal
 from app.models.cep_variable import CepVariable
 from app.models.cep_variable_tag_dependency import CepVariableTagDependency
+from app.models.equipment import Equipment
+from app.models.section import Section
 from app.models.pi_tag import PiTag
 from app.schemas.cep_analysis import (
     CepAnalysisAccepted,
@@ -41,6 +43,7 @@ from app.schemas.cep_analysis import (
     MaterializedTag,
     MaterializedVariable,
     CepVariableSeries,
+    CepCursorPoint,
 )
 from app.schemas.common import ErrorResponse
 from app.services.cep_analysis_service import CepAnalysisService
@@ -52,6 +55,7 @@ from app.services.cep_query_store import (
 from app.services.query_registry import QueryRegistry
 from app.services.coverage_service import CoverageService
 from app.services.timescale_cep_provider import TimescaleCepProvider
+from app.services.cep_cursor_service import cursor_um_state
 
 logger = logging.getLogger("pi_analytics_data.api.cep")
 
@@ -59,13 +63,29 @@ router = APIRouter(prefix="/cep", tags=["cep"])
 
 
 async def _get_valid_entry(query_id: str, store: CepQueryStore, registry: QueryRegistry):
-    timed_out_entry = await store.apply_timeout(query_id)
-    if timed_out_entry is not None:
-        await registry.cancel(query_id)
     entry = await store.get_or_remove_expired(query_id)
     if entry is None:
         raise NotFoundError("Análise não encontrada ou expirada.")
+    if entry.query_status in ("pending", "running"):
+        timed_out_entry = await store.apply_timeout(query_id)
+        if timed_out_entry is not None:
+            await registry.cancel(query_id)
+            return timed_out_entry
     return entry
+
+
+def _analysis_phase(entry) -> str:
+    tags = max(0, entry.total_work_units - 2 * entry.total_variables - 3 - int(bool(entry.request and entry.request.include_recorded)))
+    units = entry.completed_work_units
+    if units < 1:
+        return "preparing"
+    if units <= 1 + tags:
+        return "loading"
+    if entry.completed_variables < entry.total_variables:
+        return "calculating"
+    if units < entry.total_work_units - 1:
+        return "building_series"
+    return "saving"
 
 
 def _validate_timezone(dt: datetime, field_name: str) -> None:
@@ -108,12 +128,46 @@ def _load_and_materialize(
 
     cep_variables = query.all()
 
+    if not cep_variables and request.use_registered_tag_limits and request.equipment_id is not None and request.variable_ids is None:
+        # Dashboard indicators can use the limits registered on the measurement tag
+        # when the equipment has no explicit CEP configuration for the selection.
+        registered_tags = select(PiTag).where(
+            PiTag.equipment_id == request.equipment_id,
+            PiTag.active.is_(True),
+            PiTag.data_type == "NUMERIC",
+            PiTag.section_id.is_not(None),
+            PiTag.id.not_in(select(CepVariable.reading_tag_id)),
+            (
+                (func.trim(PiTag.lower_limit_tag) != "") | PiTag.lower_limit_tag_id.is_not(None)
+            ),
+            (
+                (func.trim(PiTag.upper_limit_tag) != "") | PiTag.upper_limit_tag_id.is_not(None)
+            ),
+        )
+        if request.section_id is not None:
+            registered_tags = registered_tags.where(PiTag.section_id == request.section_id)
+        cep_variables = [
+            CepVariable(
+                id=-tag.id, code=tag.pi_tag_name, name=tag.display_name,
+                equipment_id=tag.equipment_id, section_id=tag.section_id,
+                variable_type_id=tag.variable_type_id, reading_tag=tag,
+            )
+            for tag in db.scalars(registered_tags.order_by(PiTag.id))
+        ]
+
     if not cep_variables:
         raise ValidationError(
             "Nenhuma configuração CEP ativa encontrada para os filtros informados.",
         )
 
-    if len(cep_variables) > settings.pi_cep_max_variables:
+    equipment_summary = (
+        request.use_registered_tag_limits
+        and request.equipment_id is not None
+        and request.section_id is None
+        and request.variable_ids is None
+        and not request.include_recorded
+    )
+    if not equipment_summary and len(cep_variables) > settings.pi_cep_max_variables:
         raise ValidationError(
             f"A seleção excede o limite de {settings.pi_cep_max_variables} variáveis.",
             details={"selected": len(cep_variables), "limit": settings.pi_cep_max_variables},
@@ -184,6 +238,29 @@ def _load_and_materialize(
 
         lower_limit_tag_id, lower_name = resolve_limit_info("lower")
         upper_limit_tag_id, upper_name = resolve_limit_info("upper")
+        equipment = cv.equipment if cv.id > 0 else db.get(Equipment, cv.equipment_id)
+        operating_tag = db.get(PiTag, equipment.cep_operating_tag_id) if equipment and equipment.cep_operating_tag_id else None
+        if equipment and equipment.cep_operating_tag_id and (
+            operating_tag is None or not operating_tag.active
+            or operating_tag.equipment_id != cv.equipment_id
+        ):
+            raise ValidationError(f"A tag de funcionamento do equipamento '{equipment.name}' está indisponível.")
+        operating_tag_id = operating_tag.id if operating_tag else None
+        operating_operator = equipment.cep_operating_operator if operating_tag_id else None
+        operating_value = equipment.cep_operating_value if operating_tag_id else None
+
+        um_tag = None
+        section = db.get(Section, cv.section_id) if equipment_summary else None
+        if section and section.active and section.um_tag_id:
+            candidate = db.get(PiTag, section.um_tag_id)
+            if (candidate and candidate.active and candidate.equipment_id == cv.equipment_id
+                    and candidate.section_id in (None, cv.section_id)):
+                um_tag = candidate
+                register_tag(MaterializedTag(
+                    id=candidate.id, pi_tag_name=candidate.pi_tag_name,
+                    pi_server=candidate.pi_server, pi_web_id=candidate.pi_web_id,
+                    data_type=candidate.data_type.value,
+                ), cv.id)
 
         variables.append(MaterializedVariable(
             id=cv.id, code=cv.code, name=cv.name,
@@ -193,6 +270,16 @@ def _load_and_materialize(
             lower_limit_tag_id=lower_limit_tag_id,
             upper_limit_tag_id=upper_limit_tag_id,
             target_tag_id=cv.target_tag_id,
+            operating_tag_id=operating_tag_id,
+            operating_operator=operating_operator,
+            operating_value=operating_value,
+            um_tag_id=um_tag.id if um_tag else None,
+            um_exclusions=tuple(
+                fragment.strip().casefold()
+                for fragment in (equipment.cep_um_exclusions or "").split(",")
+                if fragment.strip()
+            ) if equipment and um_tag else (),
+            production_reference=bool(section and section.code.upper() == "FORNO"),
         ))
 
         register_tag(MaterializedTag(
@@ -200,7 +287,17 @@ def _load_and_materialize(
             pi_tag_name=reading_tag.pi_tag_name,
             pi_server=reading_tag.pi_server,
             pi_web_id=reading_tag.pi_web_id,
+            data_type=reading_tag.data_type.value,
         ), cv.id)
+
+        if operating_tag_id is not None:
+            register_tag(MaterializedTag(
+                id=operating_tag_id,
+                pi_tag_name=operating_tag.pi_tag_name,
+                pi_server=operating_tag.pi_server,
+                pi_web_id=operating_tag.pi_web_id,
+                data_type=operating_tag.data_type.value,
+            ), cv.id)
 
         for limit_id, name in ((lower_limit_tag_id, lower_name), (upper_limit_tag_id, upper_name)):
             if limit_id is not None:
@@ -210,6 +307,7 @@ def _load_and_materialize(
                     pi_tag_name=db_tag.pi_tag_name if db_tag else name,
                     pi_server=db_tag.pi_server if db_tag else reading_tag.pi_server,
                     pi_web_id=db_tag.pi_web_id if db_tag else None,
+                    data_type=db_tag.data_type.value if db_tag else reading_tag.data_type.value,
                 ), cv.id)
 
         if cv.target_tag is not None:
@@ -218,6 +316,7 @@ def _load_and_materialize(
                 pi_tag_name=cv.target_tag.pi_tag_name,
                 pi_server=cv.target_tag.pi_server,
                 pi_web_id=cv.target_tag.pi_web_id,
+                data_type=cv.target_tag.data_type.value,
             ), cv.id)
 
     return MaterializedAnalysisData(
@@ -232,7 +331,15 @@ def _validate_historical_coverage(db: Session, materialized: MaterializedAnalysi
     """Reject CEP requests whose required Timescale ranges are incomplete."""
     # CEP requires only complete RECORDED query coverage.
     affected: list[dict] = []
+    optional_um_ids = {var.um_tag_id for var in materialized.variables}
+    for var in materialized.variables:
+        optional_um_ids.difference_update((
+            var.reading_tag_id, var.lower_limit_tag_id, var.upper_limit_tag_id,
+            var.target_tag_id, var.operating_tag_id,
+        ))
     for item in materialized.unique_tags:
+        if item.id in optional_um_ids:
+            continue
         row = db.execute(
             text("SELECT id FROM pi_tags WHERE pi_server = :server AND pi_tag_name = :name"),
             {"server": item.pi_server, "name": item.pi_tag_name},
@@ -294,23 +401,48 @@ async def create_analysis(
     payload.end_time = end_utc
 
     # 4. Load and materialize CepVariable (semantic — 422)
-    materialized = _load_and_materialize(db, payload)
-    _validate_historical_coverage(db, materialized)
+    def prepare():
+        materialized = _load_and_materialize(db, payload)
+        try:
+            _validate_historical_coverage(db, materialized)
+        except HistoricalDataNotLoadedError as exc:
+            if not payload.align_recent_coverage:
+                raise
+            tags = exc.details["affected_tags"]
+            intervals = [interval for tag in tags for interval in tag["intervals"]]
+            # Only shift a rolling period for a short unconfirmed tail. Internal
+            # gaps still require recovery and absolute requests keep exact dates.
+            if not intervals or any(not tag["intervals"] for tag in tags) or any(
+                datetime.fromisoformat(interval["end"]) != end_utc for interval in intervals
+            ):
+                raise
+            covered_end = min(datetime.fromisoformat(interval["start"]) for interval in intervals)
+            if end_utc - covered_end > timedelta(minutes=15):
+                raise
+            payload.end_time = covered_end
+            payload.start_time = covered_end - (end_utc - start_utc)
+            _validate_historical_coverage(db, materialized)
+        provider = TimescaleCepProvider(db, materialized.unique_tags, SessionLocal)
+        return materialized, provider
+
+    materialized, provider = await asyncio.to_thread(prepare)
 
     # 5. Generate query_id
     query_id = str(uuid.uuid4())
 
     # 6. Register in store (timeout starts here)
-    total_work_units = len(materialized.variables) + 3 + (1 if payload.include_recorded else 0)
+    total_work_units = len(materialized.unique_tags) + 2 * len(materialized.variables) + 3 + int(payload.include_recorded)
     entry = await store.register(
         query_id,
         payload,
         total_variables=len(materialized.variables),
         total_work_units=total_work_units,
+        owner_user_id=request.state.user.id,
+        equipment_ids=sorted({variable.equipment_id for variable in materialized.variables}),
     )
 
     # 7. Create async task (blocked by ready_event)
-    service = CepAnalysisService(provider=TimescaleCepProvider(db, materialized.unique_tags, SessionLocal))
+    service = CepAnalysisService(provider=provider)
     task = asyncio.create_task(
         service.run_analysis(query_id, materialized, store, registry)
     )
@@ -363,6 +495,7 @@ async def get_analysis(
         pending = CepQueryPending(
             query_id=query_id,
             query_status="pending",
+            phase="preparing",
             progress_percent=entry.progress_percent,
             completed_variables=entry.completed_variables,
             total_variables=entry.total_variables,
@@ -373,6 +506,7 @@ async def get_analysis(
         running = CepQueryRunning(
             query_id=query_id,
             query_status="running",
+            phase=_analysis_phase(entry),
             started_at=entry.started_at or datetime.now(UTC),
             progress_percent=entry.progress_percent,
             completed_variables=entry.completed_variables,
@@ -412,15 +546,55 @@ async def get_analysis(
 async def get_variable_series(
     query_id: str,
     variable_id: int,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    target_points: int | None = Query(default=None, ge=100, le=10000),
     store: CepQueryStore = Depends(get_cep_query_store),
     registry: QueryRegistry = Depends(get_query_registry_dep),
 ) -> CepVariableSeries:
     """Return the RECORDED series retained for one completed execution."""
-    entry = await _get_valid_entry(query_id, store, registry)
-    series = entry.variable_series.get(variable_id)
-    if series is None:
-        raise NotFoundError("Variável não encontrada nesta análise.")
-    return series
+    loaded = await store.get_variable_series(query_id, variable_id)
+    if loaded is None:
+        raise NotFoundError("Série não encontrada ou análise expirada.")
+    request, series = loaded
+    if target_points is None:
+        return series
+    period_start = request.start_time
+    period_end = request.end_time
+    start = start_time if start_time is not None else period_start
+    end = end_time if end_time is not None else period_end
+    _validate_timezone(start, "start_time")
+    _validate_timezone(end, "end_time")
+    if start >= end or start < period_start or end > period_end:
+        raise TimeRangeInvalidError("O zoom deve estar dentro do período da análise.")
+    return store.plot_cache.build(series, start, end, target_points)
+
+
+@router.get("/analyze/{query_id}/variables/{variable_id}/cursor", response_model=CepCursorPoint)
+async def get_variable_cursor(
+    query_id: str,
+    variable_id: int,
+    timestamp: datetime,
+    db: Session = Depends(get_db_session),
+    store: CepQueryStore = Depends(get_cep_query_store),
+    at_or_before: bool = False,
+) -> CepCursorPoint:
+    _validate_timezone(timestamp, "timestamp")
+    loaded = await store.get_variable_series(query_id, variable_id)
+    if loaded is None:
+        raise NotFoundError("Série não encontrada ou análise expirada.")
+    request, series = loaded
+    if not request.start_time <= timestamp < request.end_time:
+        raise TimeRangeInvalidError("O marcador deve estar dentro do período da análise.")
+    lookup = store.plot_cache.at_or_before if at_or_before else store.plot_cache.nearest
+    point = lookup(series, timestamp)
+    if point is None and at_or_before:
+        um = await asyncio.to_thread(cursor_um_state, db, variable_id, timestamp)
+        return CepCursorPoint(timestamp=timestamp, requested_timestamp=timestamp, **um)
+    if point is None:
+        raise NotFoundError("Não há leituras RECORDED nesta variável.")
+    um = await asyncio.to_thread(cursor_um_state, db, variable_id, timestamp if at_or_before else point.timestamp)
+    return CepCursorPoint(**point.model_dump(), requested_timestamp=timestamp, **um)
 
 
 @router.post(

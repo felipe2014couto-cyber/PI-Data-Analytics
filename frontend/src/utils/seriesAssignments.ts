@@ -16,9 +16,7 @@ export function assignmentIdentity(value: { tagId: number; seriesInstanceId?: st
 }
 
 export interface AssignmentValidation {
-  axisErrors: string[];
   scatterErrors: string[];
-  validAxes: boolean;
   validScatter: boolean;
 }
 
@@ -139,17 +137,6 @@ export function validateAssignments(
   assignments: SeriesAssignment[], tags: AssignmentTag[], requireScatter: boolean,
 ): AssignmentValidation {
   const tagsById = new Map(tags.map((tag) => [assignmentIdentity(tag), tag]));
-  const axisErrors: string[] = [];
-  for (const axis of ["primary", "secondary"] as const) {
-    const axisTags = assignments
-      .filter((assignment) => assignment.lineAxis === axis)
-      .map((assignment) => tagsById.get(assignmentIdentity(assignment)))
-      .filter((tag): tag is AssignmentTag => Boolean(tag?.numeric));
-    const units = new Set(axisTags.map((tag) => unitKey(tag.unit)));
-    if (units.size > 1) {
-      axisErrors.push(`O eixo Y ${axis === "primary" ? "principal" : "secundário"} possui unidades incompatíveis.`);
-    }
-  }
   const scatterErrors: string[] = [];
   const x = assignments.find((assignment) => assignment.scatterRole === "x");
   const y = assignments.find((assignment) => assignment.scatterRole === "y");
@@ -162,9 +149,7 @@ export function validateAssignments(
     }
   }
   return {
-    axisErrors,
     scatterErrors,
-    validAxes: axisErrors.length === 0,
     validScatter: scatterErrors.length === 0,
   };
 }

@@ -7,6 +7,7 @@ import type {
   VisualizationType,
   SeriesAssignment,
   ProductionUnitAggregation,
+  ScaleMode,
 } from "../types";
 import { isNumericValue } from "./values";
 import { assignmentIdentity, resolveSeriesOrder } from "./seriesAssignments";
@@ -482,17 +483,51 @@ export function getOriginalSeries(series: TimeSeriesSeries | undefined): TimeSer
 export function applyLineAssignments(
   chart: ChartBuildResult | null,
   assignments: SeriesAssignment[],
+  scaleMode?: ScaleMode,
 ): ChartBuildResult | null {
   if (!chart) return null;
   const assignmentById = new Map(assignments.map((assignment) => [assignmentIdentity(assignment), assignment]));
-  const series = resolveSeriesOrder(chart.series, assignments, (entry) => entry.tagId, (entry) => entry.seriesInstanceId ?? undefined).map((entry) => ({
+  const ordered = resolveSeriesOrder(chart.series, assignments, (entry) => entry.tagId, (entry) => entry.seriesInstanceId ?? undefined);
+
+  if (scaleMode === "separate") {
+    const series = ordered.map((entry, idx) => ({
+      ...entry,
+      yAxisIndex: idx,
+    }));
+    const labels = series.map((s) => s.unit?.trim() || "Sem unidade");
+    return {
+      ...chart,
+      series,
+      units: labels,
+      yAxisLabels: labels,
+    };
+  }
+
+  if (scaleMode === "common") {
+    const series = ordered.map((entry) => ({
+      ...entry,
+      yAxisIndex: 0 as const,
+    }));
+    const distinctUnits = Array.from(new Set(series.map((s) => s.unit?.trim() || "Sem unidade")));
+    const unitLabel = distinctUnits.length === 1 ? distinctUnits[0] : distinctUnits.join(" / ");
+    return {
+      ...chart,
+      series,
+      units: [unitLabel],
+      yAxisLabels: [unitLabel],
+    };
+  }
+
+  // scaleMode === "secondary", or common with secondary assignments, or undefined
+  const series = ordered.map((entry) => ({
     ...entry,
     yAxisIndex: assignmentById.get(entry.seriesInstanceId ?? `tag:${entry.tagId}`)?.lineAxis === "secondary" ? 1 as const : 0 as const,
   }));
   const axisLabel = (index: 0 | 1): string => {
-    const entry = series.find((candidate) => candidate.yAxisIndex === index);
-    if (!entry) return index === 0 ? "Eixo Y principal" : "Eixo Y secundário";
-    return entry.unit?.trim() || "Sem unidade";
+    const units = new Set(series
+      .filter((entry) => entry.yAxisIndex === index)
+      .map((entry) => entry.unit?.trim() || "Sem unidade"));
+    return Array.from(units).join(" / ") || (index === 0 ? "Eixo Y principal" : "Eixo Y secundário");
   };
   const hasSecondary = series.some((entry) => entry.yAxisIndex === 1);
   return {

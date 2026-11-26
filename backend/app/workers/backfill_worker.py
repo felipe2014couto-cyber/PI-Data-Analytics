@@ -21,19 +21,22 @@ import random
 import socket
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from time import perf_counter
 from typing import Any, Iterable
 from uuid import uuid4
 
-from sqlalchemy import and_, or_, select, text, update
+from sqlalchemy import DateTime, and_, any_, bindparam, case, delete, func, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.core.config import settings
 from app.database.session import SessionLocal
 from app.integrations.pi.errors import PiIntegrationError
+from app.services.pi_service import PiService
 from app.integrations.pi.manager import get_pi_data_provider
 from app.models.pi_tag import PiTag
-from app.models.postgres import PiBackfillJob, PiSample
+from app.models.postgres import BACKFILL_GAP_PREFIX, PiBackfillJob, PiSample
 from app.services.coverage_service import CoverageService
 from app.services.cep_limit_history import needs_limit_seed, retain_boundary_seed
 
@@ -43,6 +46,37 @@ ROUND_NAMES = tuple(item[0] for item in BACKFILL_ROUNDS)
 TRANSIENT_PI_CODES = frozenset({"PI_RATE_LIMITED", "PI_UNAVAILABLE", "PI_TIMEOUT"})
 LOCK_KEY = 2147483002
 LEASE_OWNER = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:12]}"
+# Per-tag hints are rebuilt from successful reads after a restart.
+_recorded_window_hints: dict[int, tuple[timedelta, int]] = {}
+
+
+def _recorded_window_limits() -> tuple[timedelta, timedelta]:
+    ceiling = timedelta(hours=settings.backfill_recorded_max_window_hours)
+    initial = timedelta(hours=settings.backfill_recorded_window_hours)
+    return min(initial, ceiling), ceiling
+
+
+def _learn_recorded_window(tag_id: int, duration: timedelta, raw_count: int, max_count: int) -> None:
+    minimum = timedelta(minutes=15)
+    initial, ceiling = _recorded_window_limits()
+    if duration < minimum:
+        return
+
+    current, sparse_streak = _recorded_window_hints.get(tag_id, (duration, 0))
+    if raw_count >= max_count * 0.5:
+        # Dense windows give a useful estimate even when produced by a split.
+        estimate = duration * (0.8 * max_count / raw_count)
+        _recorded_window_hints[tag_id] = (min(ceiling, max(minimum, estimate)), 0)
+    elif raw_count <= max_count * 0.1 and duration >= current * 0.95:
+        # A short empty tail or one idle spell cannot widen a dense tag's window.
+        sparse_streak += 1
+        if sparse_streak >= 3:
+            growth = 2 if current >= initial else 1.25
+            _recorded_window_hints[tag_id] = (min(ceiling, current * growth), 0)
+        else:
+            _recorded_window_hints[tag_id] = (current, sparse_streak)
+    else:
+        _recorded_window_hints[tag_id] = (current, 0)
 
 
 def _now() -> datetime:
@@ -104,12 +138,12 @@ def _recover_expired_leases() -> list[int]:
             return []
         db.execute(update(PiBackfillJob).where(PiBackfillJob.id.in_(ids)).values(
             status="PENDING",
-            stage="RETRY_WAIT",
+            stage=case((PiBackfillJob.stage.in_(("PRIORITY", "RUN_NOW", "FOCUS")), PiBackfillJob.stage), else_="RETRY_WAIT"),
             lease_owner=None,
             lease_expires_at=None,
             heartbeat_at=None,
             next_attempt_at=now,
-            error_message="Lease expirado; job liberado para retomada.",
+            error_message=case((_GAP_EXISTS, PiBackfillJob.error_message), else_="Lease expirado; job liberado para retomada."),
             updated_at=now,
         ))
         db.commit()
@@ -145,12 +179,12 @@ def _recover_legacy_running_jobs() -> list[int]:
             return []
         db.execute(update(PiBackfillJob).where(PiBackfillJob.id.in_(ids)).values(
             status="PENDING",
-            stage="RETRY_WAIT",
+            stage=case((PiBackfillJob.stage.in_(("PRIORITY", "RUN_NOW", "FOCUS")), PiBackfillJob.stage), else_="RETRY_WAIT"),
             lease_owner=None,
             lease_expires_at=None,
             heartbeat_at=None,
             next_attempt_at=now,
-            error_message="Job legado RUNNING sem lease; adotado apos verificacao de obsolescencia.",
+            error_message=case((_GAP_EXISTS, PiBackfillJob.error_message), else_="Job legado RUNNING sem lease; adotado apos verificacao de obsolescencia."),
             updated_at=now,
         ))
         db.commit()
@@ -176,7 +210,7 @@ def _claim_job(job_id: int, *, allow_legacy_running: bool = False) -> bool:
             eligible,
         ).values(
             status="RUNNING",
-            stage="RUNNING",
+            stage=case((PiBackfillJob.stage.in_(("PRIORITY", "RUN_NOW", "FOCUS")), PiBackfillJob.stage), else_="RUNNING"),
             attempts=PiBackfillJob.attempts + 1,
             lease_owner=LEASE_OWNER,
             lease_expires_at=now + timedelta(seconds=settings.backfill_lease_seconds),
@@ -216,17 +250,19 @@ async def _heartbeat_job(job_id: int, stop: asyncio.Event) -> None:
 def _defer_job(job_id: int, code: str, message: str, retry_after: Any = None) -> None:
     now = _now()
     with SessionLocal() as db:
-        job = db.get(PiBackfillJob, job_id)
+        job = db.get(PiBackfillJob, job_id, with_for_update=True)
         if job is None or job.lease_owner != LEASE_OWNER:
             return
         new_failures = (job.consecutive_failures or 0) + 1
         delay = _retry_delay(new_failures, retry_after)
         job.consecutive_failures = new_failures
         job.status = "PENDING"
-        job.stage = "RETRY_WAIT"
+        if job.stage not in ("PRIORITY", "RUN_NOW", "FOCUS"):
+            job.stage = "RETRY_WAIT"
         job.next_attempt_at = now + timedelta(seconds=delay)
         job.last_error_at = now
-        job.error_message = f"{code}: {message}"[:2000]
+        if not (job.error_message or "").startswith(BACKFILL_GAP_PREFIX):
+            job.error_message = f"{code}: {message}"[:2000]
         job.lease_owner = None
         job.lease_expires_at = None
         job.heartbeat_at = None
@@ -239,12 +275,13 @@ def _defer_job(job_id: int, code: str, message: str, retry_after: Any = None) ->
 
 def _fail_job(job_id: int, message: str) -> None:
     with SessionLocal() as db:
-        job = db.get(PiBackfillJob, job_id)
+        job = db.get(PiBackfillJob, job_id, with_for_update=True)
         if job is None or job.lease_owner != LEASE_OWNER:
             return
         job.stage = "FAILED"
         job.status = "FAILED"
-        job.error_message = message[:2000]
+        if not (job.error_message or "").startswith(BACKFILL_GAP_PREFIX):
+            job.error_message = message[:2000]
         job.last_error_at = _now()
         job.lease_owner = None
         job.lease_expires_at = None
@@ -254,11 +291,12 @@ def _fail_job(job_id: int, message: str) -> None:
 
 def _release_for_split(job_id: int) -> None:
     with SessionLocal() as db:
-        job = db.get(PiBackfillJob, job_id)
+        job = db.get(PiBackfillJob, job_id, with_for_update=True)
         if job is None or job.lease_owner != LEASE_OWNER:
             return
         job.status = "PENDING"
-        job.stage = "PENDING"
+        if job.stage not in ("PRIORITY", "RUN_NOW", "FOCUS"):
+            job.stage = "PENDING"
         job.lease_owner = None
         job.lease_expires_at = None
         job.heartbeat_at = None
@@ -293,6 +331,76 @@ async def _fetch_recorded_direct(
         if start <= point.timestamp.astimezone(timezone.utc) < end
     ]
     return (retain_boundary_seed(raw_points, start, end) if include_seed else filtered), raw_count
+
+
+_GAP_EXISTS = PiBackfillJob.error_message.startswith(BACKFILL_GAP_PREFIX)
+
+
+def _skip_archive_error(job, start: datetime, end: datetime) -> None:
+    previous = job.error_message if (job.error_message or "").startswith(BACKFILL_GAP_PREFIX) else BACKFILL_GAP_PREFIX
+    job.error_message = f"{previous}\n{start.isoformat()} até {end.isoformat()}"
+    job.next_start = end
+    job.checkpoint_start = end
+    job.status = "PARTIAL" if end >= _as_utc(job.target_end) else "PENDING"
+    job.stage = "FOCUS" if job.status == "PENDING" and job.stage == "FOCUS" else "PRIORITY" if job.status == "PENDING" and job.stage in ("RUN_NOW", "PRIORITY") else "READY"
+    job.lease_owner = None
+    job.lease_expires_at = None
+    job.heartbeat_at = None
+    job.updated_at = _now()
+
+
+_SAMPLE_FIELDS = (
+    "value_type", "value_double", "value_boolean", "value_text",
+    "good", "questionable", "substituted",
+)
+
+
+def _upsert_backfill_samples(db, tag_id: int, mode: str, points: list[Any]) -> None:
+    records = [_record(tag_id, point, mode) for point in points if point.value is not None]
+    if not records:
+        return
+
+    table = PiSample.__table__
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        # Typed arrays keep the SQL and its bind count fixed even for dense windows.
+        fields = ("ts", *_SAMPLE_FIELDS)
+        arrays = [
+            bindparam(field, [record[field] for record in records], type_=ARRAY(table.c[field].type))
+            for field in fields
+        ]
+        rows = func.unnest(*arrays).table_valued(*fields).render_derived(name="archive_events")
+        source = select(literal(tag_id), literal(mode), *(rows.c[field] for field in fields))
+        statements = (pg_insert(table).from_select(("tag_id", "source_mode", *fields), source),)
+    else:
+        statements = (
+            sqlite_insert(table).values(records[offset:offset + 500])
+            for offset in range(0, len(records), 500)
+        )
+    for stmt in statements:
+        db.execute(stmt.on_conflict_do_update(
+            index_elements=["tag_id", "ts", "source_mode"],
+            set_={field: stmt.excluded[field] for field in _SAMPLE_FIELDS},
+            where=or_(*(table.c[field].is_distinct_from(stmt.excluded[field]) for field in _SAMPLE_FIELDS)),
+        ))
+
+
+def _delete_missing_samples(db, tag_id: int, start: datetime, end: datetime, timestamps: list[datetime]) -> None:
+    conditions = [
+        PiSample.tag_id == tag_id,
+        PiSample.source_mode == "RECORDED",
+        PiSample.ts >= start,
+        PiSample.ts < end,
+    ]
+    if timestamps:
+        if db.get_bind().dialect.name == "postgresql":
+            archived = bindparam("archived", timestamps, type_=ARRAY(DateTime(timezone=True)))
+            conditions.append(~(PiSample.ts == any_(archived)))
+        else:
+            conditions.append(PiSample.ts.not_in(timestamps))
+    # Avoid a DELETE on compressed history when the archive still has every event.
+    missing = select(PiSample.ts).where(*conditions).limit(1)
+    if db.execute(missing).first() is not None:
+        db.execute(delete(PiSample).where(*conditions).execution_options(synchronize_session=False))
 
 
 async def backfill_tag_interval(
@@ -368,8 +476,7 @@ async def backfill_tag_interval(
                 include_seed = needs_limit_seed(db, tag)
                 tag_web_id = tag.pi_web_id
                 if not tag_web_id:
-                    _fail_job(job_id, "Tag sem pi_web_id.")
-                    return False
+                    tag_path = PiService._path_for(tag)
             # Session is now closed.
 
             # Phase B: HTTP call with NO open session.
@@ -378,13 +485,56 @@ async def backfill_tag_interval(
                 _defer_job(job_id, "PI_NOT_CONFIGURED", "Provider indisponivel")
                 return False
 
+            if not tag_web_id:
+                try:
+                    point = await provider.resolve_point(tag_path)
+                except PiIntegrationError as exc:
+                    if exc.code in TRANSIENT_PI_CODES:
+                        retry_after = exc.details.get("retry_after") if isinstance(exc.details, dict) else None
+                        _defer_job(job_id, exc.code, exc.safe_message, retry_after)
+                    else:
+                        _fail_job(job_id, f"{exc.code}: {exc.safe_message}")
+                    return False
+                tag_web_id = point.web_id
+                with SessionLocal() as db:
+                    current_tag = db.get(PiTag, tag_id)
+                    if current_tag is None or not current_tag.active or PiService._path_for(current_tag) != tag_path:
+                        _fail_job(job_id, "A tag foi alterada ou desativada durante a recarga.")
+                        return False
+                    if not current_tag.pi_web_id:
+                        current_tag.pi_web_id = tag_web_id
+                        db.commit()
+
+            fetch_started = perf_counter()
             try:
                 points, raw_count = await _fetch_recorded_direct(
                     provider, tag_web_id, start, end, max_count=max_count, include_seed=include_seed,
                 )
             except PiIntegrationError as exc:
-                if exc.code == "PI_TIMEOUT" and end - start > minimum_window:
+                paginated = isinstance(exc.details, dict) and exc.details.get("has_next_page") is True
+                if (exc.code == "PI_TIMEOUT" or paginated) and end - start > minimum_window:
                     split_window = (start, start + (end - start) / 2)
+                elif (
+                    round_name == "ADMIN"
+                    and exc.code == "PI_INVALID_RESPONSE"
+                    and isinstance(exc.details, dict)
+                    and exc.details.get("null_value_error") is True
+                ):
+                    with SessionLocal() as db:
+                        job = db.get(PiBackfillJob, job_id, with_for_update=True)
+                        if (
+                            job is None or job.status != "RUNNING" or job.lease_owner != LEASE_OWNER
+                            or job.lease_expires_at is None or _as_utc(job.lease_expires_at) < _now()
+                            or _job_cursor(job) != start
+                        ):
+                            return False
+                        _skip_archive_error(job, start, end)
+                        db.commit()
+                        if job.status == "PARTIAL":
+                            from app.services.cagg_refresh_service import enqueue_cagg_refresh
+                            enqueue_cagg_refresh(job_id, tag_id, _as_utc(job.target_start), end)
+                    logger.warning("backfill_window_skipped job_id=%s start=%s end=%s", job_id, start, end)
+                    return True
                 elif exc.code in TRANSIENT_PI_CODES:
                     retry_after = exc.details.get("retry_after") if isinstance(exc.details, dict) else None
                     _defer_job(job_id, exc.code, exc.safe_message, retry_after)
@@ -398,6 +548,8 @@ async def backfill_tag_interval(
                 logger.exception("backfill_window_failed job_id=%s", job_id)
                 return False
 
+            pi_ms = (perf_counter() - fetch_started) * 1000
+
             if split_window is None:
                 # Check saturation on RAW count (before semi-open filtering).
                 if max_count is not None and raw_count >= max_count:
@@ -408,6 +560,7 @@ async def backfill_tag_interval(
                         return False
 
             if split_window is None:
+                db_started = perf_counter()
                 # Phase C: short transaction: atomic conditional checkpoint validation, upsert + coverage.
                 points = list({point.timestamp.astimezone(timezone.utc): point for point in points}.values())
                 with SessionLocal() as db:
@@ -429,10 +582,10 @@ async def backfill_tag_interval(
                     ).values(
                         next_start=end,
                         checkpoint_start=end,
-                        stage="READY",
-                        status="COMPLETED" if is_final else "PENDING",
+                        stage="READY" if is_final else case((PiBackfillJob.stage == "FOCUS", "FOCUS"), (PiBackfillJob.stage.in_(("PRIORITY", "RUN_NOW")), "PRIORITY"), else_="READY"),
+                        status=case((_GAP_EXISTS, "PARTIAL"), else_="COMPLETED") if is_final else "PENDING",
                         consecutive_failures=0,
-                        error_message=None,
+                        error_message=case((_GAP_EXISTS, PiBackfillJob.error_message), else_=None),
                         last_error_at=None,
                         next_attempt_at=None,
                         lease_owner=None,
@@ -450,33 +603,31 @@ async def backfill_tag_interval(
                         return False
 
                     # 2. Only persist points and coverage if lease and checkpoint validation succeeded
-                    if points:
-                        insert_factory = pg_insert if db.bind is not None and db.bind.dialect.name == "postgresql" else sqlite_insert
-                        records = [_record(tag_id, point, mode) for point in points]
-                        for offset in range(0, len(records), 500):
-                            stmt = insert_factory(PiSample).values(records[offset:offset + 500])
-                            stmt = stmt.on_conflict_do_update(
-                                index_elements=["tag_id", "ts", "source_mode"],
-                                set_={column: getattr(stmt.excluded, column) for column in (
-                                    "value_type", "value_double", "value_boolean", "value_text",
-                                    "good", "questionable", "substituted", "source_mode",
-                                )},
-                            )
-                            db.execute(stmt)
+                    _upsert_backfill_samples(db, tag_id, mode, points)
+                    archived_timestamps = [
+                        point.timestamp.astimezone(timezone.utc)
+                        for point in points
+                        if start <= point.timestamp.astimezone(timezone.utc) < end
+                    ]
+                    if target_job.round_name is None and round_name == "ADMIN" and max_count is not None:
+                        _delete_missing_samples(db, tag_id, start, end, archived_timestamps)
                     CoverageService.record_coverage(
                         db, tag_id, start, end, mode, interval_seconds,
-                        status="COMPLETE" if points else "EMPTY_CONFIRMED",
+                        status="COMPLETE" if archived_timestamps else "EMPTY_CONFIRMED",
                         pi_web_id=tag_web_id,
                     )
                     db.commit()
+                    db_ms = (perf_counter() - db_started) * 1000
+                    if max_count is not None:
+                        _learn_recorded_window(tag_id, end - start, raw_count, max_count)
                     if is_final:
                         # Raw data is durable before a separate retryable task
                         # is created; no PI HTTP or refresh runs in this tx.
                         from app.services.cagg_refresh_service import enqueue_cagg_refresh
                         enqueue_cagg_refresh(job_id, tag_id, _as_utc(target_job.target_start), _as_utc(target_job.target_end))
                     logger.info(
-                        "backfill_window_completed job_id=%s tag_id=%s round=%s start=%s end=%s points=%d final=%s",
-                        job_id, tag_id, round_name, start, end, len(points), is_final,
+                        "backfill_window_completed job_id=%s tag_id=%s round=%s start=%s end=%s points=%d final=%s pi_ms=%.1f db_ms=%.1f",
+                        job_id, tag_id, round_name, start, end, len(points), is_final, pi_ms, db_ms,
                     )
                     return True
         except PiIntegrationError as exc:
@@ -504,6 +655,9 @@ async def backfill_tag_interval(
         return False
     _release_for_split(job_id)
     split_start, midpoint = split_window
+    smaller_window = max(timedelta(minutes=15), midpoint - split_start)
+    hint, _ = _recorded_window_hints.get(tag_id, (smaller_window, 0))
+    _recorded_window_hints[tag_id] = (min(hint, smaller_window), 0)
     logger.info("backfill_window_split job_id=%s tag_id=%s start=%s end=%s depth=%s", job_id, tag_id, start, end, _split_depth)
     left = await backfill_tag_interval(
         tag_id, split_start, midpoint, t0, round_name, semaphore,
@@ -522,7 +676,9 @@ async def backfill_tag_interval(
 def _window_for_job(job: PiBackfillJob) -> timedelta:
     if job.mode != "RECORDED":
         raise ValueError(f"Modo de backfill legado não suportado: {job.mode}")
-    return timedelta(hours=settings.backfill_recorded_window_hours)
+    initial, ceiling = _recorded_window_limits()
+    hint, _ = _recorded_window_hints.get(job.tag_id, (initial, 0))
+    return min(ceiling, hint)
 
 
 def _active_job_ids(*, rounds: bool) -> list[int]:
@@ -537,16 +693,16 @@ def _active_job_ids(*, rounds: bool) -> list[int]:
 
 async def _resume_job_by_id(job_id: int, semaphore: asyncio.Semaphore, *, explicit: bool = False) -> bool:
     with SessionLocal() as db:
-        job = db.get(PiBackfillJob, job_id)
+        job = db.get(PiBackfillJob, job_id, with_for_update=True)
         if job is None:
             logger.warning("backfill_resume_missing job_id=%s", job_id)
             return False
         if job.mode != "RECORDED" or job.interval_seconds is not None:
             logger.info("backfill_legacy_mode_ignored job_id=%s mode=%s interval_seconds=%s", job_id, job.mode, job.interval_seconds)
             return False
-        if job.status in ("COMPLETED", "FAILED", "CANCELLED"):
+        if job.status in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
             return True
-        if job.next_attempt_at is not None and _as_utc(job.next_attempt_at) > _now():
+        if job.status == "PAUSED" or (job.next_attempt_at is not None and _as_utc(job.next_attempt_at) > _now()):
             return False
         cursor = _job_cursor(job)
         target_end = _as_utc(job.target_end)
@@ -575,13 +731,15 @@ async def _resume_job_by_id(job_id: int, semaphore: asyncio.Semaphore, *, explic
     )
 
 
-async def _resume_job_to_completion(job_id: int, semaphore: asyncio.Semaphore, *, explicit: bool = False) -> bool:
+async def _resume_job_to_completion(job_id: int, semaphore: asyncio.Semaphore, *, explicit: bool = False, focused: bool = False) -> bool:
     """Process a single job continuously across its windows until it is COMPLETED, FAILED, or deferred."""
     advanced_any = False
     while True:
         with SessionLocal() as db:
             job = db.get(PiBackfillJob, job_id)
             if job is None or job.status not in ("PENDING", "RUNNING"):
+                return advanced_any
+            if focused and job.stage != "FOCUS":
                 return advanced_any
             if job.next_attempt_at is not None and _as_utc(job.next_attempt_at) > _now():
                 return advanced_any
@@ -591,7 +749,7 @@ async def _resume_job_to_completion(job_id: int, semaphore: asyncio.Semaphore, *
         advanced_any = True
         with SessionLocal() as db:
             job = db.get(PiBackfillJob, job_id)
-            if job is None or job.status in ("COMPLETED", "FAILED", "CANCELLED"):
+            if job is None or job.status in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
                 break
     return advanced_any
 
@@ -639,15 +797,78 @@ async def _resume_round_jobs() -> bool:
     return await _resume_jobs(ids)
 
 
+async def run_immediate_backfill_loop() -> None:
+    """Reserve one slot for starting manually requested recargas."""
+    semaphore = asyncio.Semaphore(1)
+    while True:
+        with SessionLocal() as db:
+            job_id = db.scalar(select(PiBackfillJob.id).where(
+                PiBackfillJob.round_name.is_(None),
+                PiBackfillJob.mode == "RECORDED",
+                PiBackfillJob.status == "PENDING",
+                PiBackfillJob.stage == "RUN_NOW",
+                or_(PiBackfillJob.next_attempt_at.is_(None), PiBackfillJob.next_attempt_at <= _now()),
+            ).order_by(PiBackfillJob.updated_at, PiBackfillJob.id).limit(1))
+        if job_id is not None and await _resume_job_by_id(job_id, semaphore):
+            continue
+        await asyncio.sleep(1)
+
+
 async def _run_admin_jobs() -> bool:
-    with SessionLocal() as db:
-        ids = list(db.scalars(select(PiBackfillJob.id).where(
-            PiBackfillJob.round_name.is_(None),
-            PiBackfillJob.mode == "RECORDED",
-            PiBackfillJob.status == "PENDING",
-            or_(PiBackfillJob.next_attempt_at.is_(None), PiBackfillJob.next_attempt_at <= _now()),
-        ).order_by(PiBackfillJob.id).limit(100)).all())
-    return await _resume_jobs(ids)
+    concurrency = max(1, min(settings.backfill_admin_concurrency, settings.pi_query_concurrency))
+    semaphore = asyncio.Semaphore(concurrency)
+    processed = False
+    active: dict[asyncio.Task[bool], int] = {}
+    focused_task: asyncio.Task[bool] | None = None
+    stalled: set[int] = set()
+    try:
+        while True:
+            free = concurrency - len(active)
+            if free:
+                excluded = stalled.union(active.values())
+                with SessionLocal() as db:
+                    eligible = select(PiBackfillJob.id).where(
+                        PiBackfillJob.round_name.is_(None),
+                        PiBackfillJob.mode == "RECORDED",
+                        PiBackfillJob.status == "PENDING",
+                        PiBackfillJob.id.not_in(excluded),
+                        or_(PiBackfillJob.next_attempt_at.is_(None), PiBackfillJob.next_attempt_at <= _now()),
+                    )
+                    focused_id = None
+                    if focused_task is None:
+                        focused_id = db.scalar(eligible.where(PiBackfillJob.stage == "FOCUS").order_by(
+                            PiBackfillJob.updated_at, PiBackfillJob.id,
+                        ).limit(1))
+                    if focused_id is not None:
+                        focused_task = asyncio.create_task(_resume_job_to_completion(focused_id, semaphore, focused=True))
+                        active[focused_task] = focused_id
+                        free -= 1
+                    ids = list(db.scalars(eligible.where(
+                        PiBackfillJob.stage.not_in(("RUN_NOW", "FOCUS")),
+                    ).order_by(
+                        (PiBackfillJob.stage == "PRIORITY").desc(),
+                        PiBackfillJob.updated_at, PiBackfillJob.id,
+                    ).limit(free)).all()) if free else []
+                for job_id in ids:
+                    task = asyncio.create_task(_resume_job_to_completion(job_id, semaphore))
+                    active[task] = job_id
+            if not active:
+                return processed
+            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                job_id = active.pop(task)
+                if task is focused_task:
+                    focused_task = None
+                if task.result():
+                    processed = True
+                else:
+                    # Retry eligibility is checked again on the next worker cycle.
+                    stalled.add(job_id)
+    finally:
+        for task in active:
+            task.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
 
 
 async def _run_round(tags: list[int], t0: datetime, round_name: str, days_from: int, days_to: int) -> None:
@@ -720,18 +941,6 @@ async def run_backfill_loop(
             if acquired:
                 _recover_expired_leases()
                 _recover_legacy_running_jobs()
-                # Durable refresh jobs are separate from raw persistence and
-                # are retried independently under the backfill leader.
-                try:
-                    from app.services.cagg_refresh_service import cagg_refresh_schema_available, process_one_cagg_refresh
-                    # Continuous aggregates are PostgreSQL/TimescaleDB-only.
-                    # Do not create default-executor work for SQLite runs;
-                    # asyncio cannot cancel a thread that is still opening a
-                    # connection during graceful shutdown.
-                    if engine.dialect.name == "postgresql" and await asyncio.to_thread(cagg_refresh_schema_available):
-                        await asyncio.to_thread(process_one_cagg_refresh)
-                except Exception:
-                    logger.exception("cagg_refresh_cycle_failed")
                 if job_ids:
                     await _resume_jobs(job_ids, explicit=True)
                 else:

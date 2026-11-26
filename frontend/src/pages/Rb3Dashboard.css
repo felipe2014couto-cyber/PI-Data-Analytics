@@ -1,0 +1,161 @@
+.rb3-dashboard:fullscreen {
+  background: #f3f6fb;
+  overflow: auto;
+  padding: 1rem;
+}
+
+.rb3-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  align-items: start;
+  gap: 0.85rem;
+}
+
+.rb3-widget {
+  min-width: 0;
+  border-radius: 0.65rem;
+  border: 1px solid #d9e3ef;
+  background: #fff;
+  overflow: hidden;
+}
+
+.rb3-widget-header {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.6rem 0.75rem;
+  background: #f4f8fd;
+}
+
+.rb3-widget-header h2 {
+  margin: 0;
+  flex: 1;
+  color: #173758;
+  font-size: 0.88rem;
+  font-weight: 650;
+}
+
+.rb3-drag { cursor: grab; font-size: 1.25rem; color: #2b659d; }
+.rb3-drag:active { cursor: grabbing; }
+.rb3-widget-body { padding: 0.7rem 0.75rem; }
+
+.rb3-kpi {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.65rem;
+  border-radius: 0.5rem;
+  background: #eef4fa;
+  color: #24445e;
+}
+
+.rb3-kpi strong { font-size: clamp(1.15rem, 2vw, 2rem); }
+.rb3-kpi span { font-size: 0.78rem; }
+.rb3-kpi--met { background: #e3f4e8; color: #155a32; }
+.rb3-kpi--missed { background: #fae8e9; color: #892632; }
+.rb3-ranking { overflow: auto; max-height: 19rem; }
+.rb3-ranking thead { position: sticky; top: 0; z-index: 1; background: #fff; }
+.rb3-ranking td:last-child { min-width: 7rem; }
+.rb3-ranking .progress { height: 0.45rem; }
+
+@media (max-width: 1050px) {
+  .rb3-widget { grid-column: span 6 !important; }
+}
+@media (max-width: 660px) {
+  .rb3-widget { grid-column: span 12 !important; }
+}
+
+.rb3-widget {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.rb3-widget-body { flex: 1; }
+.rb3-grid--editing button.rb3-resize-handle {
+  position: absolute;
+  z-index: 1;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  touch-action: none;
+  cursor: var(--rb3-resize-cursor);
+}
+.rb3-resize-handle--n, .rb3-resize-handle--s {
+  left: 18px;
+  right: 18px;
+  height: 12px;
+  --rb3-resize-cursor: ns-resize;
+}
+.rb3-resize-handle--e, .rb3-resize-handle--w {
+  top: 18px;
+  bottom: 18px;
+  width: 12px;
+  --rb3-resize-cursor: ew-resize;
+}
+.rb3-resize-handle--n, .rb3-resize-handle--ne, .rb3-resize-handle--nw { top: 0; }
+.rb3-resize-handle--s, .rb3-resize-handle--se, .rb3-resize-handle--sw { bottom: 0; }
+.rb3-resize-handle--e, .rb3-resize-handle--ne, .rb3-resize-handle--se { right: 0; }
+.rb3-resize-handle--w, .rb3-resize-handle--nw, .rb3-resize-handle--sw { left: 0; }
+.rb3-resize-handle--ne, .rb3-resize-handle--nw, .rb3-resize-handle--se, .rb3-resize-handle--sw {
+  width: 18px;
+  height: 18px;
+}
+.rb3-resize-handle--ne, .rb3-resize-handle--sw { --rb3-resize-cursor: nesw-resize; }
+.rb3-resize-handle--nw, .rb3-resize-handle--se { --rb3-resize-cursor: nwse-resize; }
+.rb3-resize-handle:focus-visible { outline: 2px solid #174f80; outline-offset: -3px; }
+
+.rb3-canvas { min-width: 0; }
+.rb3-grid--free {
+  position: relative;
+  display: block;
+}
+.rb3-grid--editing {
+  background-image: radial-gradient(circle, #b9ccdf 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+.rb3-grid--free > .rb3-widget { position: absolute; }
+.rb3-grid--free .rb3-widget-body { min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.rb3-widget--active { z-index: 2; outline: 2px solid #4387c7; }
+.rb3-drag { background: transparent; border: 0; padding: 0 0.2rem; touch-action: none; }
+
+
+.rb3-grid--free .rb3-widget-body,
+.rb3-ranking {
+  scrollbar-width: none;
+}
+
+.rb3-grid--free .rb3-widget-body::-webkit-scrollbar,
+.rb3-ranking::-webkit-scrollbar {
+  display: none;
+}
+
+.rb3-widget-header button.rb3-remove-indicator {
+  padding: 0 0.2rem;
+  border: 0;
+  background: transparent;
+  color: #375775;
+}
+
+.rb3-card-menu-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1040;
+}
+.rb3-card-menu {
+  position: absolute;
+  min-width: 9rem;
+}
+
+.rb3-tag-views {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+.rb3-tag-views__combined { grid-column: 1 / -1; }
+.rb3-tag-views__item { min-width: 0; overflow-wrap: anywhere; }
+.rb3-bar-view__unit {
+  display: inline-block;
+  margin: 0 0 0.2rem 0.25rem;
+  color: #5b6573;
+  font-size: 0.72rem;
+  line-height: 1.2;
+}

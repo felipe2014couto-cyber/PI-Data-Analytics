@@ -1,4 +1,5 @@
 """Equipment business rules."""
+from math import isfinite
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -7,8 +8,10 @@ from app.core.exceptions import (
     DependencyExistsError,
     DuplicateCodeError,
     NotFoundError,
+    ValidationError,
 )
 from app.models.equipment import Equipment
+from app.models.pi_tag import PiTag, PiTagDataType
 from app.repositories.equipment_repository import EquipmentRepository
 from app.schemas.equipment import EquipmentCreate, EquipmentUpdate
 
@@ -55,6 +58,9 @@ class EquipmentService:
             active=payload.active,
         )
         self.repo.add(equipment)
+        if "cep_um_exclusions" in payload.model_fields_set:
+            equipment.cep_um_exclusions = (payload.cep_um_exclusions or "").strip() or None
+        self._apply_operating_condition(equipment, payload)
         self.db.commit()
         self.db.refresh(equipment)
         return equipment
@@ -75,9 +81,46 @@ class EquipmentService:
             equipment.description = payload.description
         if payload.active is not None:
             equipment.active = payload.active
+        if "cep_um_exclusions" in payload.model_fields_set:
+            equipment.cep_um_exclusions = (payload.cep_um_exclusions or "").strip() or None
+        self._apply_operating_condition(equipment, payload)
         self.db.commit()
         self.db.refresh(equipment)
         return equipment
+
+    def _apply_operating_condition(self, equipment: Equipment, payload: EquipmentCreate | EquipmentUpdate) -> None:
+        fields = ("cep_operating_tag_id", "cep_operating_operator", "cep_operating_value")
+        changes = payload.model_dump(include=set(fields), exclude_unset=True)
+        if not changes:
+            return
+        tag_id, operator, value = (changes.get(field, getattr(equipment, field)) for field in fields)
+        self._validate_operating_condition(tag_id, operator, value, equipment.id)
+        for field, setting in changes.items():
+            setattr(equipment, field, setting)
+
+    def _validate_operating_condition(self, tag_id, operator, value, equipment_id):
+        if tag_id is None:
+            if operator is not None or value is not None:
+                raise ValidationError("Informe a tag de funcionamento junto com o operador e valor.")
+            return
+        if operator is None or value is None or not str(value).strip():
+            raise ValidationError("Configure o operador e o valor da condição de funcionamento.")
+        tag = self.db.get(PiTag, tag_id)
+        if tag is None or not tag.active:
+            raise ValidationError("A tag de funcionamento não existe ou está inativa.")
+        if tag.equipment_id != equipment_id:
+            raise ValidationError("A tag de funcionamento deve pertencer ao equipamento.")
+        numeric_operators = {"eq", "ne", "gt", "gte", "lt", "lte"}
+        string_operators = {"eq", "contains"}
+        allowed = numeric_operators if tag.data_type == PiTagDataType.NUMERIC else string_operators
+        if operator not in allowed:
+            raise ValidationError("O operador não é compatível com o tipo da tag de funcionamento.")
+        if tag.data_type == PiTagDataType.NUMERIC:
+            try:
+                if not isfinite(float(value)):
+                    raise ValueError()
+            except (TypeError, ValueError):
+                raise ValidationError("O valor da condição numérica precisa ser um número.")
 
     def delete(self, equipment_id: int) -> None:
         equipment = self.get(equipment_id)
