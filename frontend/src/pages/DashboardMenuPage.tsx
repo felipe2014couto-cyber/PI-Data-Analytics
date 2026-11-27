@@ -1,16 +1,19 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, Form } from "react-bootstrap";
 import { Link, useOutletContext, useParams } from "react-router-dom";
 import { PageHeader } from "../components/PageHeader";
 import { useAuth } from "../auth/AuthContext";
 import { canManage } from "../auth/permissions";
 import { Rb3Dashboard } from "./Rb3Dashboard";
+import { cepApi, equipmentsApi } from "../api";
+import type { Equipment } from "../types";
 import { NotFoundPage } from "./NotFoundPage";
 
 export interface DashboardItem {
   id: string;
   name: string;
   parentId: string | null;
+  equipmentId?: number;
 }
 
 export interface DashboardMenuContext {
@@ -39,11 +42,33 @@ export function DashboardMenuPage() {
   const [name, setName] = useState("");
   const [parentId, setParentId] = useState("");
   const [error, setError] = useState("");
+  const [equipmentId, setEquipmentId] = useState("");
+  const [equipment, setEquipment] = useState<Equipment[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let disposed = false;
+    async function load() {
+      try {
+        const first = await equipmentsApi.list({ active: true, page_size: 200 });
+        const items = [...first.items];
+        for (let page = 2; !disposed && page <= first.pages; page += 1) {
+          items.push(...(await equipmentsApi.list({ active: true, page, page_size: 200 })).items);
+        }
+        if (!disposed) setEquipment(items);
+      } catch {
+        if (!disposed) setError("Não foi possível carregar os equipamentos.");
+      }
+    }
+    void load();
+    return () => { disposed = true; };
+  }, []);
   const excluded = editing ? descendants(dashboards, editing) : new Set<string>();
 
   function setForm(item?: DashboardItem, parent = "") {
     setEditing(item?.id ?? null);
     setName(item?.name ?? "");
+    setEquipmentId(item?.equipmentId?.toString() ?? "");
     setParentId(item?.parentId ?? parent);
     setError("");
   }
@@ -81,12 +106,23 @@ export function DashboardMenuPage() {
   return <>
     <PageHeader title="Configurar Dashboards" />
     <div className="card piad-card p-3 mb-3">
-      <Form onSubmit={event => {
+      <Form onSubmit={async event => {
         event.preventDefault();
         const trimmed = name.trim();
         if (!trimmed || excluded.has(parentId)) return;
-        const item = { id: editing ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join(""), name: trimmed, parentId: parentId || null };
-        persist(editing ? dashboards.map(entry => entry.id === editing ? item : entry) : [...dashboards, item]);
+        if (saving) return;
+        setSaving(true);
+        setError("");
+        try {
+          const selected = equipmentId ? Number(equipmentId) : undefined;
+          if (selected) await cepApi.enablePanelSchedule(selected);
+          const item = { id: editing ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join(""), name: trimmed, parentId: parentId || null, equipmentId: selected };
+          persist(editing ? dashboards.map(entry => entry.id === editing ? item : entry) : [...dashboards, item]);
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : "Não foi possível ativar o cálculo automático.");
+        } finally {
+          setSaving(false);
+        }
       }}>
         <div className="row g-2 align-items-end">
           <Form.Group className="col-md" controlId="dashboard-name">
@@ -102,8 +138,15 @@ export function DashboardMenuPage() {
               )}
             </Form.Select>
           </Form.Group>
+          <Form.Group className="col-md" controlId="dashboard-equipment">
+            <Form.Label>Equipamento do painel Processo Conforme</Form.Label>
+            <Form.Select value={equipmentId} onChange={event => setEquipmentId(event.target.value)}>
+              <option value="">Sem painel de processo</option>
+              {equipment.map(item => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}
+            </Form.Select>
+          </Form.Group>
           <div className="col-auto d-flex gap-2">
-            <Button type="submit" disabled={!name.trim()}>{editing ? "Salvar alterações" : "Adicionar dashboard"}</Button>
+            <Button type="submit" disabled={saving || !name.trim()}>{editing ? "Salvar alterações" : "Adicionar dashboard"}</Button>
             {editing && <Button variant="outline-secondary" onClick={() => setForm()}>Cancelar</Button>}
           </div>
         </div>
@@ -120,7 +163,7 @@ export function DashboardEntryPage() {
   const { dashboards } = useOutletContext<DashboardMenuContext>();
   const item = dashboards.find(entry => entry.id === dashboardId);
   if (!item) return <NotFoundPage />;
-  if (item.name.trim().toUpperCase() === "RB3") return <Rb3Dashboard key={item.id} dashboardId={item.id} editable={canManage(user?.role)} />;
+  if (item.equipmentId || item.name.trim().toUpperCase() === "RB3") return <Rb3Dashboard key={`${item.id}:${item.equipmentId}`} dashboardId={item.id} equipmentId={item.equipmentId} name={item.name} editable={canManage(user?.role)} />;
   const children = dashboards.filter(entry => entry.parentId === item.id);
   return <>
     <PageHeader title={item.name} />

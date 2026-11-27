@@ -942,6 +942,7 @@ export interface CepAnalysisRequest {
   equipment_id?: number | null;
   section_id?: number | null;
   variable_ids?: number[] | null;
+  tag_id?: number;
   include_recorded?: boolean;
   align_recent_coverage?: boolean;
   use_registered_tag_limits?: boolean;

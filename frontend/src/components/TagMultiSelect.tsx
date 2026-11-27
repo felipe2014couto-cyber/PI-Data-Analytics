@@ -1,4 +1,5 @@
-import { Form, ListGroup, Badge } from "react-bootstrap";
+import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
+import { ListGroup, Badge } from "react-bootstrap";
 
 import { StatusBadge } from "./StatusBadge";
 import type { PiTag, PiTagValidationStatus } from "../types";
@@ -56,6 +57,50 @@ function isSelectable(option: TagOption): boolean {
   return true;
 }
 
+interface TagSelectionRowProps {
+  option: TagOption;
+  checked: boolean;
+  disabled: boolean;
+  onToggle: (id: number, checked: boolean) => void;
+}
+
+const TagSelectionRow = memo(function TagSelectionRow({ option, checked, disabled, onToggle }: TagSelectionRowProps) {
+  const selectable = isSelectable(option);
+  const unavailable = !selectable || disabled;
+  return (
+    <ListGroup.Item
+      as="label"
+      action
+      disabled={unavailable}
+      data-testid={`tag-option-${option.id}`}
+      data-selectable={selectable}
+      data-selected={checked}
+      className={`d-flex gap-2${checked ? " tag-multi-select-item-selected" : ""}`}
+    >
+      <input
+        type="checkbox"
+        className="form-check-input flex-shrink-0"
+        id={`tag-option-${option.id}-check`}
+        checked={checked}
+        disabled={unavailable}
+        onChange={event => onToggle(option.id, event.currentTarget.checked)}
+      />
+      <span className="d-flex flex-column">
+        <span className="d-flex align-items-center gap-2">
+          <span className="fw-semibold">{option.displayName}</span>
+          <StatusBadge status={option.validationStatus} />
+          {option.dataType === "NON_NUMERIC" && <Badge bg="info">STRING</Badge>}
+          {!option.active && <Badge bg="secondary">Inativo</Badge>}
+        </span>
+        <span className="text-muted small">
+          {option.tagName} | {option.equipmentCode} / {option.sectionCode} / {option.variableTypeCode}
+          {option.unit ? ` | ${option.unit}` : ""}
+        </span>
+      </span>
+    </ListGroup.Item>
+  );
+});
+
 export function TagMultiSelect({
   options,
   selectedIds,
@@ -67,16 +112,29 @@ export function TagMultiSelect({
   errorMessage = null,
   inputRef,
 }: TagMultiSelectProps) {
-  const selected = new Set(selectedIds);
-  const toggle = (id: number) => {
-    const next = new Set(selected);
-    if (next.has(id)) {
-      next.delete(id);
-    } else {
-      next.add(id);
-    }
-    onChange(Array.from(next));
-  };
+  const [visibleIds, setVisibleIds] = useState(selectedIds);
+  const latestIds = useRef(selectedIds);
+  const notifyChange = useRef(onChange);
+
+  useLayoutEffect(() => {
+    notifyChange.current = onChange;
+  }, [onChange]);
+
+  useLayoutEffect(() => {
+    latestIds.current = selectedIds;
+    setVisibleIds(selectedIds);
+  }, [selectedIds]);
+
+  const selected = new Set(visibleIds);
+  const toggle = useCallback((id: number, checked: boolean) => {
+    const ids = new Set(latestIds.current);
+    if (checked) ids.add(id);
+    else ids.delete(id);
+    const next = Array.from(ids);
+    latestIds.current = next;
+    setVisibleIds(next);
+    notifyChange.current(next);
+  }, []);
 
   return (
     <div
@@ -96,44 +154,10 @@ export function TagMultiSelect({
           role="group"
           aria-label="Seleção de tags"
         >
-          {options.map((option) => {
-            const selectable = isSelectable(option);
-            const isSelected = selected.has(option.id);
-            return (
-              <ListGroup.Item
-                key={option.id}
-                action
-                disabled={!selectable || disabled}
-                onClick={() => selectable && toggle(option.id)}
-                data-testid={`tag-option-${option.id}`}
-                data-selectable={selectable}
-                data-selected={isSelected}
-                className={isSelected ? "tag-multi-select-item-selected" : undefined}
-              >
-                <Form.Check
-                  type="checkbox"
-                  id={`tag-option-${option.id}-check`}
-                  checked={isSelected}
-                  disabled={!selectable || disabled}
-                  onChange={() => toggle(option.id)}
-                  label={
-                    <div className="d-flex flex-column">
-                      <div className="d-flex align-items-center gap-2">
-                        <span className="fw-semibold">{option.displayName}</span>
-                        <StatusBadge status={option.validationStatus} />
-                        {option.dataType === "NON_NUMERIC" ? <Badge bg="info">STRING</Badge> : null}
-                        {!option.active ? <Badge bg="secondary">Inativo</Badge> : null}
-                      </div>
-                      <span className="text-muted small">
-                        {option.tagName} | {option.equipmentCode} / {option.sectionCode} / {option.variableTypeCode}
-                        {option.unit ? ` | ${option.unit}` : ""}
-                      </span>
-                    </div>
-                  }
-                />
-              </ListGroup.Item>
-            );
-          })}
+          {options.map(option => (
+            <TagSelectionRow key={option.id} option={option} checked={selected.has(option.id)}
+              disabled={Boolean(disabled)} onToggle={toggle} />
+          ))}
         </ListGroup>
       )}
       {isInvalid && errorMessage ? (

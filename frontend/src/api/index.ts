@@ -113,8 +113,8 @@ function buildListQuery(params?: ListParams): Record<string, unknown> {
 }
 
 export const equipmentsApi = {
-  list(params?: ListParams) {
-    return httpClient.get<PaginatedResponse<Equipment>>("/equipments", buildListQuery(params));
+  list(params?: ListParams, signal?: AbortSignal) {
+    return httpClient.get<PaginatedResponse<Equipment>>("/equipments", buildListQuery(params), signal);
   },
   get(id: number) {
     return httpClient.get<Equipment>(`/equipments/${id}`);
@@ -131,8 +131,8 @@ export const equipmentsApi = {
 };
 
 export const sectionsApi = {
-  list(params?: ListParams) {
-    return httpClient.get<PaginatedResponse<Section>>("/sections", buildListQuery(params));
+  list(params?: ListParams, signal?: AbortSignal) {
+    return httpClient.get<PaginatedResponse<Section>>("/sections", buildListQuery(params), signal);
   },
   get(id: number) {
     return httpClient.get<Section>(`/sections/${id}`);
@@ -149,8 +149,8 @@ export const sectionsApi = {
 };
 
 export const variableTypesApi = {
-  list(params?: ListParams) {
-    return httpClient.get<PaginatedResponse<VariableType>>("/variable-types", buildListQuery(params));
+  list(params?: ListParams, signal?: AbortSignal) {
+    return httpClient.get<PaginatedResponse<VariableType>>("/variable-types", buildListQuery(params), signal);
   },
   get(id: number) {
     return httpClient.get<VariableType>(`/variable-types/${id}`);
@@ -238,8 +238,8 @@ export const piTagsApi = {
   },
   validateCsv(file: File, options?: PiTagCsvOptions) { return uploadPiTagCsv("/pi-tags/import-csv/validate", file, options) as Promise<PiTagCsvValidationResponse>; },
   importCsv(file: File, options?: PiTagCsvOptions) { return uploadPiTagCsv("/pi-tags/import-csv", file, options) as Promise<PiTagCsvImportResponse>; },
-  list(params?: ListParams) {
-    return httpClient.get<PaginatedResponse<PiTag>>("/pi-tags", buildListQuery(params));
+  list(params?: ListParams, signal?: AbortSignal) {
+    return httpClient.get<PaginatedResponse<PiTag>>("/pi-tags", buildListQuery(params), signal);
   },
   get(id: number) {
     return httpClient.get<PiTag>(`/pi-tags/${id}`);
@@ -293,8 +293,8 @@ export const productionUnitsApi = {
 };
 
 export const sipApi = {
-  list() {
-    return httpClient.get<SipSource[]>("/sip/sources");
+  list(signal?: AbortSignal) {
+    return httpClient.get<SipSource[]>("/sip/sources", undefined, signal);
   },
   inspectColumns(sql_text: string) {
     return httpClient.post<{ columns: string[] }>("/sip/columns", { sql_text });
@@ -407,6 +407,16 @@ export const healthApi = {
 };
 
 export const cepApi = {
+  enablePanelSchedule(equipmentId: number) {
+    return httpClient.put<{ enabled: boolean }>(`/cep/panel/${equipmentId}/schedule`);
+  },
+  getPanelSnapshot(equipmentId: number, hours: number, after?: string) {
+    return httpClient.get<{
+      result: Extract<CepQueryResponse, { query_status: "completed" | "failed" }>;
+      speed: CepVariableSeries | null;
+      calculated_at: string;
+    } | null>(`/cep/panel/${equipmentId}/snapshot`, { hours, after });
+  },
   startAnalysis(payload: CepAnalysisRequest) {
     return httpClient.post<CepAnalysisAccepted>("/cep/analyze", payload);
   },

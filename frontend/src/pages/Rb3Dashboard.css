@@ -129,10 +129,22 @@
 }
 
 .rb3-widget-header button.rb3-remove-indicator {
-  padding: 0 0.2rem;
-  border: 0;
-  background: transparent;
-  color: #375775;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: 1px solid #bd3344;
+  border-radius: 0.3rem;
+  background: #fff;
+  color: #bd2438;
+  cursor: pointer;
+}
+
+ .rb3-widget-header button.rb3-remove-indicator:hover {
+  color: #fff;
+  background: #bd2438;
 }
 
 .rb3-card-menu-overlay {

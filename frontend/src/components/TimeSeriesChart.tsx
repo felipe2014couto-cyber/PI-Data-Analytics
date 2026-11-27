@@ -122,6 +122,7 @@ export interface TimeSeriesChartProps {
   baseStart?: Date;
   baseEnd?: Date;
   isZoomed?: boolean;
+  viewportControlled?: boolean;
   mode: TimeSeriesMode;
   loading?: boolean;
   titleLabel?: string;
@@ -1569,6 +1570,15 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     setInstance(inst);
   }, []);
 
+  const handleBeforeSetOption = useCallback(() => {
+    isProgrammaticUpdateRef.current = true;
+  }, []);
+  const handleAfterSetOption = useCallback(() => {
+    requestAnimationFrame(() => {
+      isProgrammaticUpdateRef.current = false;
+    });
+  }, []);
+
   useEffect(() => {
     if (previousZoomContextRef.current === zoomContextKey) return;
     previousZoomContextRef.current = zoomContextKey;
@@ -2722,7 +2732,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
         loading={loading}
         height={420}
         onInit={handleInit}
-        preserveDataZoom
+        preserveDataZoom={!props.viewportControlled}
         activateAreaZoom
         syncGroup={props.syncGroup}
         zoomKey={
@@ -2730,17 +2740,8 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
             ? undefined
             : `${(props.baseStart ?? props.start).getTime()}-${(props.baseEnd ?? props.end).getTime()}`
         }
-        onBeforeSetOption={() => {
-          isProgrammaticUpdateRef.current = true;
-        }}
-        onAfterSetOption={() => {
-          // Use rAF instead of setTimeout to reset the guard synchronously
-          // with the rendering frame, closing the timing hole where a
-          // dataZoom event could slip through during the 50ms window.
-          requestAnimationFrame(() => {
-            isProgrammaticUpdateRef.current = false;
-          });
-        }}
+        onBeforeSetOption={handleBeforeSetOption}
+        onAfterSetOption={handleAfterSetOption}
       />
     </div>
   );

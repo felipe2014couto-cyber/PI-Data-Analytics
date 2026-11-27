@@ -50,9 +50,14 @@ async def lifespan(_: FastAPI):
     except Exception:
         logger.exception("supervisor_start_failed (API continues without workers)")
 
+    from app.services.cep_panel_scheduler import run_cep_panel_scheduler
+
+    panel_task = asyncio.create_task(run_cep_panel_scheduler())
     try:
         yield
     finally:
+        panel_task.cancel()
+        await asyncio.gather(panel_task, return_exceptions=True)
         # Shutdown supervisor – signals stop, cancels, and awaits all workers.
         try:
             await supervisor.stop()

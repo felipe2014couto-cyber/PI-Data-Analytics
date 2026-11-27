@@ -63,6 +63,8 @@ class CepAnalysisService:
         materialized_data: MaterializedAnalysisData,
         store: CepQueryStore,
         registry: QueryRegistry,
+        *,
+        panel_snapshot: bool = False,
     ) -> None:
         """Execute CEP analysis for an already-registered operation.
 
@@ -179,7 +181,29 @@ class CepAnalysisService:
             work = 2 + tag_count + len(variable_results) + int(materialized_data.request.include_recorded)
             await store.set_progress(query_id, len(variable_results), completed_work_units=work)
             variable_series = {}
-            for index, variable in enumerate(materialized_data.variables, 1):
+            series_variables = materialized_data.variables
+            if panel_snapshot:
+                from app.services.cep_panel_scheduler import is_speed
+                from app.models.section import Section
+                speed_results = [result for result in variable_results if is_speed(result)]
+                # Prefer the same furnace speed as the interactive panel.
+                if speed_results:
+                    from sqlalchemy import select, func
+                    from app.database.session import SessionLocal
+
+                    def furnace_id():
+                        with SessionLocal() as db:
+                            return db.scalar(select(Section.id).where(
+                                Section.equipment_id == materialized_data.request.equipment_id,
+                                func.upper(Section.code) == "FORNO", Section.active.is_(True),
+                            ))
+
+                    oven = await asyncio.to_thread(furnace_id)
+                    speed = next((result for result in speed_results if result.section_id == oven), speed_results[0])
+                    series_variables = [var for var in series_variables if var.id == speed.variable_id]
+                else:
+                    series_variables = []
+            for index, variable in enumerate(series_variables, 1):
                 built = await asyncio.to_thread(
                     self._build_variable_series,
                     [variable], materialized_data.unique_tags, recorded_data,

@@ -25,6 +25,7 @@ class CepAnalysisRequest(BaseModel):
     equipment_id: int | None = None
     section_id: int | None = None
     variable_ids: list[int] | None = None
+    tag_id: int | None = Field(default=None, gt=0)
     include_recorded: bool = False
     align_recent_coverage: bool = False
     use_registered_tag_limits: bool = False

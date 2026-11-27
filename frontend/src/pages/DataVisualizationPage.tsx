@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Card, Col, Form, Row } from "react-bootstrap";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
@@ -61,6 +61,7 @@ import { buildTagOption, type TagOption } from "../components/TagMultiSelect";
 import {
   APPLICATION_TIMEZONE,
   formatDateTimeLocal,
+  normalizeDateTimeInput,
   formatResolvedTimePeriod,
   resolveTimePeriod,
   type ResolvedTimePeriod,
@@ -301,6 +302,18 @@ function syncQualityConfig(
   };
 }
 
+function readCepChartLink() {
+  const params = new URLSearchParams(window.location.search);
+  const equipmentId = Number(params.get("equipment"));
+  const sectionId = Number(params.get("section"));
+  const tagId = Number(params.get("tag"));
+  const start = Date.parse(params.get("start") ?? "");
+  const end = Date.parse(params.get("end") ?? "");
+  if (![equipmentId, tagId].every(id => Number.isSafeInteger(id) && id > 0)
+    || !Number.isFinite(start) || !Number.isFinite(end) || start >= end) return null;
+  return { equipmentId, sectionId: sectionId > 0 ? sectionId : null, tagId, start, end };
+}
+
 export function DataVisualizationPage() {
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const [chartWidth, setChartWidth] = useState<number>(1120);
@@ -338,8 +351,22 @@ export function DataVisualizationPage() {
 
   const navigate = useNavigate();
   const { user } = useAuth();
-  const [filters, setFilters] = useState<FiltersState>(INITIAL_FILTERS);
-  const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
+  const [cepChartLink] = useState(readCepChartLink);
+  const pendingCepQuery = useRef(Boolean(cepChartLink));
+  const [filters, setFilters] = useState<FiltersState>(() => cepChartLink ? {
+    ...INITIAL_FILTERS,
+    equipmentId: cepChartLink.equipmentId,
+    sectionId: cepChartLink.sectionId,
+    analysisModel: "cyclic",
+    visualization: "line",
+    timePeriod: {
+      kind: "absolute",
+      timezone: APPLICATION_TIMEZONE,
+      start: normalizeDateTimeInput(formatDateTimeLocal(new Date(cepChartLink.start))),
+      end: normalizeDateTimeInput(formatDateTimeLocal(new Date(cepChartLink.end))),
+    },
+  } : INITIAL_FILTERS);
+  const [selectedTagIds, setSelectedTagIds] = useState<number[]>(cepChartLink ? [cepChartLink.tagId] : []);
   const [seriesAssignments, setSeriesAssignments] = useState<SeriesAssignment[]>([]);
   const [metricConfiguration, setMetricConfiguration] = useState<MetricConfiguration>({ kind: "none" });
   const [query, setQuery] = useState<QueryState>(INITIAL_QUERY);
@@ -363,8 +390,8 @@ export function DataVisualizationPage() {
   const normLimitRequestControllersRef = useRef<Map<string, AbortController>>(new Map());
   const activeNormContextKeyRef = useRef<string>("");
   const [showCyclicFiltersModal, setShowCyclicFiltersModal] = useState(false);
-  const [cyclicLimitsEnabled, setCyclicLimitsEnabled] = useState(false);
-  const [cyclicLimitSelectedSeries, setCyclicLimitSelectedSeries] = useState<Set<string>>(new Set());
+  const [cyclicLimitsEnabled, setCyclicLimitsEnabled] = useState(Boolean(cepChartLink));
+  const [cyclicLimitSelectedSeries, setCyclicLimitSelectedSeries] = useState<Set<string>>(() => new Set(cepChartLink ? [`tag:${cepChartLink.tagId}`] : []));
   const tagSelectRef = useRef<HTMLDivElement>(null);
   const [lastQueriedState, setLastQueriedState] = useState<{
     equipmentId: number | null;
@@ -412,31 +439,31 @@ export function DataVisualizationPage() {
   const scatterInitializedRef = useRef(false);
   activeQueryRef.current = query;
 
-  const loadLookups = useCallback(async (signal?: AbortSignal) => {
+  const loadLookups = useCallback(async (signal: AbortSignal) => {
     try {
-      const [eq, sec, vt] = await Promise.all([
-        equipmentsApi.list({ page: 1, page_size: 200 }),
-        sectionsApi.list({ page: 1, page_size: 200 }),
-        variableTypesApi.list({ page: 1, page_size: 200 }),
+      const firstPage = { page: 1, page_size: 200 };
+      const [eq, sec, vt, firstTags, sipSources] = await Promise.all([
+        equipmentsApi.list(firstPage, signal),
+        sectionsApi.list(firstPage, signal),
+        variableTypesApi.list(firstPage, signal),
+        piTagsApi.list(firstPage, signal),
+        sipApi.list(signal),
       ]);
-      if (signal?.aborted) return;
+      if (signal.aborted) return;
+
+      const tagList = [...(firstTags.items ?? [])];
+      for (let page = 2; page <= firstTags.pages; page += 4) {
+        const count = Math.min(4, firstTags.pages - page + 1);
+        const pages = await Promise.all(Array.from({ length: count }, (_, offset) =>
+          piTagsApi.list({ page: page + offset, page_size: firstPage.page_size }, signal),
+        ));
+        if (signal.aborted) return;
+        for (const result of pages) tagList.push(...(result.items ?? []));
+      }
+
       setEquipments(eq.items ?? []);
       setSections(sec.items ?? []);
       setVariableTypes(vt.items ?? []);
-      // Buscar tags via endpoint dedicado com paginacao ate o limite da POC
-      const tagList: PiTag[] = [];
-      let page = 1;
-      while (true) {
-        const resp = await (
-          await import("../api")
-        ).piTagsApi.list({ page, page_size: 200 });
-        if (signal?.aborted) return;
-        tagList.push(...(resp.items ?? []));
-        if ((resp.items ?? []).length === 0 || page >= (resp.pages ?? 0)) break;
-        page += 1;
-      }
-      const sipSources = await sipApi.list();
-      if (signal?.aborted) return;
       const sipTags: PiTag[] = sipSources.filter((source) => source.active).map((source) => ({
         id: -source.id,
         equipment_id: source.equipment_id,
@@ -648,11 +675,17 @@ export function DataVisualizationPage() {
     },
     [analysisTagIds, extraAnalysisTags],
   );
+  // Keep a historical line stable while the user edits the next query.
+  const keepsPlottedTags = filters.analysisModel === "cyclic"
+    && (filters.visualization === "line" || filters.visualization === "automatic");
+  const chartTagIds = keepsPlottedTags && query.timeSeries && lastQueriedState
+    ? lastQueriedState.selectedTagIds
+    : selectedTagIds;
   const analysisHiddenTagIds = useMemo(
     () => new Set(
-      Array.from(analysisContextTagIds).filter((tagId) => !selectedTagIds.includes(tagId)),
+      Array.from(analysisContextTagIds).filter((tagId) => !chartTagIds.includes(tagId)),
     ),
-    [analysisContextTagIds, selectedTagIds],
+    [analysisContextTagIds, chartTagIds],
   );
   const requiredAnalysisTagIds = useMemo(() => {
     return resolveRequiredAnalysisTagIds({
@@ -802,11 +835,11 @@ export function DataVisualizationPage() {
         numeric: series.points.some((point) => typeof point.value === "number" && Number.isFinite(point.value)),
       }));
     }
-    return selectedTagIds.flatMap((tagId) => {
+    return chartTagIds.flatMap((tagId) => {
       const tag = tagsById.get(tagId);
       return tag ? [{ tagId, unit: resolveUnit(tagId), numeric: tag.data_type === "NUMERIC" }] : [];
     });
-  }, [analysisHiddenTagIds, selectedTagIds, tags, variableTypeMap, query.timeSeries]);
+  }, [analysisHiddenTagIds, chartTagIds, tags, variableTypeMap, query.timeSeries]);
 
   useEffect(() => {
     if (!lookupsLoaded) return;
@@ -819,7 +852,7 @@ export function DataVisualizationPage() {
       ? buildProductionUnitTimeSeries(
           query.unitAnalysis,
           filters.timeAnalysisRule,
-          selectedTagIds,
+          chartTagIds,
           zoomedRange,
           query.unitTimeSeriesPoints,
           metricConfiguration,
@@ -835,7 +868,7 @@ export function DataVisualizationPage() {
     query.unitAnalysis,
     query.unitTimeSeriesPoints,
     filters.timeAnalysisRule,
-    selectedTagIds,
+    chartTagIds,
     zoomedRange,
     seriesAssignments,
     metricConfiguration,
@@ -1148,6 +1181,12 @@ export function DataVisualizationPage() {
   };
 
   const handleTagsChange = (ids: number[]) => {
+    // Links from CEP already use the chart's limit overlay for the original tag.
+    // Keep the new selection limited to the tags the user actually chose.
+    if (cepChartLink) {
+      setSelectedTagIds(ids);
+      return;
+    }
     const tagsById = new Map(tags.map((tag) => [tag.id, tag]));
     const tagsByName = new Map(tags.map((tag) => [tag.pi_tag_name, tag]));
     const expanded = new Set(ids);
@@ -1975,6 +2014,16 @@ export function DataVisualizationPage() {
     zoomRequestSeqRef.current += 1;
   }, []);
 
+  useEffect(() => {
+    if (!pendingCepQuery.current || !lookupsLoaded || !cepChartLink) return;
+    pendingCepQuery.current = false;
+    if (filteredTagOptions.some(option => option.id === cepChartLink.tagId)) {
+      void runQuery();
+    } else {
+      setFilterValidationError("A tag deste gráfico não está disponível para o equipamento e a seção informados.");
+    }
+  });
+
   const handleSubmit = () => void runQuery();
 
   const selectedEquipment = filters.equipmentId
@@ -2110,8 +2159,14 @@ export function DataVisualizationPage() {
     return resolvedForResult ? formatDateTimeLocal(resolvedForResult.endTime, APPLICATION_TIMEZONE) : "—";
   }, [requestedEndIso, resolvedForResult]);
 
-  const baseStart = effectiveStartDate ?? (resolvedForResult ? new Date(resolvedForResult.startTime) : new Date(0));
-  const baseEnd = effectiveEndDate ?? (resolvedForResult ? new Date(resolvedForResult.endTime) : new Date(0));
+  const baseStart = useMemo(
+    () => effectiveStartDate ?? new Date(resolvedForResult?.startTime ?? 0),
+    [effectiveStartDate, resolvedForResult?.startTime],
+  );
+  const baseEnd = useMemo(
+    () => effectiveEndDate ?? new Date(resolvedForResult?.endTime ?? 0),
+    [effectiveEndDate, resolvedForResult?.endTime],
+  );
 
   const chartStart = zoomedRange ? zoomedRange.start : baseStart;
   const chartEnd = zoomedRange ? zoomedRange.end : baseEnd;
@@ -2797,7 +2852,7 @@ export function DataVisualizationPage() {
                 selectedVariableTypeId={filters.variableTypeId}
                 onVariableTypeChange={handleVariableTypeChange}
                 selectedTagIds={selectedTagIds}
-                onTagsChange={handleTagsChange}
+                onTagsChange={ids => startTransition(() => handleTagsChange(ids))}
                 timePeriod={filters.timePeriod}
                 onTimePeriodChange={(timePeriod) => setFilters((prev) => ({ ...prev, timePeriod }))}
                 timePeriodError={periodPreview.error}

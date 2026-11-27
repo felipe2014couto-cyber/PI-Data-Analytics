@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, Suspense, useState } from "react";
 import { Link, NavLink, Outlet } from "react-router-dom";
 import { Button, Form, Modal } from "react-bootstrap";
 
@@ -158,7 +158,9 @@ export function MainLayout() {
       <div className="app-main">
         <Topbar onToggleSidebar={() => setSidebarOpen((open) => !open)} pageTitle={pageTitle} username={user?.username ?? ""} onLogout={() => void logout()} onPassword={() => setShowPassword(true)} />
         <main className="app-content">
-          <Outlet context={{ dashboards, saveDashboards }} />
+          <Suspense fallback={<p role="status" className="text-muted p-3">Carregando página…</p>}>
+            <Outlet context={{ dashboards, saveDashboards }} />
+          </Suspense>
         </main>
         <footer className="app-footer d-flex justify-content-between flex-wrap gap-2">
           <span>{APP_NAME} - Fase 1 (POC de cadastros).</span>

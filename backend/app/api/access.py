@@ -40,13 +40,15 @@ async def enforce_access(request: Request, user: User = Depends(get_current_user
     path = request.url.path.removeprefix("/api")
     if user.role == UserRole.SUPERADMIN: return
     if user.role == UserRole.ADMIN:
-        allowed = ("/equipments", "/sections", "/variable-types", "/classification-tags", "/pi-tags", "/sip", "/pi/health")
+        allowed = ("/equipments", "/sections", "/variable-types", "/classification-tags", "/pi-tags", "/sip", "/pi/health", "/cep/panel")
         if not any(path == prefix or path.startswith(prefix + "/") for prefix in allowed):
             raise AuthorizationError("Este perfil não possui acesso a esta área.")
         return
     # Operators may read selectors used by analysis, but cannot change catalogs.
     catalogs = ("/equipments", "/sections", "/variable-types", "/classification-tags", "/pi-tags", "/sip/sources", "/sip/database-tags")
-    analysis = ("/cep/analyze", "/time-series", "/production-analysis", "/visual-configurations")
+    analysis = ("/cep/analyze", "/cep/panel", "/time-series", "/production-analysis", "/visual-configurations")
+    if path.startswith("/cep/panel/") and request.method != "GET":
+        raise AuthorizationError()
     catalog = any(path == prefix or path.startswith(prefix + "/") for prefix in catalogs)
     if not (any(path == prefix or path.startswith(prefix + "/") for prefix in analysis) or (catalog and request.method == "GET")):
         raise AuthorizationError()
@@ -69,6 +71,8 @@ async def enforce_access(request: Request, user: User = Depends(get_current_user
         if path.startswith('/sip/database-tags/') and key == 'tag_id': model = SipDatabaseTag
         for value in ids:
             resolved_model = SipSource if model is PiTag and value < 0 else model
+            if key == "variable_id" and value < 0 and path.startswith("/cep/analyze/"):
+                resolved_model = PiTag
             found = db.scalar(select(resolved_model.equipment_id).where(resolved_model.id == abs(value)))
             if found is None: raise AuthorizationError("Recurso não liberado para este usuário.")
             assert_equipment(user, found)

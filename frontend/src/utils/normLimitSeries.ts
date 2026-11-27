@@ -35,7 +35,31 @@ function timestampToUtcMs(value: NormLimitTimestamp): number | null {
   return Number.isFinite(timestamp) ? timestamp : null;
 }
 
-/** The single Good/null state resolver used for both the plotted line and marker card. */
+type LimitEvent = [timestamp: number, value: number | null];
+
+function buildLimitEvents(
+  points: readonly NormLimitStatePoint[],
+  coverageGaps: readonly NormLimitCoverageGap[],
+): LimitEvent[] {
+  const gaps = coverageGaps
+    .map(([start, end]) => [timestampToUtcMs(start), timestampToUtcMs(end)] as const)
+    .filter((gap): gap is readonly [number, number] => gap[0] !== null && gap[1] !== null && gap[0] < gap[1]);
+
+  const events = new Map<number, number | null>();
+  for (const point of points) {
+    const timestamp = timestampToUtcMs(point.timestamp);
+    if (timestamp === null || gaps.some(([start, end]) => timestamp >= start && timestamp < end)) continue;
+    const valid = point.good !== false && point.questionable !== true
+      && typeof point.value === "number" && Number.isFinite(point.value);
+    // For duplicate timestamps, the last event in the response wins.
+    events.set(timestamp, valid ? point.value : null);
+  }
+  // A gap clears the retained state until a new valid event is observed.
+  for (const [start] of gaps) events.set(start, null);
+  return Array.from(events).sort(([a], [b]) => a - b);
+}
+
+/** Uses the same retained state as the plotted limit line. */
 export function resolveNormLimitStateAtTimestamp(
   points: readonly NormLimitStatePoint[],
   timestamp: NormLimitTimestamp,
@@ -44,28 +68,12 @@ export function resolveNormLimitStateAtTimestamp(
   const targetMs = timestampToUtcMs(timestamp);
   if (targetMs === null) return null;
 
-  const gaps = coverageGaps
-    .map(([start, end]) => [timestampToUtcMs(start), timestampToUtcMs(end)] as const)
-    .filter((gap): gap is readonly [number, number] => gap[0] !== null && gap[1] !== null && gap[0] < gap[1]);
-  const inCoverageGap = (ms: number) => gaps.some(([start, end]) => ms >= start && ms < end);
-
-  const events: Array<{ timestamp: number; value: number | null; isGap: boolean }> = [];
-  for (const point of points) {
-    const pointMs = timestampToUtcMs(point.timestamp);
-    if (pointMs === null || pointMs > targetMs || inCoverageGap(pointMs)) continue;
-    const finiteValue = typeof point.value === "number" && Number.isFinite(point.value) ? point.value : null;
-    const valid = point.good !== false && point.questionable !== true && finiteValue !== null;
-    events.push({ timestamp: pointMs, value: valid ? finiteValue : null, isGap: false });
+  const events = buildLimitEvents(points, coverageGaps);
+  for (let index = events.length - 1; index >= 0; index--) {
+    const [eventMs, value] = events[index];
+    if (eventMs <= targetMs) return value;
   }
-  for (const [start, end] of gaps) {
-    if (start <= targetMs) events.push({ timestamp: start, value: null, isGap: true });
-    // A real coverage gap invalidates the retained state through its end and
-    // until another Good event is observed, even if there are no samples in it.
-    if (targetMs >= start && targetMs < end) events.push({ timestamp: targetMs, value: null, isGap: true });
-  }
-
-  events.sort((a, b) => a.timestamp - b.timestamp || Number(a.isGap) - Number(b.isGap));
-  return events.length ? events[events.length - 1].value : null;
+  return null;
 }
 
 export interface BuildNormLimitInput {
@@ -95,35 +103,36 @@ function toChartPoints(
 ): Array<[number, number | null]> {
   const startTs = startTimeIso ? timestampToUtcMs(startTimeIso) : null;
   const endTs = endTimeIso ? timestampToUtcMs(endTimeIso) : null;
-  const eventTimes = points.map((point) => timestampToUtcMs(point.timestamp)).filter((ts): ts is number => ts !== null);
-  const gapStarts = coverageGaps.map(([a]) => timestampToUtcMs(a)).filter((ts): ts is number => ts !== null);
-  let current = startTs === null ? null : resolveNormLimitStateAtTimestamp(points, startTs, coverageGaps);
-  const out: Array<[number, number | null]> = [];
-  if (startTs !== null && endTs !== null && startTs < endTs && current !== null) out.push([startTs, current]);
-  const boundaries = [...new Set([...eventTimes, ...gapStarts])]
-    .filter((ts) => (startTs === null || ts > startTs) && (endTs === null || ts < endTs))
-    .sort((a, b) => a - b);
-  for (const ts of boundaries) {
-    const next = resolveNormLimitStateAtTimestamp(points, ts, coverageGaps);
-    if (next === current) continue;
-    if (next === null) {
-      if (current !== null) out.push([ts, current]);
-      out.push([ts, null]);
-    } else {
-      out.push([ts, next]);
+  const events = buildLimitEvents(points, coverageGaps);
+  const out: LimitEvent[] = [];
+  let current: number | null = null;
+  let index = 0;
+  if (startTs !== null) {
+    while (index < events.length && events[index][0] <= startTs) {
+      current = events[index++][1];
     }
+    if (endTs !== null && startTs < endTs && current !== null) out.push([startTs, current]);
+  }
+
+  const appendChange = (timestamp: number, next: number | null) => {
+    if (next === current) return;
+    if (next === null && current !== null) out.push([timestamp, current]);
+    out.push([timestamp, next]);
     current = next;
+  };
+
+  for (; index < events.length; index++) {
+    const [timestamp, value] = events[index];
+    if (endTs !== null && timestamp >= endTs) break;
+    appendChange(timestamp, value);
   }
   if (endTs !== null) {
-    const atEnd = resolveNormLimitStateAtTimestamp(points, endTs, coverageGaps);
-    if (atEnd !== current) {
-      if (atEnd === null && current !== null) out.push([endTs, current]);
-      out.push([endTs, atEnd]);
-      current = atEnd;
-    } else if (current !== null && out[out.length - 1]?.[0] !== endTs) {
-      out.push([endTs, current]);
-    }
+    const event = events[index];
+    const atEnd = event?.[0] === endTs ? event[1] : current;
+    if (atEnd !== current) appendChange(endTs, atEnd);
+    else if (current !== null && out[out.length - 1]?.[0] !== endTs) out.push([endTs, current]);
   }
+
   return out;
 }
 

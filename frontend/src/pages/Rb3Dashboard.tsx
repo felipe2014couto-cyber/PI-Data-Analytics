@@ -1,3 +1,6 @@
+import { TimeSeriesChart } from "../components/TimeSeriesChart";
+import { buildChartData } from "../utils/chartData";
+import { ApiError } from "../api/http";
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Alert, Button, Form, Modal, ProgressBar } from "react-bootstrap";
@@ -45,9 +48,9 @@ type CardDraft = { id: string; title: string; contentId: string; value: string; 
 const resizeEdges = ["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const;
 type ResizeEdge = typeof resizeEdges[number];
 type Gesture = { mode: "move" | ResizeEdge; x: number; y: number; rect: Rectangle; canvasWidth: number; placements: Placement[] };
-type Period = { hours: number; start: string; end: string; refresh: number; fixed: boolean };
-type Snapshot = { result: CepAnalysisResult; sections: Section[]; speed: CepVariableSeries | null; updatedAt: Date };
-const defaults: Period = { hours: 24, start: "", end: "", refresh: 0, fixed: false };
+type Period = { hours: number; start: string; end: string; fixed: boolean };
+type Snapshot = { result: CepAnalysisResult; speed: CepVariableSeries | null; updatedAt: Date; scheduled?: boolean };
+const defaults: Period = { hours: 24, start: "", end: "", fixed: false };
 const layout = widgets.map(({ id, size }) => ({ id, size }));
 const number = new Intl.NumberFormat("pt-BR");
 const percent = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 2 });
@@ -112,7 +115,7 @@ function readLayout(key: string): Placement[] {
   return layout;
 }
 
-export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; editable: boolean }) {
+export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { dashboardId: string; editable: boolean; equipmentId?: number; name: string }) {
   const storageKey = `pi-rb3-grid:${dashboardId}`;
   const [placements, setPlacements] = useState(() => readLayout(storageKey));
   const [gridDraft, setGridDraft] = useState<Placement[] | null>(null);
@@ -131,9 +134,8 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
   const [progress, setProgress] = useState<number | null>(null);
-  const [refresh, setRefresh] = useState(0);
-  const [nextRun, setNextRun] = useState<number | null>(null);
-  const [clock, setClock] = useState(Date.now());
+  const [manual, setManual] = useState<{ period: Period } | null>(null);
+  const [notice, setNotice] = useState("");
   const [detail, setDetail] = useState<CepVariableResult | null>(null);
   const [detailPlot, setDetailPlot] = useState<CepVariableSeries | null>(null);
   const [detailError, setDetailError] = useState("");
@@ -145,10 +147,13 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
     let terminal = false;
     let wake: (() => void) | undefined;
     let pollingTimer: number | undefined;
-    setProgress(0);
+    const calculate = manual?.period === period;
+    setProgress(calculate ? 0 : null);
+    setNotice("");
     setError("");
-    setSnapshot(null);
-    setNextRun(null);
+    if (!calculate) setSnapshot(null);
+    setDetail(null);
+    let cacheTimer: number | undefined;
     async function load() {
       try {
         const end = new Date();
@@ -156,21 +161,66 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
           ? resolveTimePeriod({ kind: "absolute", start: period.start, end: period.end, timezone: APPLICATION_TIMEZONE }, end)
           : { startTime: new Date(end.getTime() - period.hours * 3600000).toISOString(), endTime: end.toISOString() };
         setRange({ ...range, relativePeriod: !period.fixed });
-        const equipmentPage = await equipmentsApi.list({ search: "RB3", page: 1, page_size: 200 });
+        const selectedId = equipmentId ?? (await equipmentsApi.list({ search: "RB3", page: 1, page_size: 200 }))
+          .items.find(item => item.code.toUpperCase() === "RB3")?.id;
         if (disposed) return;
-        const equipment = equipmentPage.items.find(item => item.code.toUpperCase() === "RB3");
-        if (!equipment) throw new Error("Equipamento RB3 indisponível para esta conta.");
-        const sectionPage = await sectionsApi.list({ equipment_id: equipment.id, page: 1, page_size: 200 });
-        const sections = [...sectionPage.items];
-        for (let page = 2; !disposed && page <= sectionPage.pages; page += 1) {
-          sections.push(...(await sectionsApi.list({ equipment_id: equipment.id, page, page_size: 200 })).items);
+        if (!selectedId) throw new Error("Equipamento indisponível para esta conta.");
+        const sectionsReady = (async () => {
+          const first = await sectionsApi.list({ equipment_id: selectedId, page: 1, page_size: 200 });
+          if (disposed) return [];
+          const remaining = await Promise.all(Array.from({ length: Math.max(0, first.pages - 1) }, (_, index) =>
+            sectionsApi.list({ equipment_id: selectedId, page: index + 2, page_size: 200 }),
+          ));
+          const sections = [first, ...remaining].flatMap(page => page.items);
+          if (!disposed) setCatalogSections(sections.filter(section => section.active));
+          return sections;
+        })().catch(() => {
+          if (!disposed) setNotice("Não foi possível carregar os nomes das seções.");
+          return [];
+        });
+        if (!calculate) {
+          if (period.fixed) {
+            setNotice("Clique em Calcular para consultar as datas selecionadas.");
+            return;
+          }
+          let lastSaved: string | undefined;
+          async function readCached(id: number) {
+            try {
+              const saved = await cepApi.getPanelSnapshot(id, period.hours, lastSaved);
+              if (disposed) return;
+              setError("");
+              if (saved) {
+                lastSaved = saved.calculated_at;
+                setSnapshot({ result: saved.result, speed: saved.speed, updatedAt: new Date(saved.calculated_at), scheduled: true });
+                setNotice("");
+              } else if (!lastSaved) {
+                setNotice("Aguardando o primeiro cálculo automático. Você também pode clicar em Calcular.");
+              }
+            } catch (reason) {
+              if (!disposed) setError(reason instanceof Error ? reason.message : "Não foi possível carregar o cálculo salvo.");
+            } finally {
+              if (!disposed) cacheTimer = window.setTimeout(() => void readCached(id), 60000);
+            }
+          }
+          await readCached(selectedId);
+          return;
         }
-        if (disposed) return;
-        setCatalogSections(sections.filter(section => section.active));
-        const accepted = await cepApi.startAnalysis({
-          equipment_id: equipment.id, start_time: range.startTime, end_time: range.endTime,
+        const request = {
+          equipment_id: selectedId, start_time: range.startTime, end_time: range.endTime,
           align_recent_coverage: !period.fixed,
           use_registered_tag_limits: true,
+        };
+        const accepted = await cepApi.startAnalysis(request).catch(async reason => {
+          if (disposed || period.fixed || !(reason instanceof ApiError) || reason.code !== "HISTORICAL_DATA_NOT_LOADED") {
+            throw reason;
+          }
+          const saved = await cepApi.getPanelSnapshot(selectedId, period.hours);
+          if (disposed || !saved) throw reason;
+          const { period_start, period_end } = saved.result.summary;
+          setNotice(`O histórico ainda não cobre até agora. Recalculando o último intervalo disponível, até ${dateTime.format(new Date(period_end))}.`);
+          return cepApi.startAnalysis({
+            ...request, start_time: period_start, end_time: period_end, align_recent_coverage: false,
+          });
         });
         queryId = accepted.query_id;
         if (disposed) {
@@ -182,13 +232,20 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
           if (disposed) return;
           if (status.query_status === "completed") {
             terminal = true;
+            setNotice(current => current.startsWith("O histórico ainda")
+              ? "CEP recalculado para o último intervalo com histórico disponível." : current);
+            const updatedAt = new Date();
+            setSnapshot({ result: status, speed: null, updatedAt });
+            setProgress(null);
+            const sections = await sectionsReady;
+            if (disposed) return;
             const furnace = sections.find(section => section.active && normalize(section.code) === "FORNO");
             const speedVariable = status.variables.find(variable => variable.section_id === furnace?.id && isSpeed(variable))
               ?? status.variables.find(isSpeed);
             const speed = speedVariable
               ? await cepApi.getVariablePlot(queryId, speedVariable.variable_id).catch(() => null)
               : null;
-            if (!disposed) setSnapshot({ result: status, sections, speed, updatedAt: new Date() });
+            if (!disposed) setSnapshot({ result: status, speed, updatedAt });
             return;
           }
           if (status.query_status === "failed" || status.query_status === "cancelled") {
@@ -207,7 +264,6 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
       } finally {
         if (!disposed) {
           setProgress(null);
-          if (period.refresh) setNextRun(Date.now() + period.refresh * 60000);
         }
       }
     }
@@ -215,34 +271,73 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
     return () => {
       disposed = true;
       window.clearTimeout(pollingTimer);
+      window.clearTimeout(cacheTimer);
       wake?.();
       if (queryId && !terminal) void cepApi.cancelAnalysis(queryId).catch(() => {});
     };
-  }, [period, refresh]);
-
-  useEffect(() => {
-    if (nextRun === null) return;
-    setClock(Date.now());
-    const ticker = window.setInterval(() => setClock(Date.now()), 1000);
-    const timer = window.setTimeout(() => setRefresh(value => value + 1), Math.max(0, nextRun - Date.now()));
-    return () => { window.clearInterval(ticker); window.clearTimeout(timer); };
-  }, [nextRun]);
+  }, [period, manual, equipmentId]);
 
   useEffect(() => {
     if (!detail || !snapshot) return;
     let disposed = false;
     setDetailPlot(null);
     setDetailError("");
-    void cepApi.getVariablePlot(snapshot.result.query_id, detail.variable_id)
-      .then(plot => { if (!disposed) setDetailPlot(plot); })
-      .catch(() => { if (!disposed) setDetailError("Não foi possível carregar o detalhe da variável."); });
-    return () => { disposed = true; };
+    if (snapshot.scheduled && snapshot.speed?.variable_id === detail.variable_id) {
+      setDetailPlot(snapshot.speed);
+      return;
+    }
+    let temporaryQuery: string | undefined;
+    let completed = false;
+    async function loadPlot(result: Snapshot, variable: CepVariableResult) {
+      let queryId = result.result.query_id;
+      const variableId = variable.variable_id;
+      if (result.scheduled) {
+        const { period_start, period_end } = result.result.summary;
+        const accepted = await cepApi.startAnalysis({
+          equipment_id: variable.equipment_id,
+          section_id: variable.section_id,
+          start_time: period_start,
+          end_time: period_end,
+          use_registered_tag_limits: true,
+          ...(variableId > 0 ? { variable_ids: [variableId] } : { tag_id: -variableId }),
+        });
+        queryId = temporaryQuery = accepted.query_id;
+        if (disposed) {
+          void cepApi.cancelAnalysis(queryId).catch(() => {});
+          return;
+        }
+        while (!disposed) {
+          const status = await cepApi.getStatus(queryId);
+          if (status.query_status === "completed") {
+            completed = true;
+            const match = status.variables.find(item => item.variable_id === variableId);
+            if (!match) throw new Error("A variável não está mais disponível para este CEP.");
+            break;
+          }
+          if (status.query_status === "failed" || status.query_status === "cancelled") {
+            completed = true;
+            throw new Error("Não foi possível calcular o detalhe da variável.");
+          }
+          await new Promise(resolve => window.setTimeout(resolve, 800));
+        }
+      }
+      if (disposed) return;
+      const plot = await cepApi.getVariablePlot(queryId, variableId);
+      if (!disposed) setDetailPlot(plot);
+    }
+    void loadPlot(snapshot, detail).catch(reason => {
+      if (!disposed) setDetailError(reason instanceof Error ? reason.message : "Não foi possível carregar o detalhe da variável.");
+    });
+    return () => {
+      disposed = true;
+      if (temporaryQuery && !completed) void cepApi.cancelAnalysis(temporaryQuery).catch(() => {});
+    };
   }, [detail, snapshot]);
 
   const variables = snapshot?.result.variables ?? [];
   const ranked = [...variables].filter(item => evaluated(item) > 0)
     .sort((a, b) => b.non_conformant / evaluated(b) - a.non_conformant / evaluated(a));
-  const sectionNames = new Map(snapshot?.sections.map(section => [section.id, section.name]));
+  const sectionNames = new Map(catalogSections.map(section => [section.id, section.name]));
   const legacySections = new Map(widgets.flatMap(widget => {
     if (!widget.section) return [];
     const section = catalogSections.find(section => normalize(section.code) === widget.section
@@ -418,6 +513,8 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
         ["Medição", "value"], ["Limite inferior", "lower_limit"], ["Limite superior", "upper_limit"],
       ] as const).map(([name, field]) => ({
         name, type: "line", showSymbol: false, connectNulls: false,
+        lineStyle: field === "value" ? undefined : { color: "#dc3545" },
+        itemStyle: field === "value" ? undefined : { color: "#dc3545" },
         data: series.points.map(point => [Date.parse(point.timestamp), point[field] === -999 ? null : point[field]]),
       })),
     }} />;
@@ -499,11 +596,11 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
   }
 
   return <div ref={dashboard} className="rb3-dashboard">
-    <PageHeader title="RB3 · Processo Conforme" subtitle={snapshot
-      ? `${dateTime.format(new Date(snapshot.result.summary.period_start))} a ${dateTime.format(new Date(snapshot.result.summary.period_end))} · Atualizado às ${dateTime.format(snapshot.updatedAt)}`
-      : period.fixed ? "Período fixo selecionado" : `Últimas ${period.hours} horas`}
+    <PageHeader title={`${name} · Processo Conforme`} subtitle={snapshot
+      ? `${dateTime.format(new Date(snapshot.result.summary.period_start))} a ${dateTime.format(new Date(snapshot.result.summary.period_end))} · ${snapshot.scheduled ? "Referência automática" : "Calculado em"}: ${dateTime.format(snapshot.updatedAt)}`
+      : period.fixed ? "Período fixo selecionado" : period.hours === 720 ? "Últimos 30 dias" : period.hours === 168 ? "Últimos 7 dias" : `Últimas ${period.hours} horas`}
       actions={<div className="d-flex flex-wrap gap-2">
-        <Button variant="outline-secondary" disabled={progress !== null} onClick={() => setRefresh(value => value + 1)}>Atualizar</Button>
+        <Button variant="outline-secondary" disabled={progress !== null} onClick={() => setManual({ period })}>Calcular</Button>
         <Button variant="outline-secondary" onClick={() => { setFilterError(""); setFilterDraft(period); }}>Filtrar</Button>
         {editable && !gridDraft && <Button variant="primary" onClick={() => setGridDraft(measureGrid(placements))}>Editar grade</Button>}
         <Button variant="outline-secondary" onClick={() => {
@@ -511,8 +608,8 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
           void action?.catch(() => setGridError("Tela cheia indisponível."));
         }}>Tela cheia</Button>
       </div>} />
-    {nextRun !== null && <p className="small text-muted">Próxima atualização em {Math.max(0, Math.ceil((nextRun - clock) / 1000))} s</p>}
-    {progress !== null && <ProgressBar className="mb-3" animated now={progress} label={`Atualizando · ${progress}%`} />}
+    {notice && <Alert variant="info">{notice}</Alert>}
+    {progress !== null && <ProgressBar className="mb-3" animated now={progress} label={`Calculando · ${progress}%`} />}
     {error && <Alert variant="warning">{error}{snapshot && " Exibindo a última atualização bem-sucedida."}</Alert>}
     {gridError && <Alert variant="warning" dismissible onClose={() => setGridError("")}>{gridError}</Alert>}
     {gridDraft && <div className="d-flex flex-wrap align-items-center gap-2 mb-3">
@@ -540,7 +637,7 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
               : { gridColumn: `span ${item.size}`, minHeight: item.height }}>
             <header className="rb3-widget-header">
               <h2>{title}</h2>
-              {gridDraft && item.id.startsWith("indicator-") && <button type="button" className="rb3-remove-indicator"
+              {gridDraft && <button type="button" className="rb3-remove-indicator"
                 aria-label={`Remover ${title.toLowerCase()}`} title="Remover indicador"
                 onClick={() => setGridDraft(current => current?.filter(entry => entry.id !== item.id) ?? null)}>
                 <i className="bi bi-x-lg" aria-hidden="true" />
@@ -640,7 +737,7 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
               <optgroup label="Visualizações de dados">
                 {Object.entries(dashboardVisualizations).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </optgroup>
-              <optgroup label="Painel RB3">
+              <optgroup label="Painel de processo">
                 {widgets.slice(9).map(widget => <option key={widget.id} value={widget.id}>{widget.title}</option>)}
               </optgroup>
             </Form.Select>
@@ -722,7 +819,7 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
         setPeriod(filterDraft);
         setFilterDraft(null);
       }}>
-        <Modal.Header closeButton><Modal.Title>Filtrar painel RB3</Modal.Title></Modal.Header>
+        <Modal.Header closeButton><Modal.Title>Filtrar painel</Modal.Title></Modal.Header>
         <Modal.Body>
           {filterError && <Alert variant="danger">{filterError}</Alert>}
           <Form.Group controlId="rb3-period" className="mb-3">
@@ -737,7 +834,8 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
                 : { ...filterDraft, fixed: false, hours: Number(value), start: "", end: "" });
             }}>
               <option value={8}>Últimas 8 horas</option><option value={24}>Últimas 24 horas</option>
-              <option value={72}>Últimas 72 horas</option><option value="fixed">Datas fixas</option>
+              <option value={72}>Últimas 72 horas</option><option value={168}>Últimos 7 dias</option>
+              <option value={720}>Último mês (30 dias)</option><option value="fixed">Datas fixas</option>
             </Form.Select>
           </Form.Group>
           {filterDraft.fixed && <div className="row mb-3">
@@ -748,13 +846,7 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
               <Form.Control type="datetime-local" required value={filterDraft.end} onChange={event => setFilterDraft({ ...filterDraft, end: event.target.value })} />
             </Form.Group>
           </div>}
-          <Form.Group controlId="rb3-refresh">
-            <Form.Label>Atualização automática</Form.Label>
-            <Form.Select value={filterDraft.refresh} onChange={event => setFilterDraft({ ...filterDraft, refresh: Number(event.target.value) })}>
-              <option value={0}>Desativada</option><option value={5}>A cada 5 minutos</option>
-              <option value={15}>A cada 15 minutos</option><option value={30}>A cada 30 minutos</option>
-            </Form.Select>
-          </Form.Group>
+          <p className="small text-muted mb-0">Os períodos predefinidos são calculados a cada 15 minutos.</p>
         </Modal.Body>
         <Modal.Footer>
           <Button variant="outline-secondary" onClick={() => setFilterDraft(defaults)}>Restaurar padrão</Button>
@@ -765,8 +857,46 @@ export function Rb3Dashboard({ dashboardId, editable }: { dashboardId: string; e
     <Modal show={detail !== null} size="lg" onHide={() => setDetail(null)}>
       <Modal.Header closeButton><Modal.Title>{detail?.name}</Modal.Title></Modal.Header>
       <Modal.Body>
-        {detailError ? <Alert variant="warning">{detailError}</Alert> : detailPlot ? trend(detailPlot) : <p>Carregando detalhe...</p>}
+        {detailError ? <Alert variant="warning">{detailError}</Alert> : detailPlot && snapshot && detail
+          ? <DetailChart key={detail.variable_id} series={detailPlot} start={snapshot.result.summary.period_start}
+              end={snapshot.result.summary.period_end} />
+          : <p>Carregando detalhe...</p>}
       </Modal.Body>
+      {detail?.reading_tag_id && snapshot && <Modal.Footer>
+        <Button as="a" target="_blank" rel="noopener noreferrer" href={`/analises/visualizacao?${new URLSearchParams({
+          equipment: String(detail.equipment_id), section: String(detail.section_id), tag: String(detail.reading_tag_id),
+          start: snapshot.result.summary.period_start, end: snapshot.result.summary.period_end,
+        })}`}>Abrir na Visualização de Dados ↗</Button>
+      </Modal.Footer>}
     </Modal>
   </div>;
+}
+
+function DetailChart({ series, start, end }: { series: CepVariableSeries; start: string; end: string }) {
+  const [visible, setVisible] = useState<{ start: Date; end: Date } | null>(null);
+  const chart = buildChartData({
+    start_time: start, end_time: end, mode: "recorded", errors: [],
+    series: ([
+      ["Medição", "value"], ["Limite inferior", "lower_limit"], ["Limite superior", "upper_limit"],
+    ] as const).map(([label, field], index) => ({
+      tag_id: index + 1, tag_name: label, display_name: label, equipment: null, section: null,
+      variable_type: null, unit: null, data_type: "REAL",
+      points: series.points.map(point => ({
+        timestamp: point.timestamp, value: point[field] === -999 ? null : point[field],
+        good: true, questionable: false, substituted: false,
+      })),
+    })),
+  }, { ignoreBadQuality: false });
+  const [measurement, ...limits] = chart.series;
+  return <TimeSeriesChart chart={{ ...chart, series: measurement ? [measurement] : [] }}
+    limitSeries={limits.map(limit => ({ ...limit, color: "#dc3545" }))}
+    equipment={null} start={visible?.start ?? new Date(start)} end={visible?.end ?? new Date(end)}
+    baseStart={new Date(start)} baseEnd={new Date(end)} isZoomed={visible !== null}
+    viewportControlled
+    onVisibleWindowChange={(windowStart, windowEnd) => {
+      setVisible({ start: windowStart, end: windowEnd });
+      return "applied";
+    }}
+    onRestoreInitialZoom={() => setVisible(null)}
+    mode="recorded" visualization="line" enableZoomKeyboardUndo titleLabel={series.variable_name} />;
 }

@@ -1,16 +1,7 @@
+import { lazy } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 
 import { MainLayout } from "./layouts/MainLayout";
-import { DashboardMenuPage, DashboardEntryPage } from "./pages/DashboardMenuPage";
-import { KanbanPage } from "./pages/KanbanPage";
-import { DashboardPage } from "./pages/DashboardPage";
-import { EquipmentsPage } from "./pages/EquipmentsPage";
-import { SectionsPage } from "./pages/SectionsPage";
-import { VariableTypesPage } from "./pages/VariableTypesPage";
-import { PiTagsPage } from "./pages/PiTagsPage";
-import { DatabaseTagsPage } from "./pages/DatabaseTagsPage";
-import { DataVisualizationPage } from "./pages/DataVisualizationPage";
-import { CepAnalysisPage } from "./pages/CepAnalysisPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { roleHome } from "./auth/permissions";
@@ -18,10 +9,29 @@ import { useAuth } from "./auth/AuthContext";
 import { AuthProvider } from "./auth/AuthContext";
 import { ProtectedRoute } from "./auth/ProtectedRoute";
 import { LoginPage } from "./pages/LoginPage";
-import { AdminUsersPage } from "./pages/AdminUsersPage";
 import { RequiredPasswordChangePage } from "./pages/RequiredPasswordChangePage";
-import { HistoricalReloadPage } from "./pages/HistoricalReloadPage";
-import { DatabaseHealthPage } from "./pages/DatabaseHealthPage";
+
+const loadDashboardMenu = () => import("./pages/DashboardMenuPage");
+const DashboardMenuPage = lazy(() => loadDashboardMenu().then(module => ({ default: module.DashboardMenuPage })));
+const DashboardEntryPage = lazy(() => loadDashboardMenu().then(module => ({ default: module.DashboardEntryPage })));
+const DashboardPage = lazy(() => import("./pages/DashboardPage").then(module => ({ default: module.DashboardPage })));
+const EquipmentsPage = lazy(() => import("./pages/EquipmentsPage").then(module => ({ default: module.EquipmentsPage })));
+const SectionsPage = lazy(() => import("./pages/SectionsPage").then(module => ({ default: module.SectionsPage })));
+const VariableTypesPage = lazy(() => import("./pages/VariableTypesPage").then(module => ({ default: module.VariableTypesPage })));
+const PiTagsPage = lazy(() => import("./pages/PiTagsPage").then(module => ({ default: module.PiTagsPage })));
+const DatabaseTagsPage = lazy(() => import("./pages/DatabaseTagsPage").then(module => ({ default: module.DatabaseTagsPage })));
+const CepAnalysisPage = lazy(() => import("./pages/CepAnalysisPage").then(module => ({ default: module.CepAnalysisPage })));
+const KanbanPage = lazy(() => import("./pages/KanbanPage").then(module => ({ default: module.KanbanPage })));
+const AdminUsersPage = lazy(() => import("./pages/AdminUsersPage").then(module => ({ default: module.AdminUsersPage })));
+const HistoricalReloadPage = lazy(() => import("./pages/HistoricalReloadPage").then(module => ({ default: module.HistoricalReloadPage })));
+const DatabaseHealthPage = lazy(() => import("./pages/DatabaseHealthPage").then(module => ({ default: module.DatabaseHealthPage })));
+
+const loadDataVisualization = () => import("./pages/DataVisualizationPage");
+// Prepare the requested screen while the new tab validates the session.
+if (window.location.pathname.replace(/\/$/, "") === "/analises/visualizacao") {
+  void loadDataVisualization().catch(() => {});
+}
+const DataVisualizationPage = lazy(() => loadDataVisualization().then(module => ({ default: module.DataVisualizationPage })));
 
 function RoleHome() {
   const { user } = useAuth();

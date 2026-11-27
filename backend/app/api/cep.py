@@ -126,6 +126,9 @@ def _load_and_materialize(
     if request.variable_ids is not None:
         query = query.filter(CepVariable.id.in_(request.variable_ids))
 
+    if request.tag_id is not None:
+        query = query.filter(CepVariable.reading_tag_id == request.tag_id)
+
     cep_variables = query.all()
 
     if not cep_variables and request.use_registered_tag_limits and request.equipment_id is not None and request.variable_ids is None:
@@ -146,6 +149,8 @@ def _load_and_materialize(
         )
         if request.section_id is not None:
             registered_tags = registered_tags.where(PiTag.section_id == request.section_id)
+        if request.tag_id is not None:
+            registered_tags = registered_tags.where(PiTag.id == request.tag_id)
         cep_variables = [
             CepVariable(
                 id=-tag.id, code=tag.pi_tag_name, name=tag.display_name,
@@ -370,6 +375,44 @@ def _validate_historical_coverage(db: Session, materialized: MaterializedAnalysi
         })
 
 
+def prepare_analysis(db: Session, payload: CepAnalysisRequest):
+    # 1. Validate timezone (structural — 422)
+    _validate_timezone(payload.start_time, "start_time")
+    _validate_timezone(payload.end_time, "end_time")
+
+    # 2. Validate period (semantic — 400)
+    _validate_period(payload.start_time, payload.end_time)
+
+    # 3. Normalize to UTC
+    start_utc = payload.start_time.astimezone(UTC)
+    end_utc = payload.end_time.astimezone(UTC)
+    payload.start_time = start_utc
+    payload.end_time = end_utc
+
+    materialized = _load_and_materialize(db, payload)
+    try:
+        _validate_historical_coverage(db, materialized)
+    except HistoricalDataNotLoadedError as exc:
+        if not payload.align_recent_coverage:
+            raise
+        tags = exc.details["affected_tags"]
+        intervals = [interval for tag in tags for interval in tag["intervals"]]
+        # Only shift a rolling period for a short unconfirmed tail. Internal
+        # gaps still require recovery and absolute requests keep exact dates.
+        if not intervals or any(not tag["intervals"] for tag in tags) or any(
+            datetime.fromisoformat(interval["end"]) != end_utc for interval in intervals
+        ):
+            raise
+        covered_end = min(datetime.fromisoformat(interval["start"]) for interval in intervals)
+        if end_utc - covered_end > timedelta(minutes=15):
+            raise
+        payload.end_time = covered_end
+        payload.start_time = covered_end - (end_utc - start_utc)
+        _validate_historical_coverage(db, materialized)
+    provider = TimescaleCepProvider(db, materialized.unique_tags, SessionLocal)
+    return materialized, provider
+
+
 @router.post(
     "/analyze",
     status_code=202,
@@ -387,45 +430,7 @@ async def create_analysis(
     registry: QueryRegistry = Depends(get_query_registry_dep),
 ) -> CepAnalysisAccepted | JSONResponse:
     """Start a new CEP analysis (asynchronous)."""
-    # 1. Validate timezone (structural — 422)
-    _validate_timezone(payload.start_time, "start_time")
-    _validate_timezone(payload.end_time, "end_time")
-
-    # 2. Validate period (semantic — 400)
-    _validate_period(payload.start_time, payload.end_time)
-
-    # 3. Normalize to UTC
-    start_utc = payload.start_time.astimezone(UTC)
-    end_utc = payload.end_time.astimezone(UTC)
-    payload.start_time = start_utc
-    payload.end_time = end_utc
-
-    # 4. Load and materialize CepVariable (semantic — 422)
-    def prepare():
-        materialized = _load_and_materialize(db, payload)
-        try:
-            _validate_historical_coverage(db, materialized)
-        except HistoricalDataNotLoadedError as exc:
-            if not payload.align_recent_coverage:
-                raise
-            tags = exc.details["affected_tags"]
-            intervals = [interval for tag in tags for interval in tag["intervals"]]
-            # Only shift a rolling period for a short unconfirmed tail. Internal
-            # gaps still require recovery and absolute requests keep exact dates.
-            if not intervals or any(not tag["intervals"] for tag in tags) or any(
-                datetime.fromisoformat(interval["end"]) != end_utc for interval in intervals
-            ):
-                raise
-            covered_end = min(datetime.fromisoformat(interval["start"]) for interval in intervals)
-            if end_utc - covered_end > timedelta(minutes=15):
-                raise
-            payload.end_time = covered_end
-            payload.start_time = covered_end - (end_utc - start_utc)
-            _validate_historical_coverage(db, materialized)
-        provider = TimescaleCepProvider(db, materialized.unique_tags, SessionLocal)
-        return materialized, provider
-
-    materialized, provider = await asyncio.to_thread(prepare)
+    materialized, provider = await asyncio.to_thread(prepare_analysis, db, payload)
 
     # 5. Generate query_id
     query_id = str(uuid.uuid4())
@@ -644,3 +649,48 @@ async def cancel_analysis(
         completed_variables=entry.completed_variables,
         total_variables=entry.total_variables,
     )
+
+
+@router.put("/panel/{equipment_id}/schedule")
+def enable_panel_schedule(equipment_id: int, db: Session = Depends(get_db_session)) -> dict[str, bool]:
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    from app.models.cep_panel_snapshot import CepPanelSnapshot
+    from app.services.cep_panel_scheduler import PRESETS
+
+    equipment = db.get(Equipment, equipment_id)
+    if equipment is None or not equipment.active:
+        raise NotFoundError("Equipamento ativo não encontrado.")
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    db.execute(insert(CepPanelSnapshot).values([
+        {"equipment_id": equipment_id, "hours": hours} for hours in PRESETS
+    ]).on_conflict_do_nothing(index_elements=["equipment_id", "hours"]))
+    db.commit()
+    return {"enabled": True}
+
+
+@router.get("/panel/{equipment_id}/snapshot")
+def get_panel_snapshot(
+    equipment_id: int, hours: int, after: datetime | None = None, db: Session = Depends(get_db_session),
+):
+    from app.models.cep_panel_snapshot import CepPanelSnapshot
+    from app.services.cep_panel_scheduler import PRESETS
+
+    if hours not in PRESETS:
+        raise ValidationError("Período predefinido não disponível.")
+    query = select(CepPanelSnapshot).where(
+        CepPanelSnapshot.equipment_id == equipment_id,
+        CepPanelSnapshot.hours == hours,
+        CepPanelSnapshot.calculated_at.is_not(None),
+    )
+    if after is not None:
+        _validate_timezone(after, "after")
+        query = query.where(CepPanelSnapshot.calculated_at > after.astimezone(UTC))
+    row = db.scalar(query)
+    if row is None or row.payload is None:
+        return None
+    timestamp = row.calculated_at
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    return {**row.payload, "calculated_at": timestamp.astimezone(UTC).isoformat()}
