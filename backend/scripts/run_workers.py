@@ -9,12 +9,29 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
+import os
+import socket
 
 from app.core.logging import configure_logging
 from app.workers.backfill_worker import run_backfill_loop
 from app.workers.deletion_worker import run_deletion_loop
 from app.workers.ingestion_worker import run_ingestion_loop
 from app.integrations.pi.manager import shutdown_pi_provider, startup_pi_provider
+
+
+def notify_ingestion_watchdog() -> None:
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address or not os.environ.get("WATCHDOG_USEC"):
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(b"WATCHDOG=1", address)
+    except OSError:
+        logging.getLogger("workers.run").exception("ingestion_watchdog_notification_failed")
 
 
 async def main(
@@ -28,7 +45,10 @@ async def main(
     try:
         tasks = []
         if worker in {"all", "ingestion"}:
-            tasks.append(run_ingestion_loop(interval or 10, once=once))
+            tasks.append(run_ingestion_loop(
+                interval or 10, once=once,
+                on_cycle_completed=notify_ingestion_watchdog if worker == "ingestion" and not once else None,
+            ))
         if worker in {"all", "backfill"}:
             backfill_options = {"once": once}
             if admin_only:
@@ -41,10 +61,13 @@ async def main(
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for i, result in enumerate(results):
             if isinstance(result, Exception):
-                import logging
                 logging.getLogger("workers.run").error(
                     "worker_task_failed index=%d error=%s", i, str(result)[:500],
                 )
+                if worker == "ingestion":
+                    raise result
+        if worker == "ingestion" and not once:
+            raise RuntimeError("Continuous ingestion worker exited unexpectedly")
     finally:
         await shutdown_pi_provider()
 

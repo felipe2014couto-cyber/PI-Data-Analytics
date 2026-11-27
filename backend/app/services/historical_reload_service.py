@@ -112,24 +112,33 @@ class HistoricalReloadService:
         self.validate_period(payload.start_time, payload.end_time)
         if payload.mode != "recorded":
             raise ValidationError("A recarga histórica aceita somente RECORDED.")
+        jobs = self.queue_windows(
+            [(tag.id, payload.start_time, payload.end_time) for tag in self._tags(payload)],
+            missing_only=payload.missing_only,
+        )
+        self.db.commit()
+        for job in jobs:
+            self.db.refresh(job)
+        return jobs
+
+    def queue_windows(
+        self, requests: list[tuple[int, datetime, datetime]], *, missing_only: bool,
+    ) -> list[PiBackfillJob]:
+        """Stage reload jobs in the caller's transaction."""
         mode, seconds = "RECORDED", None
-        tags = self._tags(payload)
         jobs: list[PiBackfillJob] = []
-        for tag in sorted(tags, key=lambda item: item.id):
+        for tag_id, start, end in sorted(requests):
             if self.db.bind is not None and self.db.bind.dialect.name == "postgresql":
-                # Serialize requests for one tag so two admins cannot both
-                # enqueue the same missing interval concurrently.
-                self.db.execute(text("SELECT pg_advisory_xact_lock(2147483001, :tag_id)"), {"tag_id": tag.id})
-            start, end = payload.start_time, payload.end_time
+                self.db.execute(text("SELECT pg_advisory_xact_lock(2147483001, :tag_id)"), {"tag_id": tag_id})
             active_jobs = select(PiBackfillJob).where(
-                PiBackfillJob.tag_id == tag.id,
+                PiBackfillJob.tag_id == tag_id,
                 PiBackfillJob.mode == mode,
                 PiBackfillJob.interval_seconds == seconds,
                 PiBackfillJob.status.in_(("PENDING", "RUNNING", "PAUSED")),
             )
             windows = [(start, end, "PENDING")]
-            if payload.missing_only:
-                gaps = CoverageService.get_missing_intervals(self.db, tag.id, start, end, mode, seconds)
+            if missing_only:
+                gaps = CoverageService.get_missing_intervals(self.db, tag_id, start, end, mode, seconds)
                 scheduled = self.db.scalars(active_jobs.where(
                     PiBackfillJob.target_start < end, PiBackfillJob.target_end > start,
                     PiBackfillJob.status != "PAUSED",
@@ -159,15 +168,12 @@ class HistoricalReloadService:
                     jobs.append(duplicate)
                     continue
                 job = PiBackfillJob(
-                    tag_id=tag.id, mode=mode, interval_seconds=seconds,
+                    tag_id=tag_id, mode=mode, interval_seconds=seconds,
                     target_start=left, target_end=right, next_start=left, checkpoint_start=left,
                     stage=stage, status="PENDING",
                 )
                 self.db.add(job)
                 jobs.append(job)
-        self.db.commit()
-        for job in jobs:
-            self.db.refresh(job)
         return jobs
 
     def list(self, limit: int = 100) -> list[PiBackfillJob]:

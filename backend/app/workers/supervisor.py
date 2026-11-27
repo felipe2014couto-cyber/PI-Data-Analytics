@@ -122,20 +122,18 @@ class _AdvisoryLock:
                 self._acquired = True
                 return True
 
-            # Use a raw DBAPI connection outside the ORM pool so this lock
-            # does not interfere with ORM transactions and remains held for
-            # the lifetime of the connection.
+            # Reserve a connection from the pool for this session lock.
             raw = engine.raw_connection()
             try:
                 cursor = raw.cursor()
                 cursor.execute("SELECT pg_try_advisory_lock(%s)", (self._lock_key,))
                 result = cursor.fetchone()
                 if result and result[0]:
+                    # Commit the transaction before publishing ownership.
+                    # The session lock remains held after this commit.
+                    raw.commit()
                     self._conn = raw
                     self._acquired = True
-                    # Important: commit so the lock is session-level, not
-                    # transaction-level.
-                    raw.commit()
                     logger.info(
                         "leader_acquired lock=%s name=%s owner=%s",
                         self._lock_key, self._name, OWNER_ID,
@@ -145,7 +143,11 @@ class _AdvisoryLock:
                     raw.close()
                     return False
             except Exception:
-                raw.close()
+                # The server may have granted the lock before commit failed.
+                try:
+                    raw.invalidate()
+                finally:
+                    raw.close()
                 raise
         except Exception:
             logger.debug("advisory_lock_acquire_failed key=%d", self._lock_key, exc_info=True)
@@ -185,6 +187,7 @@ class _AdvisoryLock:
             cursor = self._conn.cursor()
             cursor.execute("SELECT pg_backend_pid()")
             row = cursor.fetchone()
+            self._conn.commit()
             return row[0] if row else None
         except Exception:
             return None

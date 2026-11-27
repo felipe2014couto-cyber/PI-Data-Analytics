@@ -84,7 +84,7 @@ class HistoricalLimitLookup(StateLookup):
 
 def classify_sample(value, lower, upper):
     """None means ineligible; both endpoints are inclusive."""
-    if any(isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item) for item in (value, lower, upper)) or lower > upper:
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item) or item == -999 for item in (value, lower, upper)) or lower > upper:
         return None
     return lower <= value <= upper
 

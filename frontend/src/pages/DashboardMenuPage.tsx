@@ -9,12 +9,7 @@ import { cepApi, equipmentsApi } from "../api";
 import type { Equipment } from "../types";
 import { NotFoundPage } from "./NotFoundPage";
 
-export interface DashboardItem {
-  id: string;
-  name: string;
-  parentId: string | null;
-  equipmentId?: number;
-}
+import type { DashboardItem } from "../utils/dashboardMenu";
 
 export interface DashboardMenuContext {
   dashboards: DashboardItem[];
@@ -116,7 +111,8 @@ export function DashboardMenuPage() {
         try {
           const selected = equipmentId ? Number(equipmentId) : undefined;
           if (selected) await cepApi.enablePanelSchedule(selected);
-          const item = { id: editing ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join(""), name: trimmed, parentId: parentId || null, equipmentId: selected };
+          const current = dashboards.find(entry => entry.id === editing);
+          const item: DashboardItem = { kind: current?.kind, id: editing ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join(""), name: trimmed, parentId: parentId || null, equipmentId: selected };
           persist(editing ? dashboards.map(entry => entry.id === editing ? item : entry) : [...dashboards, item]);
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : "Não foi possível ativar o cálculo automático.");
@@ -140,7 +136,7 @@ export function DashboardMenuPage() {
           </Form.Group>
           <Form.Group className="col-md" controlId="dashboard-equipment">
             <Form.Label>Equipamento do painel Processo Conforme</Form.Label>
-            <Form.Select value={equipmentId} onChange={event => setEquipmentId(event.target.value)}>
+            <Form.Select disabled={dashboards.some(item => item.id === editing && item.kind === "folder")} value={equipmentId} onChange={event => setEquipmentId(event.target.value)}>
               <option value="">Sem painel de processo</option>
               {equipment.map(item => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}
             </Form.Select>
@@ -163,7 +159,14 @@ export function DashboardEntryPage() {
   const { dashboards } = useOutletContext<DashboardMenuContext>();
   const item = dashboards.find(entry => entry.id === dashboardId);
   if (!item) return <NotFoundPage />;
-  if (item.equipmentId || item.name.trim().toUpperCase() === "RB3") return <Rb3Dashboard key={`${item.id}:${item.equipmentId}`} dashboardId={item.id} equipmentId={item.equipmentId} name={item.name} editable={canManage(user?.role)} />;
+  if (item.kind !== "folder" && (item.equipmentId || item.kind === "rb3-process")) {
+    const parent = dashboards.find(entry => entry.id === item.parentId);
+    const title = item.kind === "rb3-process"
+      ? `${parent?.name ?? "RB3"} · ${item.name}`
+      : `${item.name} · Processo Conforme`;
+    return <Rb3Dashboard key={`${item.id}:${item.equipmentId}`} dashboardId={item.id}
+      equipmentId={item.equipmentId} name={title} editable={canManage(user?.role)} />;
+  }
   const children = dashboards.filter(entry => entry.parentId === item.id);
   return <>
     <PageHeader title={item.name} />

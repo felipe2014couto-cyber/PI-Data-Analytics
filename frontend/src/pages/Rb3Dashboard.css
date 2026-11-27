@@ -115,6 +115,11 @@
 .rb3-grid--free > .rb3-widget { position: absolute; }
 .rb3-grid--free .rb3-widget-body { min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .rb3-widget--active { z-index: 2; outline: 2px solid #4387c7; }
+.rb3-widget--clickable { cursor: pointer; }
+.rb3-widget--clickable:focus-visible { outline: 2px solid #2674c8; outline-offset: 2px; }
+.rb3-indicator-ranking { max-height: min(65vh, 38rem); overflow: auto; }
+.rb3-indicator-ranking thead { position: sticky; top: 0; z-index: 1; background: #fff; }
+.rb3-conformity-progress { width: 6rem; min-width: 3rem; height: 0.5rem; }
 .rb3-drag { background: transparent; border: 0; padding: 0 0.2rem; touch-action: none; }
 
 

@@ -1,17 +1,18 @@
-import { TimeSeriesChart } from "../components/TimeSeriesChart";
-import { buildChartData } from "../utils/chartData";
+import { flushSync } from "react-dom";
 import { ApiError } from "../api/http";
-import { useEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Alert, Button, Form, Modal, ProgressBar } from "react-bootstrap";
 import { cepApi, equipmentsApi, sectionsApi } from "../api";
 import { DashboardTagFields, DashboardTagVisualization, dashboardVisualizations, emptyTagVisualization } from "../components/DashboardTagVisualization";
 import type { TagVisualization } from "../components/DashboardTagVisualization";
-import { EChartsWrapper } from "../components/EChartsWrapper";
+import { LazyDashboardChart } from "../components/LazyDashboardChart";
 import { PageHeader } from "../components/PageHeader";
 import type { CepAnalysisResult, CepVariableResult, CepVariableSeries, Section } from "../types";
 import { APPLICATION_TIMEZONE, formatDateTimeLocal, resolveTimePeriod } from "../utils/timePeriod";
 import "./Rb3Dashboard.css";
+
+const DetailChart = lazy(() => import("./Rb3DetailChart"));
 
 const widgets = [
   { id: "overall", title: "Conformidade geral", size: 4, target: 90 },
@@ -42,12 +43,32 @@ const lightBands = [
   { key: "above", label: "Acima do limite superior" },
 ] as const;
 const defaultLight = { enabled: false, lower: "50", upper: "80", below: "#dc3545", within: "#ffc107", above: "#198754" };
-type CepCardSettings = { goal: string; light: typeof defaultLight };
-type Placement = { id: string; size: number; height?: number; rect?: Rectangle; indicatorId?: string; title?: string; value?: string; unit?: string; tagVisualization?: TagVisualization; cepSettings?: CepCardSettings };
-type CardDraft = { id: string; title: string; contentId: string; value: string; unit: string; tagVisualization: TagVisualization; cepSettings: CepCardSettings };
+type CepBase = "cyclic" | "unit";
+type CepCardSettings = { base?: CepBase; goal: string; light: typeof defaultLight };
+const rankingColumns = [
+  { id: "evaluated", label: "Avaliadas" },
+  { id: "conformity", label: "Conformidade (%)" },
+  { id: "ooc", label: "OOC (%)" },
+  { id: "meanError", label: "Erro médio" },
+  { id: "cp", label: "Cp" },
+  { id: "cpk", label: "Cpk" },
+] as const;
+type RankingColumn = typeof rankingColumns[number]["id"];
+const defaultRankingColumns: RankingColumn[] = rankingColumns.filter(column => column.id !== "conformity").map(column => column.id);
+type Placement = { rankingColumns?: RankingColumn[]; id: string; size: number; height?: number; rect?: Rectangle; indicatorId?: string; title?: string; value?: string; unit?: string; tagVisualization?: TagVisualization; cepSettings?: CepCardSettings };
+type CardDraft = { rankingColumns: RankingColumn[]; id: string; title: string; contentId: string; value: string; unit: string; tagVisualization: TagVisualization; cepSettings: CepCardSettings };
 const resizeEdges = ["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const;
 type ResizeEdge = typeof resizeEdges[number];
-type Gesture = { mode: "move" | ResizeEdge; x: number; y: number; rect: Rectangle; canvasWidth: number; placements: Placement[] };
+type Gesture = {
+  mode: "move" | ResizeEdge;
+  x: number; y: number; rect: Rectangle; canvasWidth: number;
+  placements: Placement[];
+  preview: Placement[];
+  frame: number | null;
+  elements: Map<string, HTMLElement>;
+  body?: HTMLElement;
+  canvas: HTMLDivElement;
+};
 type Period = { hours: number; start: string; end: string; fixed: boolean };
 type Snapshot = { result: CepAnalysisResult; speed: CepVariableSeries | null; updatedAt: Date; scheduled?: boolean };
 const defaults: Period = { hours: 24, start: "", end: "", fixed: false };
@@ -61,6 +82,7 @@ const isSpeed = (variable: CepVariableResult) => /VELOCIDADE|^VEL$/i.test(variab
   || /_VEL_PROC_/i.test(variable.reading_tag_name ?? "");
 
 const CARD_GAP = 8;
+const emptyVariables: CepVariableResult[] = [];
 
 function pushNeighbors(items: Placement[], id: string, rectangle: Rectangle, direction: 1 | -1): Placement[] {
   const occupied = [rectangle];
@@ -97,7 +119,6 @@ function readLayout(key: string): Placement[] {
     if (!Array.isArray(raw)) return layout;
     const stored: Placement[] = raw.filter(item => item && typeof item.id === "string" && !item.id.startsWith("shape-"));
     if (new Set(stored.map(item => item.id)).size === stored.length
-      && layout.every(widget => stored.some(item => item.id === widget.id))
       && stored.every(item => (widgets.some(widget => widget.id === item.id) || item.id.startsWith("indicator-"))
         && (item.indicatorId === undefined || item.indicatorId === newIndicatorId || item.indicatorId === manualValueId || item.indicatorId === tagDataId
           || isSectionIndicator(item.indicatorId) || widgets.some(widget => widget.id === item.indicatorId))
@@ -124,13 +145,13 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   const grid = useRef<HTMLDivElement>(null);
   const newIndicator = useRef<string | null>(null);
   const gesture = useRef<Gesture | null>(null);
-  const [activeWidget, setActiveWidget] = useState<string | null>(null);
   const [period, setPeriod] = useState(defaults);
   const [filterDraft, setFilterDraft] = useState<Period | null>(null);
   const [filterError, setFilterError] = useState("");
   const [gridError, setGridError] = useState("");
   const [range, setRange] = useState<{ startTime: string; endTime: string; relativePeriod: boolean } | null>(null);
   const [catalogSections, setCatalogSections] = useState<Section[]>([]);
+  const [loadingSnapshot, setLoadingSnapshot] = useState(true);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
   const [progress, setProgress] = useState<number | null>(null);
@@ -139,6 +160,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   const [detail, setDetail] = useState<CepVariableResult | null>(null);
   const [detailPlot, setDetailPlot] = useState<CepVariableSeries | null>(null);
   const [detailError, setDetailError] = useState("");
+  const [indicatorRanking, setIndicatorRanking] = useState<{ id: string; title: string; base?: CepBase } | null>(null);
   const dashboard = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -149,6 +171,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     let pollingTimer: number | undefined;
     const calculate = manual?.period === period;
     setProgress(calculate ? 0 : null);
+    setLoadingSnapshot(!calculate && !period.fixed);
     setNotice("");
     setError("");
     if (!calculate) setSnapshot(null);
@@ -184,6 +207,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
             return;
           }
           let lastSaved: string | undefined;
+          let lastCoveredEnd: string | undefined;
           async function readCached(id: number) {
             try {
               const saved = await cepApi.getPanelSnapshot(id, period.hours, lastSaved);
@@ -191,15 +215,23 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
               setError("");
               if (saved) {
                 lastSaved = saved.calculated_at;
+                lastCoveredEnd = saved.result.summary.period_end;
                 setSnapshot({ result: saved.result, speed: saved.speed, updatedAt: new Date(saved.calculated_at), scheduled: true });
+              }
+              const quarterHour = 15 * 60 * 1000;
+              const reference = Math.floor(Date.now() / quarterHour) * quarterHour;
+              if (lastCoveredEnd && Date.parse(lastCoveredEnd) >= reference) {
                 setNotice("");
-              } else if (!lastSaved) {
-                setNotice("Aguardando o primeiro cálculo automático. Você também pode clicar em Calcular.");
+              } else {
+                setNotice(`Aguardando dados ou cálculo para a referência de ${dateTime.format(reference)}.`);
               }
             } catch (reason) {
               if (!disposed) setError(reason instanceof Error ? reason.message : "Não foi possível carregar o cálculo salvo.");
             } finally {
-              if (!disposed) cacheTimer = window.setTimeout(() => void readCached(id), 60000);
+              if (!disposed) {
+                setLoadingSnapshot(false);
+                cacheTimer = window.setTimeout(() => void readCached(id), 60000);
+              }
             }
           }
           await readCached(selectedId);
@@ -264,6 +296,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
       } finally {
         if (!disposed) {
           setProgress(null);
+          setLoadingSnapshot(false);
         }
       }
     }
@@ -282,10 +315,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     let disposed = false;
     setDetailPlot(null);
     setDetailError("");
-    if (snapshot.scheduled && snapshot.speed?.variable_id === detail.variable_id) {
-      setDetailPlot(snapshot.speed);
-      return;
-    }
+    if (snapshot.scheduled && snapshot.speed?.variable_id === detail.variable_id) return;
     let temporaryQuery: string | undefined;
     let completed = false;
     async function loadPlot(result: Snapshot, variable: CepVariableResult) {
@@ -334,10 +364,28 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     };
   }, [detail, snapshot]);
 
-  const variables = snapshot?.result.variables ?? [];
-  const ranked = [...variables].filter(item => evaluated(item) > 0)
-    .sort((a, b) => b.non_conformant / evaluated(b) - a.non_conformant / evaluated(a));
-  const sectionNames = new Map(catalogSections.map(section => [section.id, section.name]));
+  const variables = snapshot?.result.variables ?? emptyVariables;
+  const ranked = useMemo(() => variables.filter(item => evaluated(item) > 0)
+    .sort((a, b) => b.non_conformant / evaluated(b) - a.non_conformant / evaluated(a)), [variables]);
+  const countsFor = (item: CepVariableResult, base?: CepBase) => {
+    if (base === "unit") {
+      const counts = snapshot?.result.dashboard_metrics?.base_unit_by_variable?.[item.variable_id];
+      return { conformant: counts?.conformity_sum ?? 0, total: counts?.evaluated ?? 0 };
+    }
+    return { conformant: item.conformant, total: evaluated(item) };
+  };
+  const indicatorRankingRows = indicatorRanking
+    ? variables.filter(item => indicatorRanking.id === "overall"
+      || indicatorRanking.id === "speed" && isSpeed(item)
+      || sectionIndicatorId(item.section_id) === indicatorRanking.id)
+      .map(item => ({ item, ...countsFor(item, indicatorRanking.base) }))
+      .filter(row => row.total > 0)
+      .sort((a, b) => a.conformant / a.total - b.conformant / b.total)
+    : [];
+  const indicatorRankingEvaluated = indicatorRankingRows.reduce((sum, row) => sum + row.total, 0);
+  const indicatorRankingConformant = indicatorRankingRows.reduce((sum, row) => sum + row.conformant, 0);
+  const unitRanking = indicatorRanking?.base === "unit";
+  const sectionNames = useMemo(() => new Map(catalogSections.map(section => [section.id, section.name])), [catalogSections]);
   const legacySections = new Map(widgets.flatMap(widget => {
     if (!widget.section) return [];
     const section = catalogSections.find(section => normalize(section.code) === widget.section
@@ -414,6 +462,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     const contentId = resolveIndicator(item.indicatorId ?? item.id);
     const indicator = cepIndicators.find(widget => widget.id === contentId);
     setCardDraft({
+      rankingColumns: item.rankingColumns ?? defaultRankingColumns,
       cepSettings: item.cepSettings ?? { goal: String(indicator?.target ?? ""), light: defaultLight },
       id: item.id, title: item.title ?? "", contentId: availableWidgets.some(widget => widget.id === contentId) || [manualValueId, tagDataId].includes(contentId)
         ? contentId : newIndicatorId,
@@ -421,20 +470,56 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     });
   }
 
-  function changeRect(id: string, rect: Rectangle, direction: 1 | -1 = 1, baseline?: Placement[]) {
-    setGridDraft(current => current ? pushNeighbors(baseline ?? current, id, rect, direction) : null);
+  function changeRect(id: string, rect: Rectangle, positions: Placement[]) {
+    setGridDraft(pushNeighbors(positions, id, rect, 1));
   }
 
   function startGesture(event: PointerEvent<HTMLButtonElement>, item: Placement, mode: Gesture["mode"]) {
-    const canvasWidth = grid.current?.clientWidth;
-    if (event.button !== 0 || !canvasWidth) return;
-    const measured = measureGrid(currentLayout);
-    const rect = measured.find(entry => entry.id === item.id)?.rect;
+    const canvas = grid.current;
+    if (event.button !== 0 || !canvas?.clientWidth || gesture.current) return;
+    const placements = freeLayout ? currentLayout : measureGrid(currentLayout);
+    const rect = placements.find(entry => entry.id === item.id)?.rect;
     if (!rect) return;
-    if (!freeLayout) setGridDraft(measured);
-    gesture.current = { mode, x: event.clientX, y: event.clientY, rect, canvasWidth, placements: measured };
+    if (!freeLayout) flushSync(() => setGridDraft(placements));
+    const elements = new Map(Array.from(canvas.querySelectorAll<HTMLElement>("[data-widget-id]"))
+      .flatMap(card => card.dataset.widgetId ? [[card.dataset.widgetId, card] as const] : []));
+    const active = elements.get(item.id);
+    const body = mode === "move" ? undefined : active?.querySelector<HTMLElement>(".rb3-widget-body") ?? undefined;
+    if (body) {
+      const bounds = body.getBoundingClientRect();
+      body.style.width = `${bounds.width}px`;
+      body.style.height = `${bounds.height}px`;
+      body.style.flex = "none";
+    }
+    active?.classList.add("rb3-widget--active");
+    gesture.current = {
+      mode, x: event.clientX, y: event.clientY, rect,
+      canvasWidth: canvas.clientWidth, placements, preview: placements,
+      frame: null, elements, body, canvas,
+    };
     event.currentTarget.setPointerCapture(event.pointerId);
-    setActiveWidget(item.id);
+  }
+
+  function paintGesture(start: Gesture, placements: Placement[]) {
+    for (const { id, rect } of placements) {
+      const card = start.elements.get(id);
+      if (!card || !rect) continue;
+      card.style.left = `${rect.x}%`;
+      card.style.top = `${rect.y}px`;
+      card.style.width = `${rect.width}%`;
+      card.style.height = `${rect.height}px`;
+    }
+    const height = Math.max(320, ...placements.map(item => item.rect ? item.rect.y + item.rect.height : 0));
+    start.canvas.style.height = `${height + 220}px`;
+  }
+
+  function previewGesture(start: Gesture, id: string, rect: Rectangle, direction: 1 | -1) {
+    start.preview = pushNeighbors(start.placements, id, rect, direction);
+    if (start.frame !== null) return;
+    start.frame = requestAnimationFrame(() => {
+      start.frame = null;
+      paintGesture(start, start.preview);
+    });
   }
 
   function moveGesture(event: PointerEvent<HTMLButtonElement>, id: string) {
@@ -444,7 +529,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     const dy = event.clientY - start.y;
     const rect = start.rect;
     if (start.mode === "move") {
-      changeRect(id, { ...rect, x: Math.max(0, Math.min(100 - rect.width, rect.x + dx)), y: Math.max(0, rect.y + dy) }, dy < 0 ? -1 : 1, start.placements);
+      previewGesture(start, id, { ...rect, x: Math.max(0, Math.min(100 - rect.width, rect.x + dx)), y: Math.max(0, rect.y + dy) }, dy < 0 ? -1 : 1);
     } else {
       const minWidth = Math.min(rect.width, 12000 / start.canvasWidth);
       const minHeight = 100;
@@ -461,13 +546,24 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         height = rect.y + rect.height - y;
       }
       if (start.mode.includes("s")) height = Math.max(minHeight, rect.height + dy);
-      changeRect(id, { x, y, width, height }, y < rect.y ? -1 : 1, start.placements);
+      previewGesture(start, id, { x, y, width, height }, y < rect.y ? -1 : 1);
     }
   }
 
-  function endGesture() {
+  function endGesture(event: PointerEvent<HTMLButtonElement>) {
+    const start = gesture.current;
+    if (!start) return;
     gesture.current = null;
-    setActiveWidget(null);
+    if (start.frame !== null) cancelAnimationFrame(start.frame);
+    // Keep the last preview visible while React commits the final positions.
+    paintGesture(start, start.preview);
+    event.currentTarget.closest(".rb3-widget")?.classList.remove("rb3-widget--active");
+    if (start.body) {
+      start.body.style.removeProperty("width");
+      start.body.style.removeProperty("height");
+      start.body.style.removeProperty("flex");
+    }
+    setGridDraft(start.preview);
   }
 
   function saveGrid() {
@@ -487,96 +583,23 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     }
   }
 
-  function exportRanking() {
-    const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
-    const csv = ["Seção;Variável;Avaliadas;Fora dos limites;OOC (%)",
-      ...ranked.map(item => [
-        quote(sectionNames.get(item.section_id) ?? ""), quote(item.name), evaluated(item), item.non_conformant,
-        percent.format(100 * item.non_conformant / evaluated(item)),
-      ].join(";"))].join("\r\n");
-    const url = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = "rb3-ranking-cep.csv";
-    anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  function trend(series: CepVariableSeries, height = 255) {
-    return <EChartsWrapper height={height} option={{
-      tooltip: { trigger: "axis" },
-      legend: { bottom: 0 },
-      grid: { left: 48, right: 14, top: 20, bottom: 55 },
-      xAxis: { type: "time", axisLabel: { formatter: (value: number) => dateTime.format(value) } },
-      yAxis: { type: "value", scale: true },
-      series: ([
-        ["Medição", "value"], ["Limite inferior", "lower_limit"], ["Limite superior", "upper_limit"],
-      ] as const).map(([name, field]) => ({
-        name, type: "line", showSymbol: false, connectNulls: false,
-        lineStyle: field === "value" ? undefined : { color: "#dc3545" },
-        itemStyle: field === "value" ? undefined : { color: "#dc3545" },
-        data: series.points.map(point => [Date.parse(point.timestamp), point[field] === -999 ? null : point[field]]),
-      })),
-    }} />;
-  }
-
-  function content(widget: typeof availableWidgets[number], height?: number, settings?: CepCardSettings) {
+  function content(widget: typeof availableWidgets[number], height?: number, settings?: CepCardSettings, selectedColumns = defaultRankingColumns) {
     if (widget.id === "ranking") {
-      if (!ranked.length) return <p className="text-muted mb-0">Sem variáveis avaliadas.</p>;
-      return <>
-        <div className="rb3-ranking" style={{ maxHeight: height === undefined ? undefined : Math.max(60, height - 100) }}>
-          <table className="table table-sm align-middle mb-0">
-            <thead><tr><th>Seção</th><th>Variável</th><th>Avaliadas</th><th>Fora dos limites</th></tr></thead>
-            <tbody>{ranked.map(item => {
-              const ooc = 100 * item.non_conformant / evaluated(item);
-              return <tr key={item.variable_id}>
-                <td>{sectionNames.get(item.section_id) ?? "—"}</td>
-                <td><Button variant="link" size="sm" className="p-0 text-start" onClick={() => setDetail(item)}>{item.name}</Button></td>
-                <td>{number.format(evaluated(item))}</td>
-                <td><span>{percent.format(ooc)}%</span><ProgressBar now={ooc} variant="danger" aria-label="Percentual fora dos limites" /></td>
-              </tr>;
-            })}</tbody>
-          </table>
-        </div>
-        <Button size="sm" variant="outline-secondary" className="mt-2" onClick={exportRanking}>Baixar CSV</Button>
-      </>;
+      return <RankingCard ranked={ranked} sectionNames={sectionNames} height={height}
+        selectedColumns={selectedColumns} onDetail={setDetail} />;
     }
     if (widget.id === "speedTrend") {
-      return snapshot?.speed ? trend(snapshot.speed, height === undefined ? undefined : Math.max(100, height - 75)) : <p className="text-muted mb-0">Sem série de velocidade avaliada no CEP.</p>;
+      return snapshot?.speed ? <SpeedTrend series={snapshot.speed} height={height === undefined ? undefined : Math.max(100, height - 75)} /> : <p className="text-muted mb-0">Sem série de velocidade avaliada no CEP.</p>;
     }
     if (widget.id === "unit" || widget.id === "shift" || widget.id === "production") {
-      const metrics = snapshot?.result.dashboard_metrics;
-      const production = widget.id === "production";
-      const rows = widget.id === "unit" ? metrics?.by_unit : metrics?.by_shift;
-      const items = production
-        ? Object.entries(metrics?.production_by_shift ?? {}).map(([label, value]) => ({ label, value }))
-        : (rows ?? []).map(row => ({
-          label: row.label, value: row.evaluated ? 100 * row.conformant / row.evaluated : null,
-        }));
-      if (!items.length || items.every(item => item.value === null)) {
-        return <p className="text-muted mb-0">{production
-          ? "Sem eventos válidos na tag UM do Forno."
-          : "Sem avaliações associadas no período."}</p>;
-      }
-      const formatValue = (value: number) => production ? number.format(value) : `${percent.format(value)}%`;
-      return <>
-        {production && <div className="small text-muted">UMs distintas pelo turno do primeiro registro na tag do Forno</div>}
-        <EChartsWrapper height={height === undefined ? 255 : Math.max(100, height - 90)} option={{
-          tooltip: { trigger: "axis", valueFormatter: (value: unknown) => typeof value === "number" ? formatValue(value) : "—" },
-          grid: { left: 48, right: 20, top: 18, bottom: widget.id === "unit" ? 68 : 32 },
-          xAxis: { type: "category", data: items.map(item => item.label) },
-          yAxis: { type: "value", max: production ? undefined : 100, minInterval: 1 },
-          dataZoom: widget.id === "unit" && items.length > 12
-            ? [{ type: "slider", end: 1200 / items.length, bottom: 5 }] : undefined,
-          series: [{ type: "bar", data: items.map(item => item.value) }],
-        }} />
-      </>;
+      return <DashboardMetricsChart kind={widget.id} metrics={snapshot?.result.dashboard_metrics}
+        height={height === undefined ? 255 : Math.max(100, height - 90)} />;
     }
     const rows = widget.id === "overall" ? variables
       : widget.id === "speed" ? variables.filter(isSpeed)
       : variables.filter(item => sectionIndicatorId(item.section_id) === widget.id);
-    const total = rows.reduce((sum, row) => sum + evaluated(row), 0);
-    const value = total ? 100 * rows.reduce((sum, row) => sum + row.conformant, 0) / total : null;
+    const total = rows.reduce((sum, row) => sum + countsFor(row, settings?.base).total, 0);
+    const value = total ? 100 * rows.reduce((sum, row) => sum + countsFor(row, settings?.base).conformant, 0) / total : null;
     const goal = settings?.goal ? Number(settings.goal) : widget.target;
     const light = settings?.light;
     const background = light?.enabled && value !== null
@@ -590,24 +613,30 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     })();
     return <div className={`rb3-kpi rb3-kpi--${tone}`} style={background ? { backgroundColor: background, color: foreground } : undefined}>
       <strong>{value === null ? "Sem dados" : `${percent.format(value)}%`}</strong>
-      <span>{number.format(total)} avaliações</span>
+      {settings?.base === "unit" && snapshot && !snapshot.result.dashboard_metrics?.base_unit_by_variable
+        && <span>Aguardando um novo cálculo para a Base Unidade.</span>}
+      <span>{number.format(total)} {settings?.base === "unit" ? "avaliações por UM e variável" : "avaliações"}</span>
       {goal !== undefined && <span>Meta {percent.format(goal)}%{value === null ? "" : value >= goal ? " · Atingida" : " · Abaixo"}</span>}
     </div>;
   }
 
+  const visibleDetailPlot = snapshot?.scheduled && snapshot.speed?.variable_id === detail?.variable_id
+    ? snapshot?.speed : detailPlot?.variable_id === detail?.variable_id ? detailPlot : null;
+
   return <div ref={dashboard} className="rb3-dashboard">
-    <PageHeader title={`${name} · Processo Conforme`} subtitle={snapshot
+    <PageHeader title={name} subtitle={snapshot
       ? `${dateTime.format(new Date(snapshot.result.summary.period_start))} a ${dateTime.format(new Date(snapshot.result.summary.period_end))} · ${snapshot.scheduled ? "Referência automática" : "Calculado em"}: ${dateTime.format(snapshot.updatedAt)}`
       : period.fixed ? "Período fixo selecionado" : period.hours === 720 ? "Últimos 30 dias" : period.hours === 168 ? "Últimos 7 dias" : `Últimas ${period.hours} horas`}
       actions={<div className="d-flex flex-wrap gap-2">
         <Button variant="outline-secondary" disabled={progress !== null} onClick={() => setManual({ period })}>Calcular</Button>
         <Button variant="outline-secondary" onClick={() => { setFilterError(""); setFilterDraft(period); }}>Filtrar</Button>
-        {editable && !gridDraft && <Button variant="primary" onClick={() => setGridDraft(measureGrid(placements))}>Editar grade</Button>}
+        {editable && !gridDraft && <Button variant="primary" onClick={() => setGridDraft(placements)}>Editar grade</Button>}
         <Button variant="outline-secondary" onClick={() => {
           const action = document.fullscreenElement ? document.exitFullscreen() : dashboard.current?.requestFullscreen?.();
           void action?.catch(() => setGridError("Tela cheia indisponível."));
         }}>Tela cheia</Button>
       </div>} />
+    {loadingSnapshot && <p role="status" className="text-muted small">Carregando o último cálculo CEP…</p>}
     {notice && <Alert variant="info">{notice}</Alert>}
     {progress !== null && <ProgressBar className="mb-3" animated now={progress} label={`Calculando · ${progress}%`} />}
     {error && <Alert variant="warning">{error}{snapshot && " Exibindo a última atualização bem-sucedida."}</Alert>}
@@ -624,10 +653,22 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         ref={grid} style={{ height: canvasHeight === undefined ? undefined : canvasHeight + (gridDraft ? 220 : 0) }}>
         {currentLayout.map(item => {
           const widget = availableWidgets.find(entry => entry.id === resolveIndicator(item.indicatorId ?? item.id));
+          const resolvedWidgetId = resolveIndicator(item.indicatorId ?? item.id);
+          const isCepKpi = resolvedWidgetId === "overall" || resolvedWidgetId === "speed" || isSectionIndicator(resolvedWidgetId);
           const tagConfig = item.indicatorId === tagDataId ? item.tagVisualization : undefined;
           const title = item.title || widget?.title || (tagConfig ? dashboardVisualizations[tagConfig.kind] : item.indicatorId === manualValueId ? "Valor" : "Indicador");
           const rect = freeLayout ? item.rect : undefined;
-          return <section data-widget-id={item.id} className={`rb3-widget ${activeWidget === item.id ? "rb3-widget--active" : ""}`} key={item.id}
+          return <section data-widget-id={item.id} className={`rb3-widget ${isCepKpi && !gridDraft ? "rb3-widget--clickable" : ""}`} key={item.id}
+            role={isCepKpi && !gridDraft ? "button" : undefined}
+            tabIndex={isCepKpi && !gridDraft ? 0 : undefined}
+            aria-label={isCepKpi && !gridDraft ? `Abrir ranking de variáveis: ${title}` : undefined}
+            onClick={isCepKpi && !gridDraft ? () => setIndicatorRanking({ id: resolvedWidgetId, title, base: item.cepSettings?.base }) : undefined}
+            onKeyDown={isCepKpi && !gridDraft ? event => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                setIndicatorRanking({ id: resolvedWidgetId, title, base: item.cepSettings?.base });
+              }
+            } : undefined}
             onContextMenu={event => {
               if (!gridDraft) return;
               event.preventDefault();
@@ -656,7 +697,9 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
             </header>
             <div className="rb3-widget-body">{tagConfig && range ? <DashboardTagVisualization config={tagConfig}
               start={range.startTime} end={range.endTime} relativePeriod={range.relativePeriod} height={rect ? Math.max(100, rect.height - 65) : 235} />
-              : widget ? content(widget, rect?.height, item.cepSettings)
+              : loadingSnapshot && !snapshot && (widget || isCepKpi)
+                ? <div className="placeholder-glow" aria-hidden="true"><span className="placeholder col-7 rounded" /></div>
+              : widget ? content(widget, rect?.height, item.cepSettings, item.rankingColumns)
               : <div className="rb3-kpi"><strong>{item.indicatorId === manualValueId && item.value
                 ? `${number.format(Number(item.value))}${item.unit ? ` ${item.unit}` : ""}`
                 : isSectionIndicator(item.indicatorId ?? item.id)
@@ -669,14 +712,17 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
                 onPointerMove={event => moveGesture(event, item.id)}
                 onLostPointerCapture={endGesture}
                 onKeyDown={event => {
-                  if (!rect || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                  const positions = freeLayout ? currentLayout : measureGrid(currentLayout);
+                  const keyboardRect = positions.find(entry => entry.id === item.id)?.rect;
+                  if (!keyboardRect) return;
                   event.preventDefault();
                   const widthChange = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
                   const heightChange = event.key === "ArrowDown" ? 10 : event.key === "ArrowUp" ? -10 : 0;
                   changeRect(item.id, {
-                    ...rect, width: Math.max(Math.min(4, 100 - rect.x), Math.min(100 - rect.x, rect.width + widthChange)),
-                    height: Math.max(100, rect.height + heightChange),
-                  });
+                    ...keyboardRect, width: Math.max(Math.min(4, 100 - keyboardRect.x), Math.min(100 - keyboardRect.x, keyboardRect.width + widthChange)),
+                    height: Math.max(100, keyboardRect.height + heightChange),
+                  }, positions);
                 }} />)}
           </section>;
         })}
@@ -693,119 +739,20 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         </button>
       </div>
     </div>}
-    <Modal show={cardDraft !== null} onHide={() => setCardDraft(null)}>
-      {cardDraft && <Form onSubmit={event => {
-        event.preventDefault();
-        const config = cardDraft.tagVisualization;
-        if (cardDraft.contentId === tagDataId && (!config.equipmentId || !config.tagId
-          || (config.kind !== "scatter" && config.extraTagIds?.some(id => !id))
-          || (config.kind === "scatter" && (!config.secondaryTagId || config.tagId === config.secondaryTagId)))) return;
-        setGridDraft(current => current?.map(item => item.id === cardDraft.id ? {
-          ...item, title: cardDraft.title.trim() || undefined, indicatorId: cardDraft.contentId,
-          value: cardDraft.contentId === manualValueId ? cardDraft.value : undefined,
-          unit: cardDraft.contentId === manualValueId ? cardDraft.unit.trim() : undefined,
-          cepSettings: cepIndicators.some(widget => widget.id === cardDraft.contentId) ? cardDraft.cepSettings : undefined,
-          tagVisualization: cardDraft.contentId === tagDataId ? cardDraft.tagVisualization : undefined,
+    {cardDraft && <CardEditor key={cardDraft.id} initialDraft={cardDraft}
+      cepIndicators={cepIndicators} onClose={() => setCardDraft(null)}
+      onApply={draft => {
+        setGridDraft(current => current?.map(item => item.id === draft.id ? {
+          ...item, title: draft.title.trim() || undefined, indicatorId: draft.contentId,
+          value: draft.contentId === manualValueId ? draft.value : undefined,
+          unit: draft.contentId === manualValueId ? draft.unit.trim() : undefined,
+          rankingColumns: draft.contentId === "ranking" ? draft.rankingColumns : item.rankingColumns,
+          cepSettings: cepIndicators.some(widget => widget.id === draft.contentId) ? draft.cepSettings : undefined,
+          tagVisualization: draft.contentId === tagDataId ? draft.tagVisualization : undefined,
         } : item) ?? null);
         setCardDraft(null);
-      }}>
-        <Modal.Header closeButton><Modal.Title>Editar cartão</Modal.Title></Modal.Header>
-        <Modal.Body>
-          <Form.Group controlId="rb3-card-title" className="mb-3">
-            <Form.Label>Título</Form.Label>
-            <Form.Control value={cardDraft.title} maxLength={120}
-              onChange={event => setCardDraft({ ...cardDraft, title: event.target.value })} />
-          </Form.Group>
-          <Form.Group controlId="rb3-card-content" className="mb-3">
-            <Form.Label>Conteúdo</Form.Label>
-            <Form.Select value={cardDraft.contentId === tagDataId ? cardDraft.tagVisualization.kind
-              : cepIndicators.some(widget => widget.id === cardDraft.contentId) ? "cep-indicator" : cardDraft.contentId}
-              onChange={event => {
-                const type = event.target.value;
-                if (Object.prototype.hasOwnProperty.call(dashboardVisualizations, type)) {
-                  setCardDraft({ ...cardDraft, contentId: tagDataId, tagVisualization: {
-                    ...cardDraft.tagVisualization, kind: type as TagVisualization["kind"], tagId: 0, secondaryTagId: 0, extraTagIds: [],
-                  } });
-                } else {
-                  setCardDraft({ ...cardDraft, contentId: type === "cep-indicator" ? "overall" : type,
-                    cepSettings: type === "cep-indicator" ? { ...cardDraft.cepSettings, goal: String(widgets[0].target) } : cardDraft.cepSettings });
-                }
-              }}>
-              <option value={newIndicatorId}>Sem conteúdo</option>
-              <option value={manualValueId}>Valor manual</option>
-              <option value="cep-indicator">Indicador CEP</option>
-              <optgroup label="Visualizações de dados">
-                {Object.entries(dashboardVisualizations).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-              </optgroup>
-              <optgroup label="Painel de processo">
-                {widgets.slice(9).map(widget => <option key={widget.id} value={widget.id}>{widget.title}</option>)}
-              </optgroup>
-            </Form.Select>
-          </Form.Group>
-          {cepIndicators.some(widget => widget.id === cardDraft.contentId) && <Form.Group controlId="rb3-card-cep" className="mb-3">
-            <Form.Label>Indicador CEP</Form.Label>
-            <Form.Select value={cardDraft.contentId} onChange={event => setCardDraft({
-              ...cardDraft, contentId: event.target.value,
-              cepSettings: { ...cardDraft.cepSettings, goal: String(cepIndicators.find(widget => widget.id === event.target.value)?.target ?? "") },
-            })}>
-              {cepIndicators.map(widget => <option key={widget.id} value={widget.id}>{widget.title}</option>)}
-            </Form.Select>
-          </Form.Group>}
-          {cepIndicators.some(widget => widget.id === cardDraft.contentId) && (() => {
-            const { goal, light } = cardDraft.cepSettings;
-            const update = (changes: Partial<typeof defaultLight>) =>
-              setCardDraft({ ...cardDraft, cepSettings: { goal, light: { ...light, ...changes } } });
-            return <>
-              <Form.Group controlId="rb3-cep-goal" className="mb-3">
-                <Form.Label>Meta de conformidade (%)</Form.Label>
-                <Form.Control type="number" min={0} max={100} step="any" required value={goal}
-                  onChange={event => setCardDraft({ ...cardDraft, cepSettings: { light, goal: event.target.value } })} />
-              </Form.Group>
-              <Form.Check id="rb3-cep-light" type="switch" label="Usar farol por faixa"
-                checked={light.enabled} onChange={event => update({ enabled: event.target.checked })} />
-              {light.enabled && <>
-                <div className="row g-2 my-2">
-                  <Form.Group controlId="rb3-light-lower" className="col">
-                    <Form.Label>Limite inferior (%)</Form.Label>
-                    <Form.Control type="number" min={0} max={light.upper || 100} step="any" required
-                      value={light.lower} onChange={event => update({ lower: event.target.value })} />
-                  </Form.Group>
-                  <Form.Group controlId="rb3-light-upper" className="col">
-                    <Form.Label>Limite superior (%)</Form.Label>
-                    <Form.Control type="number" min={light.lower || 0} max={100} step="any" required
-                      value={light.upper} onChange={event => update({ upper: event.target.value })} />
-                  </Form.Group>
-                </div>
-                {lightBands.map(({ key, label }) => <Form.Group key={key} controlId={`rb3-light-${key}`}
-                  className="d-flex align-items-center justify-content-between gap-2 mb-2">
-                  <Form.Label className="mb-0">{label}</Form.Label>
-                  <Form.Control type="color" value={light[key]} onChange={event => update({ [key]: event.target.value })} />
-                </Form.Group>)}
-              </>}
-            </>;
-          })()}
-          {cardDraft.contentId === tagDataId && <DashboardTagFields value={cardDraft.tagVisualization}
-            onChange={tagVisualization => setCardDraft({ ...cardDraft, tagVisualization })} />}
-          {cardDraft.contentId === manualValueId && <div className="row g-2">
-            <Form.Group className="col" controlId="rb3-card-value">
-              <Form.Label>Valor</Form.Label>
-              <Form.Control type="number" step="any" required value={cardDraft.value}
-                onChange={event => setCardDraft({ ...cardDraft, value: event.target.value })} />
-            </Form.Group>
-            <Form.Group className="col" controlId="rb3-card-unit">
-              <Form.Label>Unidade</Form.Label>
-              <Form.Control value={cardDraft.unit} maxLength={24}
-                onChange={event => setCardDraft({ ...cardDraft, unit: event.target.value })} />
-            </Form.Group>
-          </div>}
-        </Modal.Body>
-        <Modal.Footer>
-          <Button variant="outline-secondary" onClick={() => setCardDraft(null)}>Cancelar</Button>
-          <Button type="submit">Aplicar ao cartão</Button>
-        </Modal.Footer>
-      </Form>}
-    </Modal>
-    <Modal show={filterDraft !== null} onHide={() => setFilterDraft(null)}>
+      }} />}
+    <Modal animation={false} show={filterDraft !== null} onHide={() => setFilterDraft(null)}>
       {filterDraft && <Form onSubmit={event => {
         event.preventDefault();
         if (filterDraft.fixed) {
@@ -854,12 +801,14 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         </Modal.Footer>
       </Form>}
     </Modal>
-    <Modal show={detail !== null} size="lg" onHide={() => setDetail(null)}>
+    <Modal animation={false} show={detail !== null} size="lg" onHide={() => setDetail(null)}>
       <Modal.Header closeButton><Modal.Title>{detail?.name}</Modal.Title></Modal.Header>
       <Modal.Body>
-        {detailError ? <Alert variant="warning">{detailError}</Alert> : detailPlot && snapshot && detail
-          ? <DetailChart key={detail.variable_id} series={detailPlot} start={snapshot.result.summary.period_start}
-              end={snapshot.result.summary.period_end} />
+        {detailError ? <Alert variant="warning">{detailError}</Alert> : visibleDetailPlot && snapshot && detail
+          ? <Suspense fallback={<p role="status">Carregando gráfico…</p>}>
+              <DetailChart key={detail.variable_id} series={visibleDetailPlot} start={snapshot.result.summary.period_start}
+                end={snapshot.result.summary.period_end} />
+            </Suspense>
           : <p>Carregando detalhe...</p>}
       </Modal.Body>
       {detail?.reading_tag_id && snapshot && <Modal.Footer>
@@ -869,34 +818,339 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         })}`}>Abrir na Visualização de Dados ↗</Button>
       </Modal.Footer>}
     </Modal>
+    <Modal animation={false} show={indicatorRanking !== null && detail === null} size="xl" onHide={() => setIndicatorRanking(null)}>
+      <Modal.Header closeButton>
+        <Modal.Title>Ranking CEP · {indicatorRanking?.title}</Modal.Title>
+      </Modal.Header>
+      <Modal.Body>
+        {!snapshot ? <Alert variant="info" className="mb-0">Ainda não há cálculo CEP disponível para este período.</Alert>
+          : unitRanking && !snapshot.result.dashboard_metrics?.base_unit_by_variable
+            ? <Alert variant="info" className="mb-0">Aguardando um novo cálculo para a Base Unidade.</Alert>
+          : indicatorRankingRows.length === 0 ? <Alert variant="light" className="mb-0">Nenhuma variável deste indicador foi avaliada no período selecionado.</Alert>
+          : <>
+            <div className="d-flex flex-wrap gap-4 mb-3">
+              <span><strong>OOC do indicador:</strong> {percent.format(100 * (indicatorRankingEvaluated - indicatorRankingConformant) / indicatorRankingEvaluated)}%</span>
+              <span><strong>Variáveis avaliadas:</strong> {number.format(indicatorRankingRows.length)}</span>
+              <span><strong>{unitRanking ? "Avaliações por UM e variável:" : "Leituras avaliadas:"}</strong> {number.format(indicatorRankingEvaluated)}</span>
+            </div>
+            <div className="table-responsive rb3-indicator-ranking">
+              <table className="table table-sm table-hover align-middle mb-0">
+                <thead><tr><th>Posição</th><th>Variável</th><th>Seção</th><th>{unitRanking ? "UMs avaliadas" : "Avaliadas"}</th>{!unitRanking && <><th>Conformes</th><th>Não conformes</th></>}<th>OOC</th></tr></thead>
+                <tbody>{indicatorRankingRows.map(({ item, total, conformant }, index) => {
+                  const ooc = 100 * (total - conformant) / total;
+                  return <tr key={item.variable_id}>
+                    <td>{index + 1}</td>
+                    <td><Button variant="link" size="sm" className="p-0 text-start" onClick={() => setDetail(item)}>{item.name}</Button></td>
+                    <td>{sectionNames.get(item.section_id) ?? "—"}</td>
+                    <td>{number.format(total)}</td>
+                    {!unitRanking && <><td>{number.format(item.conformant)}</td>
+                      <td>{number.format(item.non_conformant)}</td></>}
+                    <td><div className="d-flex align-items-center gap-2">
+                      <span className="text-nowrap">{percent.format(ooc)}%</span>
+                      <ProgressBar className="rb3-conformity-progress" now={ooc} variant="danger"
+                        aria-label={`Percentual fora dos limites de ${item.name}`} />
+                    </div></td>
+                  </tr>;
+                })}</tbody>
+              </table>
+            </div>
+          </>}
+      </Modal.Body>
+    </Modal>
   </div>;
 }
 
-function DetailChart({ series, start, end }: { series: CepVariableSeries; start: string; end: string }) {
-  const [visible, setVisible] = useState<{ start: Date; end: Date } | null>(null);
-  const chart = buildChartData({
-    start_time: start, end_time: end, mode: "recorded", errors: [],
+function rankingValue(item: CepVariableResult, column: RankingColumn) {
+  const metrics = item.specification_metrics;
+  switch (column) {
+    case "evaluated": return String(evaluated(item));
+    case "conformity": return percent.format(100 * item.conformant / evaluated(item));
+    case "ooc": return percent.format(metrics?.ooc_pct ?? 100 * item.non_conformant / evaluated(item));
+    case "meanError": return metrics?.mean_error == null ? "" : percent.format(metrics.mean_error);
+    case "cp":
+    case "cpk": {
+      const segments = metrics?.capability_segments ?? [];
+      if (segments.length === 1) return percent.format(segments[0][column]);
+      return segments.map(segment => `${dateTime.format(new Date(segment.start))} a ${dateTime.format(new Date(segment.end))}: ${percent.format(segment[column])}`).join(" / ");
+    }
+  }
+}
+
+function exportRanking(ranked: CepVariableResult[], sectionNames: Map<number, string>, columns: (typeof rankingColumns)[number][]) {
+  const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
+  const csv = [["Seção", "Variável", ...columns.map(column => column.label)].join(";"),
+    ...ranked.map(item => [
+      quote(sectionNames.get(item.section_id) ?? ""), quote(item.name),
+      ...columns.map(column => quote(rankingValue(item, column.id))),
+    ].join(";"))].join("\r\n");
+  const url = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "rb3-ranking-cep.csv";
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function CapabilitySegments({ segments, metric }: {
+  segments: NonNullable<CepVariableResult["specification_metrics"]>["capability_segments"];
+  metric: "cp" | "cpk";
+}) {
+  const [open, setOpen] = useState(false);
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{segments.length} trechos</summary>
+    {open && <ul className="ps-3 mb-0">
+      {segments.map(segment => <li key={segment.start}>
+        {dateTime.format(new Date(segment.start))} a {dateTime.format(new Date(segment.end))} · {percent.format(segment[metric])}
+      </li>)}
+    </ul>}
+  </details>;
+}
+
+const RankingCard = memo(function RankingCard({ ranked, sectionNames, height, selectedColumns, onDetail }: {
+  ranked: CepVariableResult[];
+  sectionNames: Map<number, string>;
+  height?: number;
+  selectedColumns: RankingColumn[];
+  onDetail: (item: CepVariableResult) => void;
+}) {
+  const columns = rankingColumns.filter(column => selectedColumns.includes(column.id));
+  if (!ranked.length) return <p className="text-muted mb-0">Sem variáveis avaliadas.</p>;
+  return <>
+    <div className="rb3-ranking" style={{ maxHeight: height === undefined ? undefined : Math.max(60, height - 100) }}>
+      <table className="table table-sm align-middle mb-0">
+        <thead><tr><th>Seção</th><th>Variável</th>{columns.map(column => <th key={column.id}>{column.label}</th>)}</tr></thead>
+        <tbody>{ranked.map(item => {
+          const ooc = item.specification_metrics?.ooc_pct ?? 100 * item.non_conformant / evaluated(item);
+          return <tr key={item.variable_id}>
+            <td>{sectionNames.get(item.section_id) ?? "—"}</td>
+            <td><Button variant="link" size="sm" className="p-0 text-start" onClick={() => onDetail(item)}>{item.name}</Button></td>
+            {columns.map(({ id }) => {
+              const segments = item.specification_metrics?.capability_segments;
+              return <td key={id}>{id === "ooc" ? <>
+                <span>{percent.format(ooc)}%</span>
+                <ProgressBar now={ooc} variant="danger" aria-label="Percentual fora dos limites" />
+              </> : (id === "cp" || id === "cpk") && segments && segments.length > 1
+                ? <CapabilitySegments segments={segments} metric={id} />
+                : id === "evaluated" ? number.format(evaluated(item))
+                : id === "conformity" ? `${rankingValue(item, id)}%`
+                : rankingValue(item, id) || "—"}</td>;
+            })}
+          </tr>;
+        })}</tbody>
+      </table>
+    </div>
+    <Button size="sm" variant="outline-secondary" className="mt-2" onClick={() => exportRanking(ranked, sectionNames, columns)}>Baixar CSV</Button>
+  </>;
+});
+
+function CardEditor({ initialDraft, cepIndicators, onApply, onClose }: {
+  initialDraft: CardDraft;
+  cepIndicators: Array<{ id: string; title: string; target?: number }>;
+  onApply: (draft: CardDraft) => void;
+  onClose: () => void;
+}) {
+  const [cardDraft, setCardDraft] = useState(initialDraft);
+  const processWidgets = widgets.slice(9);
+  const isProcessPanel = processWidgets.some(widget => widget.id === cardDraft.contentId);
+  const isCepIndicator = cepIndicators.some(widget => widget.id === cardDraft.contentId);
+  const contentCategory = isProcessPanel ? "process-panel"
+    : isCepIndicator ? "cep-indicator" : cardDraft.contentId;
+
+
+  return <Modal show onHide={onClose}>
+    <Form onSubmit={event => {
+      event.preventDefault();
+      const config = cardDraft.tagVisualization;
+      if (cardDraft.contentId === tagDataId && (!config.equipmentId || !config.tagId
+        || (config.kind !== "scatter" && config.extraTagIds?.some(id => !id))
+        || (config.kind === "scatter" && (!config.secondaryTagId || config.tagId === config.secondaryTagId)))) return;
+      onApply(cardDraft);
+    }}>
+      <Modal.Header closeButton><Modal.Title>Editar cartão</Modal.Title></Modal.Header>
+      <Modal.Body>
+        <Form.Group controlId="rb3-card-title" className="mb-3">
+          <Form.Label>Título</Form.Label>
+          <Form.Control value={cardDraft.title} maxLength={120}
+            onChange={event => setCardDraft({ ...cardDraft, title: event.target.value })} />
+        </Form.Group>
+        <Form.Group controlId="rb3-card-content" className="mb-3">
+          <Form.Label>Conteúdo</Form.Label>
+          <Form.Select value={contentCategory} onChange={event => {
+            const category = event.target.value;
+            const contentId = category === "cep-indicator" ? "overall"
+              : category === "process-panel" ? processWidgets[0].id : category;
+            setCardDraft({
+              ...cardDraft,
+              contentId,
+              cepSettings: category === "cep-indicator"
+                ? { ...cardDraft.cepSettings, goal: String(widgets[0].target) }
+                : cardDraft.cepSettings,
+            });
+          }}>
+            <option value={newIndicatorId}>Sem conteúdo</option>
+            <option value={manualValueId}>Valor manual</option>
+            <option value="cep-indicator">Indicador CEP</option>
+            <option value={tagDataId}>Visualização de dados</option>
+            <option value="process-panel">Painel de processos</option>
+          </Form.Select>
+        </Form.Group>
+        {cardDraft.contentId === tagDataId && <Form.Group controlId="rb3-card-visualization" className="mb-3">
+          <Form.Label>Tipo de visualização</Form.Label>
+          <Form.Select value={cardDraft.tagVisualization.kind} onChange={event => setCardDraft({
+            ...cardDraft,
+            tagVisualization: {
+              ...cardDraft.tagVisualization,
+              kind: event.target.value as TagVisualization["kind"],
+              tagId: 0,
+              secondaryTagId: 0,
+              extraTagIds: [],
+            },
+          })}>
+            {Object.entries(dashboardVisualizations).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </Form.Select>
+        </Form.Group>}
+        {isProcessPanel && <Form.Group controlId="rb3-card-process-panel" className="mb-3">
+          <Form.Label>Indicador do painel</Form.Label>
+          <Form.Select value={cardDraft.contentId} onChange={event => setCardDraft({
+            ...cardDraft, contentId: event.target.value,
+          })}>
+            {processWidgets.map(widget => <option key={widget.id} value={widget.id}>{widget.title}</option>)}
+          </Form.Select>
+        </Form.Group>}
+        {cardDraft.contentId === "ranking" && <fieldset>
+          <legend className="fs-6">Colunas do Ranking CEP</legend>
+          {rankingColumns.map(({ id, label }) => <Form.Check key={id}
+            id={`rb3-ranking-column-${id}`} label={label} checked={cardDraft.rankingColumns.includes(id)}
+            onChange={event => setCardDraft({
+              ...cardDraft,
+              rankingColumns: event.target.checked
+                ? [...cardDraft.rankingColumns, id]
+                : cardDraft.rankingColumns.filter(column => column !== id),
+            })} />)}
+        </fieldset>}
+        {isCepIndicator && <Form.Group controlId="rb3-card-cep" className="mb-3">
+          <Form.Label>Indicador CEP</Form.Label>
+          <Form.Select value={cardDraft.contentId} onChange={event => setCardDraft({
+            ...cardDraft, contentId: event.target.value,
+            cepSettings: { ...cardDraft.cepSettings, goal: String(cepIndicators.find(widget => widget.id === event.target.value)?.target ?? "") },
+          })}>
+            {cepIndicators.map(widget => <option key={widget.id} value={widget.id}>{widget.title}</option>)}
+          </Form.Select>
+        </Form.Group>}
+        {isCepIndicator && (() => {
+          const { goal, light } = cardDraft.cepSettings;
+          const update = (changes: Partial<typeof defaultLight>) =>
+            setCardDraft({ ...cardDraft, cepSettings: { ...cardDraft.cepSettings, light: { ...light, ...changes } } });
+          return <>
+            <Form.Group controlId="rb3-cep-base" className="mb-3">
+              <Form.Label>Base de análise</Form.Label>
+              <Form.Select value={cardDraft.cepSettings.base ?? "cyclic"} onChange={event => setCardDraft({
+                ...cardDraft, cepSettings: { ...cardDraft.cepSettings, base: event.target.value === "unit" ? "unit" : "cyclic" },
+              })}>
+                <option value="cyclic">Base Cíclica</option>
+                <option value="unit">Base Unidade</option>
+              </Form.Select>
+            </Form.Group>
+            <Form.Group controlId="rb3-cep-goal" className="mb-3">
+              <Form.Label>Meta de conformidade (%)</Form.Label>
+              <Form.Control type="number" min={0} max={100} step="any" required value={goal}
+                onChange={event => setCardDraft({ ...cardDraft, cepSettings: { ...cardDraft.cepSettings, goal: event.target.value } })} />
+            </Form.Group>
+            <Form.Check id="rb3-cep-light" type="switch" label="Usar farol por faixa"
+              checked={light.enabled} onChange={event => update({ enabled: event.target.checked })} />
+            {light.enabled && <>
+              <div className="row g-2 my-2">
+                <Form.Group controlId="rb3-light-lower" className="col">
+                  <Form.Label>Limite inferior (%)</Form.Label>
+                  <Form.Control type="number" min={0} max={light.upper || 100} step="any" required
+                    value={light.lower} onChange={event => update({ lower: event.target.value })} />
+                </Form.Group>
+                <Form.Group controlId="rb3-light-upper" className="col">
+                  <Form.Label>Limite superior (%)</Form.Label>
+                  <Form.Control type="number" min={light.lower || 0} max={100} step="any" required
+                    value={light.upper} onChange={event => update({ upper: event.target.value })} />
+                </Form.Group>
+              </div>
+              {lightBands.map(({ key, label }) => <Form.Group key={key} controlId={`rb3-light-${key}`}
+                className="d-flex align-items-center justify-content-between gap-2 mb-2">
+                <Form.Label className="mb-0">{label}</Form.Label>
+                <Form.Control type="color" value={light[key]} onChange={event => update({ [key]: event.target.value })} />
+              </Form.Group>)}
+            </>}
+          </>;
+        })()}
+        {cardDraft.contentId === tagDataId && <DashboardTagFields value={cardDraft.tagVisualization}
+          onChange={tagVisualization => setCardDraft({ ...cardDraft, tagVisualization })} />}
+        {cardDraft.contentId === manualValueId && <div className="row g-2">
+          <Form.Group className="col" controlId="rb3-card-value">
+            <Form.Label>Valor</Form.Label>
+            <Form.Control type="number" step="any" required value={cardDraft.value}
+              onChange={event => setCardDraft({ ...cardDraft, value: event.target.value })} />
+          </Form.Group>
+          <Form.Group className="col" controlId="rb3-card-unit">
+            <Form.Label>Unidade</Form.Label>
+            <Form.Control value={cardDraft.unit} maxLength={24}
+              onChange={event => setCardDraft({ ...cardDraft, unit: event.target.value })} />
+          </Form.Group>
+        </div>}
+      </Modal.Body>
+      <Modal.Footer>
+        <Button variant="outline-secondary" onClick={onClose}>Cancelar</Button>
+        <Button type="submit">Aplicar ao cartão</Button>
+      </Modal.Footer>
+    </Form>
+  </Modal>;
+}
+
+function SpeedTrend({ series, height = 255 }: { series: CepVariableSeries; height?: number }) {
+  const option = useMemo<NonNullable<Parameters<typeof LazyDashboardChart>[0]["option"]>>(() => ({
+    tooltip: { trigger: "axis" },
+    legend: { bottom: 0 },
+    grid: { left: 48, right: 14, top: 20, bottom: 55 },
+    xAxis: { type: "time", axisLabel: { formatter: (value: number) => dateTime.format(value) } },
+    yAxis: { type: "value", scale: true },
     series: ([
       ["Medição", "value"], ["Limite inferior", "lower_limit"], ["Limite superior", "upper_limit"],
-    ] as const).map(([label, field], index) => ({
-      tag_id: index + 1, tag_name: label, display_name: label, equipment: null, section: null,
-      variable_type: null, unit: null, data_type: "REAL",
-      points: series.points.map(point => ({
-        timestamp: point.timestamp, value: point[field] === -999 ? null : point[field],
-        good: true, questionable: false, substituted: false,
-      })),
+    ] as const).map(([name, field]) => ({
+      name, type: "line", showSymbol: false, connectNulls: false,
+      lineStyle: field === "value" ? undefined : { color: "#dc3545" },
+      itemStyle: field === "value" ? undefined : { color: "#dc3545" },
+      data: series.points.map(point => [Date.parse(point.timestamp), point[field] === -999 ? null : point[field]]),
     })),
-  }, { ignoreBadQuality: false });
-  const [measurement, ...limits] = chart.series;
-  return <TimeSeriesChart chart={{ ...chart, series: measurement ? [measurement] : [] }}
-    limitSeries={limits.map(limit => ({ ...limit, color: "#dc3545" }))}
-    equipment={null} start={visible?.start ?? new Date(start)} end={visible?.end ?? new Date(end)}
-    baseStart={new Date(start)} baseEnd={new Date(end)} isZoomed={visible !== null}
-    viewportControlled
-    onVisibleWindowChange={(windowStart, windowEnd) => {
-      setVisible({ start: windowStart, end: windowEnd });
-      return "applied";
-    }}
-    onRestoreInitialZoom={() => setVisible(null)}
-    mode="recorded" visualization="line" enableZoomKeyboardUndo titleLabel={series.variable_name} />;
+  }), [series]);
+  return <LazyDashboardChart height={height} option={option} />;
+}
+
+function DashboardMetricsChart({ kind, metrics, height }: {
+  kind: "unit" | "shift" | "production";
+  metrics: CepAnalysisResult["dashboard_metrics"];
+  height: number;
+}) {
+  const option = useMemo<Parameters<typeof LazyDashboardChart>[0]["option"] | null>(() => {
+    const production = kind === "production";
+    const rows = kind === "unit" ? metrics?.by_unit : metrics?.by_shift;
+    const items = production
+      ? Object.entries(metrics?.production_by_shift ?? {}).map(([label, value]) => ({ label, value }))
+      : (rows ?? []).map(row => ({
+        label: row.label, value: row.evaluated ? 100 * row.conformant / row.evaluated : null,
+      }));
+    if (!items.length || items.every(item => item.value === null)) return null;
+    const formatValue = (value: number) => production ? number.format(value) : `${percent.format(value)}%`;
+    return {
+        tooltip: { trigger: "axis", valueFormatter: (value: unknown) => typeof value === "number" ? formatValue(value) : "—" },
+        grid: { left: 48, right: 20, top: 18, bottom: kind === "unit" ? 68 : 32 },
+        xAxis: { type: "category", data: items.map(item => item.label) },
+        yAxis: { type: "value", max: production ? undefined : 100, minInterval: 1 },
+        dataZoom: kind === "unit" && items.length > 12
+          ? [{ type: "slider", end: 1200 / items.length, bottom: 5 }] : undefined,
+        series: [{ type: "bar", data: items.map(item => item.value) }],
+    };
+  }, [kind, metrics]);
+  if (!option) return <p className="text-muted mb-0">{kind === "production"
+    ? "Sem eventos válidos na tag UM do Forno."
+    : "Sem avaliações associadas no período."}</p>;
+  return <>
+    {kind === "production" && <div className="small text-muted">UMs distintas pelo turno do primeiro registro na tag do Forno</div>}
+    <LazyDashboardChart height={height} option={option} />
+  </>;
 }

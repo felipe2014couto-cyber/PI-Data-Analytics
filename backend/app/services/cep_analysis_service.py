@@ -43,6 +43,7 @@ from app.schemas.cep_analysis import (
 )
 from app.services.cep_calculator import (
     calculate_compliance,
+    summarize_specification_metrics,
 )
 from app.services.cep_pi_adapter import pi_value_to_cep_sample
 from app.services.cep_query_store import CepQueryStore
@@ -173,10 +174,13 @@ class CepAnalysisService:
                 recorded_data, len(web_ids), analysis_started_at,
             )
 
-            if materialized_data.request.use_registered_tag_limits:
+            if materialized_data.request.use_registered_tag_limits or materialized_data.request.analysis_base == "unit":
                 analysis_result.dashboard_metrics = await asyncio.to_thread(
                     self._dashboard_metrics, materialized_data, recorded_data, calculated_points_by_var,
                 )
+                if materialized_data.request.analysis_base == "unit":
+                    self._apply_unit_summary(analysis_result)
+
 
             work = 2 + tag_count + len(variable_results) + int(materialized_data.request.include_recorded)
             await store.set_progress(query_id, len(variable_results), completed_work_units=work)
@@ -748,6 +752,7 @@ class CepAnalysisService:
             lower_seed_found=lower_seed_found,
             upper_seed_found=upper_seed_found,
             has_configured_limits=has_configured_limits,
+            specification_metrics=summarize_specification_metrics(_points),
             conformity_pct=conformity_pct,
             total_points=total_points,
             conformant=summary.conformant,
@@ -765,6 +770,7 @@ class CepAnalysisService:
         timezone = ZoneInfo("America/Sao_Paulo")
         shifts = {"TM": [0, 0], "TT": [0, 0], "TN": [0, 0]}
         units: dict[str, list[int]] = {}
+        base_unit_by_variable = {}
 
         def shift_at(timestamp):
             hour = timestamp.astimezone(timezone).hour
@@ -791,6 +797,7 @@ class CepAnalysisService:
             )
         }
         for var in materialized.variables:
+            variable_units: dict[str, list[int]] = {}
             events = iter(unit_events.get(var.um_tag_id, []))
             event = next(events, None)
             unit = None
@@ -804,9 +811,14 @@ class CepAnalysisService:
                     unit = event[1]
                     event = next(events, None)
                 if unit is not None:
-                    counts = units.setdefault(unit, [0, 0])
-                    counts[0] += int(point.status.value == "CONFORME")
-                    counts[1] += 1
+                    for groups in (units, variable_units):
+                        counts = groups.setdefault(unit, [0, 0])
+                        counts[0] += int(point.status.value == "CONFORME")
+                        counts[1] += 1
+            base_unit_by_variable[str(var.id)] = {
+                "conformity_sum": sum(conforming / total for conforming, total in variable_units.values()),
+                "evaluated": len(variable_units),
+            }
 
         production = None
         source_ids = {var.um_tag_id for var in materialized.variables if var.production_reference and var.um_tag_id}
@@ -826,7 +838,38 @@ class CepAnalysisService:
             return [{"label": label, "conformant": counts[0], "evaluated": counts[1]}
                     for label, counts in groups.items()]
 
-        return {"by_shift": summarize(shifts), "by_unit": summarize(units), "production_by_shift": production}
+        return {"by_shift": summarize(shifts), "by_unit": summarize(units), "production_by_shift": production,
+                "base_unit_by_variable": base_unit_by_variable}
+
+    @staticmethod
+    def _apply_unit_summary(result: CepAnalysisResult) -> None:
+        by_variable = (result.dashboard_metrics or {}).get("base_unit_by_variable", {})
+        conformant = non_conformant = no_data = evaluated_units = 0
+        conformity_sum = 0.0
+
+        for variable in result.variables:
+            if variable.status == "error":
+                continue
+            counts = by_variable.get(str(variable.variable_id), {})
+            count = counts.get("evaluated", 0)
+            if not count:
+                variable.status = "no_data"
+                variable.conformity_pct = None
+                no_data += 1
+                continue
+            total = counts["conformity_sum"]
+            variable.conformity_pct = 100 * total / count
+            evaluated_units += count
+            conformity_sum += total
+            if total == count:
+                conformant += 1
+            else:
+                non_conformant += 1
+
+        result.summary.overall_pct = 100 * conformity_sum / evaluated_units if evaluated_units else None
+        result.summary.conformant_variables = conformant
+        result.summary.non_conformant_variables = non_conformant
+        result.summary.no_data_variables = no_data
 
     def _build_variable_series(
         self,
@@ -967,6 +1010,7 @@ class CepAnalysisService:
         result = CepAnalysisResult(
             query_id=query_id,
             query_status="completed" if analysis_status != "failed" else "failed",
+            analysis_base=materialized_data.request.analysis_base,
             summary=summary,
             variables=variable_results,
             diagnostics=diagnostics,
@@ -1040,6 +1084,7 @@ class CepAnalysisService:
         return CepAnalysisResult(
             query_id=query_id,
             query_status="failed",
+            analysis_base=request.analysis_base if request else "cyclic",
             summary=summary,
             variables=[],
             diagnostics=[

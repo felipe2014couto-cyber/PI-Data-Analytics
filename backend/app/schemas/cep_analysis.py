@@ -29,6 +29,7 @@ class CepAnalysisRequest(BaseModel):
     include_recorded: bool = False
     align_recent_coverage: bool = False
     use_registered_tag_limits: bool = False
+    analysis_base: Literal["cyclic", "unit"] = "cyclic"
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -120,6 +121,22 @@ class CepAnalysisSummary(BaseModel):
     period_end: datetime
 
 
+class CepCapabilitySegment(BaseModel):
+    start: datetime
+    end: datetime
+    lower: float
+    upper: float
+    samples: int
+    cp: float
+    cpk: float
+
+
+class CepSpecificationMetrics(BaseModel):
+    ooc_pct: float | None = None
+    mean_error: float | None = None
+    capability_segments: list[CepCapabilitySegment] = Field(default_factory=list)
+
+
 class CepVariableResult(BaseModel):
     """Result for a single CEP variable."""
 
@@ -141,6 +158,7 @@ class CepVariableResult(BaseModel):
     lower_seed_found: bool = False
     upper_seed_found: bool = False
     has_configured_limits: bool = True
+    specification_metrics: CepSpecificationMetrics | None = None
     conformity_pct: float | None = None
     total_points: int = 0
     conformant: int = 0
@@ -209,6 +227,7 @@ class CepAnalysisResult(BaseModel):
 
     query_id: str
     query_status: Literal["completed", "failed"]
+    analysis_base: Literal["cyclic", "unit"] = "cyclic"
     summary: CepAnalysisSummary
     variables: list[CepVariableResult]
     diagnostics: list[CepDiagnostic] = Field(default_factory=list)

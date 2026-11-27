@@ -324,3 +324,53 @@ def test_backfill_window_grows_only_after_sustained_sparse_reads(monkeypatch):
         assert worker._recorded_window_hints[1][0] == dense_window
     worker._learn_recorded_window(1, dense_window, 0, 10000)
     assert worker._recorded_window_hints[1][0] == dense_window * 1.25
+
+
+@pytest.mark.asyncio
+async def test_ingestion_restart_queues_only_missing_history(db_session, monkeypatch):
+    import asyncio
+
+    from app.models.postgres import PiIngestionState
+    from app.services.coverage_service import CoverageService
+    from app.workers import ingestion_worker
+
+    tag = _tag(db_session)
+    tag_id = tag.id
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    start = now - timedelta(hours=1)
+    recent_start = now - timedelta(minutes=3)
+    covered_until = start + timedelta(minutes=10)
+    db_session.add(PiIngestionState(tag_id=tag_id, source_mode="RECORDED", watermark_ts=start))
+    CoverageService.record_coverage(db_session, tag_id, start, covered_until, "RECORDED", None, status="COMPLETE")
+    db_session.commit()
+
+    monkeypatch.setattr(ingestion_worker.settings, "ingestion_reconciliation_minutes", 3)
+    stop = asyncio.Event()
+    calls = []
+
+    async def reconcile(tag_ids, cycle_started, **kwargs):
+        assert tag_id in tag_ids
+        calls.append("recent")
+        return 0
+
+    async def ingest(tag_id, cycle_started):
+        jobs = HistoricalReloadService(db_session).list()
+        assert len(jobs) == 1
+        assert jobs[0].target_start.replace(tzinfo=UTC) == covered_until
+        assert jobs[0].target_end.replace(tzinfo=UTC) == recent_start
+        state = db_session.get(PiIngestionState, (tag_id, "RECORDED"))
+        db_session.refresh(state)
+        assert state.watermark_ts.replace(tzinfo=UTC) == recent_start
+        calls.append("live")
+        return 0, 0
+
+    monkeypatch.setattr(ingestion_worker, "_reconcile_recent", reconcile)
+    monkeypatch.setattr(ingestion_worker, "_ingest_tag", ingest)
+    for _ in range(2):
+        stop.clear()
+        await asyncio.wait_for(ingestion_worker.run_ingestion_loop(
+            stop_event=stop, on_cycle_completed=stop.set,
+        ), timeout=5)
+
+    assert calls == ["recent", "live", "recent", "live"]
+    assert len(HistoricalReloadService(db_session).list()) == 1

@@ -368,18 +368,6 @@ class Settings(BaseSettings):
         default=True,
         description="Ativa materializacao incremental por minuto dos limites visuais.",
     )
-    ingestion_catchup_concurrency: int = Field(
-        default=2,
-        ge=1,
-        le=16,
-        description="Minutos processados em paralelo no catch-up pos-desligamento.",
-    )
-    ingestion_catchup_budget_minutes: int = Field(
-        default=30,
-        ge=1,
-        le=1440,
-        description="Maximo de minutos recuperados por ciclo de catch-up.",
-    )
     ingestion_reconciliation_minutes: int = Field(
         default=3,
         ge=0,

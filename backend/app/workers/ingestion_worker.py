@@ -1,7 +1,8 @@
 """Supervised, idempotent multimode PI ingestion worker.
 
-Cursor semantics: ``pi_ingestion_state.watermark_ts`` is the end of the last
-minute interval proven complete. Live ingestion processes every pending
+Cursor semantics: ``pi_ingestion_state.watermark_ts`` is the live ingestion
+cursor. After an outage, any skipped gap is handed to the historical reload
+queue in the same transaction as advancing this cursor. Live ingestion processes every pending
 minute between the watermark and the start of the current UTC minute, in
 bounded turns, so a lagging tag catches up gradually without monopolizing
 the cycle and without skipping minutes.
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -92,11 +94,6 @@ class FetchStats:
 def _modes_for(tag: PiTag) -> tuple[tuple[str, str | None, int | None], ...]:
     """Return the single raw mode used as the source for Plot aggregates."""
     return (("RECORDED", None, None),)
-
-
-def _mode_for(tag: PiTag) -> tuple[str, str | None, int | None]:
-    """Backward-compatible helper for existing callers."""
-    return _modes_for(tag)[0]
 
 
 def _window_for(mode: str) -> timedelta:
@@ -312,7 +309,7 @@ async def _ingest_tag(
 
     Phase A reads tag + watermark in a short session and closes it. Phase B
     performs HTTP pagination with NO open DB session. Phase C persists each
-    completed minute (upsert + coverage + watermark) in its own short
+    completed interval (upsert + coverage + watermark) in its own short
     transaction. Exceeding the fairness budget raises BudgetExhaustedError,
     which is NOT a failure: earlier minutes stay committed and the tag is
     simply rescheduled for the next cycle.
@@ -593,11 +590,36 @@ async def _reconcile_recent(
     return total
 
 
+def _queue_outage_recovery(tag_ids: set[int], now: datetime) -> None:
+    from app.services.historical_reload_service import HistoricalReloadService
+
+    recent_start = _minute_floor(now) - MINUTE * max(1, settings.ingestion_reconciliation_minutes)
+    minimum_gap = MINUTE * max(5, settings.ingestion_reconciliation_minutes)
+    with SessionLocal() as db:
+        states = db.scalars(select(PiIngestionState).where(
+            PiIngestionState.tag_id.in_(tag_ids),
+            PiIngestionState.source_mode == "RECORDED",
+            PiIngestionState.watermark_ts < recent_start - minimum_gap,
+        )).all()
+        if not states:
+            return
+        jobs = HistoricalReloadService(db).queue_windows(
+            [(state.tag_id, _as_utc(state.watermark_ts), recent_start) for state in states],
+            missing_only=True,
+        )
+        for state in states:
+            state.watermark_ts = recent_start
+        db.commit()
+        logger.info("ingestion_outage_recovery_queued tags=%d jobs=%d end=%s",
+                    len(states), len(jobs), recent_start.isoformat())
+
+
 async def run_ingestion_loop(
     interval_seconds: float = 10.0,
     *,
     once: bool = False,
     stop_event: asyncio.Event | None = None,
+    on_cycle_completed: Callable[[], None] | None = None,
 ) -> None:
     """Run cycles with bounded tag concurrency and per-tag isolation.
 
@@ -620,30 +642,21 @@ async def run_ingestion_loop(
     while True:
         if stop_event is not None and stop_event.is_set():
             break
-        cycle_started = datetime.now(timezone.utc); acquired = False
+        cycle_started = datetime.now(timezone.utc)
         raw_lock_conn = None
         acquired = False
+        cycle_completed = False
         try:
             from app.database.session import engine
             if getattr(engine, "dialect", None) is not None and engine.dialect.name == "postgresql":
-                try:
-                    raw_lock_conn = engine.raw_connection()
-                    cursor = raw_lock_conn.cursor()
-                    cursor.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_KEY,))
+                # The pooler can switch PostgreSQL sessions after a commit.
+                # Keep this transaction open so rollback releases the lock on
+                # the same server connection, even if the cycle fails.
+                raw_lock_conn = engine.raw_connection()
+                with raw_lock_conn.cursor() as cursor:
+                    cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", (LOCK_KEY,))
                     row = cursor.fetchone()
                     acquired = bool(row and row[0])
-                    raw_lock_conn.commit()
-                    if not acquired:
-                        raw_lock_conn.close()
-                        raw_lock_conn = None
-                except Exception:
-                    if raw_lock_conn is not None:
-                        try:
-                            raw_lock_conn.close()
-                        except Exception:
-                            pass
-                        raw_lock_conn = None
-                    acquired = False
             else:
                 acquired = True
 
@@ -660,6 +673,8 @@ async def run_ingestion_loop(
                         await _reconcile_recent(tag_ids, cycle_started, previous_cycle=previous_cycle)
                     else:
                         await _ingest_recent_minute(tag_ids, cycle_started)
+                    if not once and previous_cycle is None:
+                        _queue_outage_recovery(tag_ids, cycle_started)
                     previous_cycle = cycle_started
 
                 # Step 3: Catch-up / normal ingestion from watermark.
@@ -707,6 +722,7 @@ async def run_ingestion_loop(
                 logger.info("ingestion_cycle_completed duration_ms=%d points_written=%d tag_count=%d tag_timeouts=%d",
                             int((datetime.now(timezone.utc) - cycle_started).total_seconds() * 1000),
                             total_points, len(tag_ids), tag_timeouts)
+                cycle_completed = True
                 # The one-minute Recorded cadence advances on every
                 # executed cycle; individual tag retries are governed by
                 # each tag's next_attempt_at and pending watermark.
@@ -718,16 +734,18 @@ async def run_ingestion_loop(
         finally:
             if raw_lock_conn is not None:
                 try:
-                    cursor = raw_lock_conn.cursor()
-                    cursor.execute("SELECT pg_advisory_unlock(%s)", (LOCK_KEY,))
-                    raw_lock_conn.commit()
+                    raw_lock_conn.rollback()
                 except Exception:
-                    pass
+                    cycle_completed = False
+                    raw_lock_conn.invalidate()
+                    logger.exception("ingestion_lock_cleanup_failed")
                 finally:
                     try:
                         raw_lock_conn.close()
                     except Exception:
                         pass
+        if acquired and cycle_completed and on_cycle_completed is not None:
+            on_cycle_completed()
         if once: return
         elapsed = (datetime.now(timezone.utc) - cycle_started).total_seconds()
         if stop_event is not None:

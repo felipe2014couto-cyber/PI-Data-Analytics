@@ -255,7 +255,7 @@ def _load_and_materialize(
         operating_value = equipment.cep_operating_value if operating_tag_id else None
 
         um_tag = None
-        section = db.get(Section, cv.section_id) if equipment_summary else None
+        section = db.get(Section, cv.section_id) if equipment_summary or request.analysis_base == "unit" else None
         if section and section.active and section.um_tag_id:
             candidate = db.get(PiTag, section.um_tag_id)
             if (candidate and candidate.active and candidate.equipment_id == cv.equipment_id
@@ -343,7 +343,7 @@ def _validate_historical_coverage(db: Session, materialized: MaterializedAnalysi
             var.target_tag_id, var.operating_tag_id,
         ))
     for item in materialized.unique_tags:
-        if item.id in optional_um_ids:
+        if item.id in optional_um_ids and materialized.request.analysis_base != "unit":
             continue
         row = db.execute(
             text("SELECT id FROM pi_tags WHERE pi_server = :server AND pi_tag_name = :name"),
@@ -359,6 +359,7 @@ def _validate_historical_coverage(db: Session, materialized: MaterializedAnalysi
         if missing:
             affected.append({
                 "tag_id": item.id,
+                "coverage_tag_id": int(row[0]),
                 "tag_name": item.pi_tag_name,
                 "mode": "recorded",
                 "intervals": [{"start": start.isoformat(), "end": end.isoformat()} for start, end in missing],

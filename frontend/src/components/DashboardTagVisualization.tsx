@@ -5,7 +5,7 @@ import { equipmentsApi, piTagsApi, sectionsApi, timeSeriesApi } from "../api";
 import type { Equipment, PiTag, Section, TimeSeries, TimeSeriesPoint, TimeSeriesSeries, VisualizationType } from "../types";
 import { alignSeriesByTimestamp } from "../utils/comparison";
 import { buildBoxPlot, buildHistogram } from "../utils/statistics";
-import { EChartsWrapper } from "./EChartsWrapper";
+import { LazyDashboardChart } from "./LazyDashboardChart";
 
 export const dashboardVisualizations: Record<VisualizationType, string> = {
   automatic: "Automática", line: "Linha temporal", states: "Estados", histogram: "Histograma",
@@ -154,7 +154,7 @@ export function DashboardTagVisualization({ config, start, end, relativePeriod, 
   const showSeparate = ids.filter(id => !plottedIds.has(id)).length;
   const compact = showSeparate > 1;
   return <div className={compact ? "rb3-tag-views" : undefined}>
-    {combined && <div className="rb3-tag-views__combined"><EChartsWrapper height={height} option={combined} /></div>}
+    {combined && <div className="rb3-tag-views__combined"><LazyDashboardChart height={height} option={combined} /></div>}
     {series.map((entry, index) => {
       const id = ids[index];
       if (plottedIds.has(id)) return null;
@@ -250,7 +250,7 @@ function TagSeriesView({ kind, series, secondary, error, height, compact }: {
     // unit as ordinary text above the plot instead.
     option.yAxis = { type: "value", scale: true };
     option.series = [{ type: "bar", data: [numeric[numeric.length - 1]] }];
-    const chart = <EChartsWrapper option={option} height={height} />;
+    const chart = <LazyDashboardChart option={option} height={height} />;
     return <div className="rb3-bar-view">
       {unit.trim() && unit.trim() !== "—" && <span className="rb3-bar-view__unit">Unidade: {unit.trim()}</span>}
       {chart}
@@ -265,5 +265,5 @@ function TagSeriesView({ kind, series, secondary, error, height, compact }: {
       data: points.map(point => [Date.parse(point.timestamp),
         validPoints.has(point) ? (states ? String(point.value) : isNumeric(point.value) ? point.value : null) : null]) }];
   }
-  return <EChartsWrapper option={option} height={height} />;
+  return <LazyDashboardChart option={option} height={height} />;
 }

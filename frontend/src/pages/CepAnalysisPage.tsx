@@ -1,3 +1,4 @@
+import { CepSpecificationMetrics } from "../components/CepSpecificationMetrics";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Badge, Button, Card, Col, Form, Modal, ProgressBar, Row, Table } from "react-bootstrap";
 
@@ -321,6 +322,7 @@ export function CepAnalysisPage() {
   const [sectionId, setSectionId] = useState<number | "">("");
   const [startTime, setStartTime] = useState("");
   const [endTime, setEndTime] = useState("");
+  const [analysisBase, setAnalysisBase] = useState<NonNullable<CepAnalysisRequest["analysis_base"]>>("cyclic");
   const [periodMode, setPeriodMode] = useState<"relative" | "custom">("relative");
   const [relativePeriod, setRelativePeriod] = useState("24h");
 
@@ -446,6 +448,7 @@ export function CepAnalysisPage() {
     }
 
     const payload: CepAnalysisRequest = {
+      analysis_base: analysisBase,
       start_time: startIso,
       end_time: endIso,
       align_recent_coverage: periodMode === "relative",
@@ -539,6 +542,13 @@ export function CepAnalysisPage() {
         <Card className="mb-4">
           <Card.Header><strong>Configuração</strong></Card.Header>
           <Card.Body>
+            <Form.Group controlId="cep-analysis-base" className="mb-3">
+              <Form.Label>Base de análise</Form.Label>
+              <Form.Select value={analysisBase} onChange={event => setAnalysisBase(event.target.value === "unit" ? "unit" : "cyclic")}>
+                <option value="cyclic">Base Cíclica</option>
+                <option value="unit">Base Unidade</option>
+              </Form.Select>
+            </Form.Group>
             <Row className="mb-3">
               <Col md={6}>
                 <Form.Group className="mb-3">
@@ -717,6 +727,9 @@ export function CepAnalysisPage() {
 
 function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; queryId: string; onNew: () => void }) {
   const { summary, variables, diagnostics, recorded_series, metadata } = result;
+  const isUnitBase = result.analysis_base === "unit";
+  const unitsByVariable = result.dashboard_metrics?.base_unit_by_variable ?? {};
+  const unitEvaluations = Object.values(unitsByVariable).reduce((total, counts) => total + counts.evaluated, 0);
   const rankedVariables = [...variables].sort((left, right) => {
     const leftPct = left.conformity_pct;
     const rightPct = right.conformity_pct;
@@ -803,7 +816,7 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
     <>
       {/* Summary */}
       <Card className="mb-4">
-        <Card.Header><strong>Resumo Geral</strong></Card.Header>
+        <Card.Header><strong>Resumo Geral</strong> · {isUnitBase ? "Base Unidade" : "Base Cíclica"}</Card.Header>
         <Card.Body>
           <Row>
             <Col md={3}>
@@ -845,6 +858,11 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
               <div className="mb-2"><strong>Até:</strong> {formatDatetime(summary.period_end)}</div>
             </Col>
           </Row>
+          {isUnitBase && <div className="mt-2">
+            <strong>Avaliações por UM e variável:</strong> {unitEvaluations.toLocaleString("pt-BR")}
+            {unitEvaluations === 0 && result.query_status === "completed" &&
+              <p className="text-muted mb-0">Nenhuma leitura válida foi associada a uma UM. Confira a tag de UM da seção e o período.</p>}
+          </div>}
           {summary.evaluated_points !== undefined && (
             <Row className="mt-2 pt-2 border-top">
               <Col md={4}>
@@ -882,11 +900,14 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                   <th>Código</th>
                   <th>Status</th>
                   <th>Conformidade</th>
-                  <th>Total</th>
-                  <th>Avaliadas</th>
-                  <th>Conformes</th>
-                  <th>Não conformes</th>
-                  <th>Sem dados</th>
+                  <th>OOC</th>
+                  {isUnitBase && <th>UMs avaliadas</th>}
+                  <th>{isUnitBase ? "Métricas por leitura" : "Métricas"}</th>
+                  <th>{isUnitBase ? "Total de leituras" : "Total"}</th>
+                  <th>{isUnitBase ? "Leituras avaliadas" : "Avaliadas"}</th>
+                  <th>{isUnitBase ? "Leituras conformes" : "Conformes"}</th>
+                  <th>{isUnitBase ? "Leituras não conformes" : "Não conformes"}</th>
+                  <th>{isUnitBase ? "Leituras sem dados" : "Sem dados"}</th>
                 </tr>
               </thead>
               <tbody>
@@ -908,6 +929,9 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                       <td><code>{v.code}</code></td>
                       <td>{statusBadge(v.status)}</td>
                       <td>{formatPct(v.conformity_pct)}</td>
+                      <td>{formatPct(v.conformity_pct == null ? null : 100 - v.conformity_pct)}</td>
+                      {isUnitBase && <td>{(unitsByVariable[v.variable_id]?.evaluated ?? 0).toLocaleString("pt-BR")}</td>}
+                      <td><CepSpecificationMetrics metrics={v.specification_metrics} /></td>
                       <td>{v.total_points}</td>
                       <td>
                         {v.evaluated_points !== undefined
@@ -945,7 +969,7 @@ function ResultPanel({ result, queryId, onNew }: { result: CepAnalysisResult; qu
                     </tr>
                     {(expanded.has(v.variable_id) || expandedNonConformities.has(v.variable_id)) && (
                       <tr>
-                        <td colSpan={9} className="bg-light">
+                        <td colSpan={isUnitBase ? 12 : 11} className="bg-light">
                           {expanded.has(v.variable_id) && (
                             <CepVariableSeriesPanel
                               queryId={queryId}

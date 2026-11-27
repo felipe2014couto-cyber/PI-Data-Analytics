@@ -21,6 +21,7 @@ env/
 *.backup*
 backend/tests/_test_pads.db
 backend/pi_analytics_data.db
+backend/backups/
 
 # Logs
 *.log
@@ -48,6 +49,11 @@ frontend/.env
 .DS_Store
 
 # Builds
+*.tsbuildinfo
+/frontend/vite.config.js
+/frontend/vite.config.d.ts
+/frontend/vitest.config.js
+/frontend/vitest.config.d.ts
 build/
 dist/
 *.egg

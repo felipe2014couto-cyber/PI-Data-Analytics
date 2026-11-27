@@ -465,3 +465,61 @@ def detect_out_of_limit_periods(
         ))
 
     return periods
+
+
+def summarize_specification_metrics(points: List[CepCalculatedPoint]) -> dict:
+    """Summarize evaluated readings against their effective PI limits."""
+    import math
+
+    evaluated = outside = 0
+    error_sum = 0.0
+    segments = []
+    limits = None
+    first = last = None
+    count = 0
+    mean = m2 = 0.0
+
+    def finish_segment():
+        if limits is None or count < 30 or m2 <= 0:
+            return
+        lower, upper = limits
+        if lower >= upper:
+            return
+        sigma = math.sqrt(m2 / (count - 1))
+        cp = (upper - lower) / (6 * sigma)
+        cpk = min(upper - mean, mean - lower) / (3 * sigma)
+        if math.isfinite(cp) and math.isfinite(cpk):
+            segments.append({
+                "start": first, "end": last, "lower": lower, "upper": upper,
+                "samples": count, "cp": cp, "cpk": cpk,
+            })
+
+    for point in points:
+        value, lower, upper = point.reading_effective, point.lower_effective, point.upper_effective
+        if point.status == CepStatus.SEM_DADOS:
+            if lower is None or upper is None or (lower, upper) != limits:
+                finish_segment()
+                limits = None
+            continue
+        if value is None or lower is None or upper is None:
+            continue
+        evaluated += 1
+        outside += point.status != CepStatus.CONFORME
+        error_sum += value - (lower / 2 + upper / 2)
+        if (lower, upper) != limits:
+            finish_segment()
+            limits = (lower, upper)
+            first = point.timestamp
+            count = 0
+            mean = m2 = 0.0
+        last = point.timestamp
+        count += 1
+        delta = value - mean
+        mean += delta / count
+        m2 += delta * (value - mean)
+    finish_segment()
+    return {
+        "ooc_pct": 100 * outside / evaluated if evaluated else None,
+        "mean_error": error_sum / evaluated if evaluated and math.isfinite(error_sum) else None,
+        "capability_segments": segments,
+    }

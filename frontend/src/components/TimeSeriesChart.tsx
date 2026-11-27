@@ -985,12 +985,12 @@ export function buildTimeSeriesChartOption(props: TimeSeriesChartProps, getUnitH
         getUnitHoverTimestamp,
       ),
     },
-    legend: { type: "scroll", bottom: 24, data: legendData },
+    legend: { type: "scroll", bottom: 12, data: legendData },
     grid: {
       left: chart.yAxisLabels.length > 1 ? 60 : 45,
       right: chart.yAxisLabels.length > 1 ? 60 + (chart.series.some((series) => series.unitAggregation) ? Math.max(0, chart.yAxisLabels.length - 2) * 60 : 0) : 24,
       top: props.unitBands?.length ? 106 : 70,
-      bottom: 56,
+      bottom: 72,
     },
     xAxis: {
       type: "time",

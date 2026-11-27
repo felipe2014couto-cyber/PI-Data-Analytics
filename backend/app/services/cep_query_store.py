@@ -372,6 +372,7 @@ class CepQueryStore:
         message = "A operação não pôde ser concluída após o reinício." if code == "CEP_INTERRUPTED_BY_RESTART" else "A operação excedeu o tempo limite configurado."
         return CepAnalysisResult(
             query_id=entry.query_id, query_status="failed",
+            analysis_base=request.analysis_base if request else "cyclic",
             summary=CepAnalysisSummary(analysis_status="failed", total_variables=entry.total_variables, period_start=start, period_end=end),
             variables=[], diagnostics=[CepDiagnostic(tag_id=0, tag_name="", variable_ids=[], error_code=code, message=message)],
             metadata=CepAnalysisMetadata(), progress_percent=entry.progress_percent, completed_variables=entry.completed_variables, total_variables=entry.total_variables,

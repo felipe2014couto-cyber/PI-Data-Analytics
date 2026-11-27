@@ -1,12 +1,12 @@
 import { FormEvent, Suspense, useState } from "react";
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet, useMatch } from "react-router-dom";
 import { Button, Form, Modal } from "react-bootstrap";
 
 import { APP_NAME } from "../utils/app";
 import { useAuth } from "../auth/AuthContext";
 import { canManage, canAnalyze } from "../auth/permissions";
 import type { UserRole } from "../types";
-import type { DashboardItem } from "../pages/DashboardMenuPage";
+import { migrateRb3Menu, type DashboardItem } from "../utils/dashboardMenu";
 import { authApi } from "../api";
 
 interface NavItem {
@@ -29,26 +29,27 @@ const ANALISES_ITEMS: NavItem[] = [
   { to: "/analises/kanban", label: "Kanban", icon: "bi-kanban" },
 ];
 
-function DashboardLinks({ items, parentId, onClose }: {
+function DashboardLinks({ items, parentId, onClose, activeParents }: {
   items: DashboardItem[];
   parentId: string | null;
+  activeParents: ReadonlySet<string>;
   onClose: () => void;
 }) {
   return <>{items.filter(item => item.parentId === parentId).map(item => {
     const hasChildren = items.some(child => child.parentId === item.id);
-    if (hasChildren) return <details key={item.id} className="app-sidebar__dashboard">
+    if (hasChildren) return <details key={item.id} className="app-sidebar__dashboard" open={activeParents.has(item.id) || undefined}>
       <summary className="app-sidebar__link">
-        <i className="bi bi-list-ul" aria-hidden="true" />
+        <i className={activeParents.has(item.id) ? "bi bi-folder2-open" : "bi bi-folder2"} aria-hidden="true" />
         <span className="app-sidebar__link-label text-break">{item.name}</span>
         <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
       </summary>
       <div className="app-sidebar__dashboard-children">
-        <DashboardLinks items={items} parentId={item.id} onClose={onClose} />
+        <DashboardLinks items={items} parentId={item.id} onClose={onClose} activeParents={activeParents} />
       </div>
     </details>;
     return <NavLink key={item.id} to={`/dashboards/${item.id}`}
       className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}>
-      <i className="bi bi-list-ul" aria-hidden="true" />
+      <i className="bi bi-speedometer2" aria-hidden="true" />
       <span className="app-sidebar__link-label text-break">{item.name}</span>
       <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
     </NavLink>;
@@ -56,6 +57,13 @@ function DashboardLinks({ items, parentId, onClose }: {
 }
 
 function Sidebar({ open, onClose, role, dashboards }: { open: boolean; onClose: () => void; role?: UserRole; dashboards: DashboardItem[] }) {
+  const activeDashboardId = useMatch("/dashboards/:dashboardId")?.params.dashboardId;
+  const activeParents = new Set<string>();
+  let parent = dashboards.find(item => item.id === activeDashboardId)?.parentId;
+  while (parent && !activeParents.has(parent)) {
+    activeParents.add(parent);
+    parent = dashboards.find(item => item.id === parent)?.parentId;
+  }
   return (
     <>
       {open ? <div className="app-sidebar__backdrop" onClick={onClose} /> : null}
@@ -92,7 +100,7 @@ function Sidebar({ open, onClose, role, dashboards }: { open: boolean; onClose: 
             </NavLink>
           ))}
           <div className="app-sidebar__section app-sidebar__section--divided">Dashboards</div>
-          <DashboardLinks items={dashboards} parentId={null} onClose={onClose} />
+          <DashboardLinks items={dashboards} parentId={null} onClose={onClose} activeParents={activeParents} />
           {canManage(role) ? <>
             <div className="app-sidebar__section app-sidebar__section--divided">Sistema</div>
             <NavLink to="/admin/dashboards" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}>
@@ -139,14 +147,15 @@ export function MainLayout() {
   const [dashboards, setDashboards] = useState<DashboardItem[]>(() => {
     try {
       const stored = JSON.parse(localStorage.getItem("pi-dashboard-menu") ?? "[]");
-      return Array.isArray(stored) ? stored : [];
+      return Array.isArray(stored) ? migrateRb3Menu(stored) : [];
     } catch {
       return [];
     }
   });
   const saveDashboards = (items: DashboardItem[]) => {
-    localStorage.setItem("pi-dashboard-menu", JSON.stringify(items));
-    setDashboards(items);
+    const menu = migrateRb3Menu(items);
+    localStorage.setItem("pi-dashboard-menu", JSON.stringify(menu));
+    setDashboards(menu);
   };
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false); const [currentPassword, setCurrentPassword] = useState(""); const [newPassword, setNewPassword] = useState(""); const [passwordError, setPasswordError] = useState<string | null>(null);

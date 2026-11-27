@@ -936,7 +936,10 @@ export type CepQueryStatus = "pending" | "running" | "completed" | "failed" | "c
 export type CepAnalysisStatus = "completed" | "partial" | "failed";
 export type CepVariableStatus = "processed" | "no_data" | "error";
 
+export type CepAnalysisBase = "cyclic" | "unit";
+
 export interface CepAnalysisRequest {
+  analysis_base?: CepAnalysisBase;
   start_time: string;
   end_time: string;
   equipment_id?: number | null;
@@ -1001,6 +1004,13 @@ export interface CepAnalysisSummary {
 }
 
 export interface CepVariableResult {
+  specification_metrics?: {
+    ooc_pct?: number | null;
+    mean_error?: number | null;
+    capability_segments: Array<{
+      start: string; end: string; lower: number; upper: number; samples: number; cp: number; cpk: number;
+    }>;
+  } | null;
   variable_id: number;
   code: string;
   name: string;
@@ -1075,6 +1085,7 @@ export interface CepAnalysisMetadata {
 }
 
 export interface CepAnalysisResult {
+  analysis_base?: CepAnalysisBase;
   query_id: string;
   query_status: "completed" | "failed";
   summary: CepAnalysisSummary;
@@ -1083,6 +1094,7 @@ export interface CepAnalysisResult {
   recorded_series?: CepRecordedSeries[] | null;
   metadata: CepAnalysisMetadata;
   dashboard_metrics?: {
+    base_unit_by_variable?: Record<string, { conformity_sum: number; evaluated: number }>;
     by_shift: Array<{ label: string; conformant: number; evaluated: number }>;
     by_unit: Array<{ label: string; conformant: number; evaluated: number }>;
     production_by_shift: Record<string, number> | null;

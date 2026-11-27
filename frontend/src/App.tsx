@@ -12,6 +12,9 @@ import { LoginPage } from "./pages/LoginPage";
 import { RequiredPasswordChangePage } from "./pages/RequiredPasswordChangePage";
 
 const loadDashboardMenu = () => import("./pages/DashboardMenuPage");
+if (/^\/dashboards\/[^/]+\/?$/.test(window.location.pathname)) {
+  void loadDashboardMenu().catch(() => {});
+}
 const DashboardMenuPage = lazy(() => loadDashboardMenu().then(module => ({ default: module.DashboardMenuPage })));
 const DashboardEntryPage = lazy(() => loadDashboardMenu().then(module => ({ default: module.DashboardEntryPage })));
 const DashboardPage = lazy(() => import("./pages/DashboardPage").then(module => ({ default: module.DashboardPage })));
