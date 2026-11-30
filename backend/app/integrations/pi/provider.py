@@ -26,7 +26,7 @@ class PiPoint:
     raw: Optional[dict] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PiValue:
     """A single value point from the PI Web API."""
 

@@ -261,7 +261,7 @@ class Settings(BaseSettings):
     )
 
     # CEP Analysis
-    pi_cep_max_variables: int = Field(default=24)
+    pi_cep_max_variables: int = Field(default=120)
     pi_cep_result_ttl_seconds: int = Field(default=3600)
     pi_cep_operation_timeout_seconds: int = Field(default=1800)
     pi_cep_cleanup_interval_seconds: int = Field(default=60)

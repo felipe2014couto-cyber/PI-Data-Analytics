@@ -374,3 +374,28 @@ async def test_ingestion_restart_queues_only_missing_history(db_session, monkeyp
 
     assert calls == ["recent", "live", "recent", "live"]
     assert len(HistoricalReloadService(db_session).list()) == 1
+
+
+def test_automatic_recovery_schedules_one_uncovered_gap_per_tag(db_session):
+    from app.services.coverage_service import CoverageService
+
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    hour = timedelta(hours=1)
+    CoverageService.record_coverage(db_session, tag.id, start + hour, start + 2 * hour)
+    db_session.commit()
+
+    requests = [(tag.id, start, start + 3 * hour), (tag.id, start, start + hour)]
+    service = HistoricalReloadService(db_session)
+    first = service.queue_windows(requests, missing_only=True, one_gap_per_tag=True)
+    assert [(job.target_start, job.target_end) for job in first] == [(start, start + hour)]
+    db_session.commit()
+    assert service.queue_windows(requests, missing_only=True, one_gap_per_tag=True) == []
+
+    CoverageService.record_coverage(db_session, tag.id, start, start + hour)
+    first[0].status = "COMPLETED"
+    db_session.commit()
+    second = service.queue_windows(requests, missing_only=True, one_gap_per_tag=True)
+    assert [(job.target_start, job.target_end) for job in second] == [(start + 2 * hour, start + 3 * hour)]
+    db_session.commit()
+    assert service.queue_windows(requests, missing_only=True, one_gap_per_tag=True) == []

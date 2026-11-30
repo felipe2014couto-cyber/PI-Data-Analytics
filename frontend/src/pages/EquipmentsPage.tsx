@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { Modal, Form, Button, Table } from "react-bootstrap";
 
 import { equipmentsApi, piTagsApi } from "../api";
-import type { Equipment, EquipmentCreate, EquipmentUpdate, PiTag } from "../types";
+import type { Equipment, EquipmentCreate, EquipmentDependenciesResponse, EquipmentUpdate, PiTag } from "../types";
 import { ActiveBadge } from "../components/ActiveBadge";
-import { ConfirmModal } from "../components/ConfirmModal";
+import { CascadeDeleteModal } from "../components/CascadeDeleteModal";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { FeedbackAlert } from "../components/FeedbackAlert";
@@ -44,6 +44,9 @@ export function EquipmentsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string>("");
   const [confirmDelete, setConfirmDelete] = useState<Equipment | null>(null);
+  const [deleteDependencies, setDeleteDependencies] = useState<EquipmentDependenciesResponse | null>(null);
+  const [loadingDependencies, setLoadingDependencies] = useState(false);
+  const [deleteError, setDeleteError] = useState<unknown>(null);
   const [deleting, setDeleting] = useState(false);
 
   const activeParam = useMemo<boolean | undefined>(() => {
@@ -201,16 +204,33 @@ export function EquipmentsPage() {
     }
   };
 
-  const handleDelete = async () => {
+  const openDeleteModal = async (equipment: Equipment) => {
+    setConfirmDelete(equipment);
+    setDeleteDependencies(null);
+    setDeleteError(null);
+    setLoadingDependencies(true);
+    try {
+      const deps = await equipmentsApi.dependencies(equipment.id);
+      setDeleteDependencies(deps);
+    } catch (err) {
+      setDeleteError(err);
+    } finally {
+      setLoadingDependencies(false);
+    }
+  };
+
+  const handleDelete = async (cascade: boolean) => {
     if (!confirmDelete) return;
+    setDeleteError(null);
     setDeleting(true);
     try {
-      await equipmentsApi.remove(confirmDelete.id);
+      await equipmentsApi.remove(confirmDelete.id, cascade);
       setSuccessMessage("Equipamento excluido com sucesso.");
       setConfirmDelete(null);
+      setDeleteDependencies(null);
       await loadList();
     } catch (err) {
-      setError(err);
+      setDeleteError(err);
     } finally {
       setDeleting(false);
     }
@@ -328,7 +348,7 @@ export function EquipmentsPage() {
                         <Button
                           variant="outline-danger"
                           size="sm"
-                          onClick={() => setConfirmDelete(item)}
+                          onClick={() => void openDeleteModal(item)}
                           title="Excluir"
                         >
                           <i className="bi bi-trash" />
@@ -449,18 +469,27 @@ export function EquipmentsPage() {
         </Form>
       </Modal>
 
-      <ConfirmModal
+      <CascadeDeleteModal
         show={Boolean(confirmDelete)}
         title="Excluir equipamento"
-        message={
-          <span>
-            Tem certeza que deseja excluir o equipamento <strong>{confirmDelete?.code}</strong>?
-            Esta acao nao podera ser desfeita.
-          </span>
-        }
+        targetLabel={confirmDelete?.code ?? ""}
+        groups={deleteDependencies ? [
+          { key: "sections", label: "Secoes", items: deleteDependencies.sections },
+          { key: "cep_variables", label: "Variaveis CEP", items: deleteDependencies.cep_variables },
+          { key: "pi_tags", label: "Tags PI", items: deleteDependencies.pi_tags },
+          { key: "sip_sources", label: "Fontes SIP", items: deleteDependencies.sip_sources },
+          { key: "sip_database_tags", label: "Tags de Banco SIP", items: deleteDependencies.sip_database_tags },
+        ] : []}
+        loading={loadingDependencies}
         busy={deleting}
-        onConfirm={handleDelete}
-        onCancel={() => setConfirmDelete(null)}
+        error={deleteError}
+        onClearError={() => setDeleteError(null)}
+        onConfirm={(cascade) => void handleDelete(cascade)}
+        onCancel={() => {
+          setConfirmDelete(null);
+          setDeleteDependencies(null);
+          setDeleteError(null);
+        }}
       />
     </div>
   );

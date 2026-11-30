@@ -47,7 +47,7 @@ async def main(
         if worker in {"all", "ingestion"}:
             tasks.append(run_ingestion_loop(
                 interval or 10, once=once,
-                on_cycle_completed=notify_ingestion_watchdog if worker == "ingestion" and not once else None,
+                on_progress=notify_ingestion_watchdog if worker == "ingestion" and not once else None,
             ))
         if worker in {"all", "backfill"}:
             backfill_options = {"once": once}

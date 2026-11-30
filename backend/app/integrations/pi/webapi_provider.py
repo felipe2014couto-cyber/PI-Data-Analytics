@@ -360,18 +360,6 @@ class PiWebApiDataProvider(PiDataProvider):
         if not self.base_url:
             raise PiNotConfiguredError()
 
-        semaphore = get_global_semaphore()
-        async with semaphore:
-            return await self._do_request(method, path, query_id=query_id, **kwargs)
-
-    async def _do_request(
-        self,
-        method: str,
-        path: str,
-        query_id: Optional[str] = None,
-        **kwargs: Any,
-    ) -> httpx.Response:
-        """Issue an HTTP request with retry on transient failures, no semaphore."""
         attempts = 1
 
         if method.upper() == "GET":
@@ -382,11 +370,8 @@ class PiWebApiDataProvider(PiDataProvider):
 
         for attempt in range(1, attempts + 1):
             try:
-                response = await self.client.request(
-                    method,
-                    path,
-                    **kwargs,
-                )
+                async with semaphore:
+                    response = await self.client.request(method, path, **kwargs)
 
                 self._raise_for_status(response, path)
 
@@ -418,11 +403,7 @@ class PiWebApiDataProvider(PiDataProvider):
                     exc.code,
                 )
 
-                semaphore.release()
-                try:
-                    await asyncio.sleep(backoff)
-                finally:
-                    await semaphore.acquire()
+                await asyncio.sleep(backoff)
 
             except httpx.HTTPError as exc:
                 pi_exc = self._translate_request_error(exc)
@@ -443,11 +424,7 @@ class PiWebApiDataProvider(PiDataProvider):
                     pi_exc.code,
                 )
 
-                semaphore.release()
-                try:
-                    await asyncio.sleep(backoff)
-                finally:
-                    await semaphore.acquire()
+                await asyncio.sleep(backoff)
 
         if last_error:
             raise last_error

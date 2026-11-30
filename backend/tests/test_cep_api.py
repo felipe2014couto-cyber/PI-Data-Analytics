@@ -206,8 +206,10 @@ class TestCreateAnalysis:
         """POST returns 202 with query_id and query_status=pending."""
         _setup_db(db_session)
         client, store = _make_client(db_session, fake_provider)
+        eq = db_session.query(Equipment).first()
 
         resp = client.post("/api/cep/analyze", json={
+            "equipment_id": eq.id,
             "start_time": "2026-01-01T00:00:00Z",
             "end_time": "2026-01-02T00:00:00Z",
         })
@@ -215,6 +217,30 @@ class TestCreateAnalysis:
         data = resp.json()
         assert "query_id" in data
         assert data["query_status"] == "pending"
+
+    def test_all_equipments_rejected_422(self, db_session, fake_provider):
+        """POST without equipment_id, section_id, or variable_ids returns 422."""
+        _setup_db(db_session)
+        client, _ = _make_client(db_session, fake_provider)
+
+        resp = client.post("/api/cep/analyze", json={
+            "start_time": "2026-01-01T00:00:00Z",
+            "end_time": "2026-01-02T00:00:00Z",
+        })
+        assert resp.status_code == 422
+
+    def test_section_only_202(self, db_session, fake_provider):
+        """POST with section_id alone (without equipment_id) returns 202."""
+        _setup_db(db_session)
+        client, _ = _make_client(db_session, fake_provider)
+        sec = db_session.query(Section).first()
+
+        resp = client.post("/api/cep/analyze", json={
+            "section_id": sec.id,
+            "start_time": "2026-01-01T00:00:00Z",
+            "end_time": "2026-01-02T00:00:00Z",
+        })
+        assert resp.status_code == 202
 
     def test_naive_timestamp_rejected_422(self, db_session, fake_provider):
         """Timestamp without timezone returns 422."""
@@ -303,6 +329,7 @@ class TestCreateAnalysis:
         db_session.commit()
 
         resp = client.post("/api/cep/analyze", json={
+            "equipment_id": eq.id,
             "start_time": "2026-01-01T00:00:00Z",
             "end_time": "2026-01-02T00:00:00Z",
         })
@@ -312,8 +339,10 @@ class TestCreateAnalysis:
         """include_recorded=true is accepted."""
         _setup_db(db_session)
         client, _ = _make_client(db_session, fake_provider)
+        eq = db_session.query(Equipment).first()
 
         resp = client.post("/api/cep/analyze", json={
+            "equipment_id": eq.id,
             "start_time": "2026-01-01T00:00:00Z",
             "end_time": "2026-01-02T00:00:00Z",
             "include_recorded": True,

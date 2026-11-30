@@ -16,6 +16,9 @@ from app.integrations.pi.provider import (
 from app.schemas.cep_analysis import MaterializedTag
 
 
+_NUMERIC_TYPES = frozenset(("double", "float", "int"))
+
+
 class TimescaleCepProvider(PiDataProvider):
     """Adapt persisted PI samples to the CEP provider contract.
 
@@ -93,24 +96,27 @@ class TimescaleCepProvider(PiDataProvider):
         seed_row = None
         if self.session_factory is not None:
             with self.session_factory() as session:
-                rows = session.execute(text(query), params).mappings().all()
+                rows = session.execute(text(query), params).all()
                 if include_seed:
-                    seed_row = session.execute(text(seed_query), seed_params).mappings().first()
+                    seed_row = session.execute(text(seed_query), seed_params).first()
         else:
-            rows = self.db.execute(text(query), params).mappings().all()
+            rows = self.db.execute(text(query), params).all()
             if include_seed:
-                seed_row = self.db.execute(text(seed_query), seed_params).mappings().first()
+                seed_row = self.db.execute(text(seed_query), seed_params).first()
 
-        all_rows = ([seed_row] if seed_row is not None else []) + list(rows)
+        all_rows = ([seed_row] + rows) if seed_row is not None else rows
         values: list[PiValue] = []
-        for row in all_rows:
-            value = row["value_double"] if row["value_type"] in {"double", "float", "int"} else row["value_boolean"] if row["value_type"] == "boolean" else row["value_text"]
-            ts = row["ts"]
-            if isinstance(ts, str):
-                ts = datetime.fromisoformat(ts)
+        append = values.append
+        numeric_types = _NUMERIC_TYPES
+        fromisoformat = datetime.fromisoformat
+        utc = UTC
+        for ts, v_dbl, v_bool, v_txt, v_type, good, questionable, substituted in all_rows:
+            value = v_dbl if v_type in numeric_types else (v_bool if v_type == "boolean" else v_txt)
+            if type(ts) is str:
+                ts = fromisoformat(ts)
             if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=UTC)
-            values.append(PiValue(timestamp=ts, value=value, good=bool(row["good"]), questionable=bool(row["questionable"]), substituted=bool(row["substituted"])))
+                ts = ts.replace(tzinfo=utc)
+            append(PiValue(timestamp=ts, value=value, good=bool(good), questionable=bool(questionable), substituted=bool(substituted)))
         return values
 
     async def get_recorded_values(self, web_id: str, start_time: datetime, end_time: datetime, max_count: int | None = None) -> PiRecordedValues:

@@ -1007,6 +1007,7 @@ export interface CepVariableResult {
   specification_metrics?: {
     ooc_pct?: number | null;
     mean_error?: number | null;
+    capability_segments_count?: number;
     capability_segments: Array<{
       start: string; end: string; lower: number; upper: number; samples: number; cp: number; cpk: number;
     }>;
@@ -1291,4 +1292,27 @@ export interface DatabaseHealthResponse {
   freshness: FreshnessInfo;
   checks: HealthCheckItem[];
   unavailable_metrics: string[];
+}
+
+export interface DeleteDependencyItem {
+  id: number;
+  code: string;
+  name: string;
+}
+
+export interface SectionDependenciesResponse {
+  section: DeleteDependencyItem;
+  cep_variables: DeleteDependencyItem[];
+  pi_tags: DeleteDependencyItem[];
+  sip_sources: DeleteDependencyItem[];
+  sip_database_tags: DeleteDependencyItem[];
+}
+
+export interface EquipmentDependenciesResponse {
+  equipment: DeleteDependencyItem;
+  sections: DeleteDependencyItem[];
+  cep_variables: DeleteDependencyItem[];
+  pi_tags: DeleteDependencyItem[];
+  sip_sources: DeleteDependencyItem[];
+  sip_database_tags: DeleteDependencyItem[];
 }

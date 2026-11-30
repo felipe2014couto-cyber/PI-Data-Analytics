@@ -123,11 +123,23 @@ class HistoricalReloadService:
 
     def queue_windows(
         self, requests: list[tuple[int, datetime, datetime]], *, missing_only: bool,
+        one_gap_per_tag: bool = False,
     ) -> list[PiBackfillJob]:
         """Stage reload jobs in the caller's transaction."""
         mode, seconds = "RECORDED", None
         jobs: list[PiBackfillJob] = []
+        if one_gap_per_tag:
+            # Several dashboard periods can report the same gaps.
+            bounds: dict[int, tuple[datetime, datetime]] = {}
+            for tag_id, start, end in requests:
+                left, right = bounds.get(tag_id, (start, end))
+                bounds[tag_id] = min(left, start), max(right, end)
+            requests = [(tag_id, start, end) for tag_id, (start, end) in bounds.items()]
+        touched_tags: set[int] = set()
         for tag_id, start, end in sorted(requests):
+            if tag_id in touched_tags:
+                self.db.flush()
+            touched_tags.add(tag_id)
             if self.db.bind is not None and self.db.bind.dialect.name == "postgresql":
                 self.db.execute(text("SELECT pg_advisory_xact_lock(2147483001, :tag_id)"), {"tag_id": tag_id})
             active_jobs = select(PiBackfillJob).where(
@@ -139,6 +151,8 @@ class HistoricalReloadService:
             windows = [(start, end, "PENDING")]
             if missing_only:
                 gaps = CoverageService.get_missing_intervals(self.db, tag_id, start, end, mode, seconds)
+                recent_start = end - timedelta(days=1)
+                scheduled_recent = scheduled_older = False
                 scheduled = self.db.scalars(active_jobs.where(
                     PiBackfillJob.target_start < end, PiBackfillJob.target_end > start,
                     PiBackfillJob.status != "PAUSED",
@@ -149,23 +163,36 @@ class HistoricalReloadService:
                                    for value in (cursor, existing.target_end))
                     if left >= right:
                         continue
-                    if not any(a < right and b > left for a, b in gaps):
+                    overlaps = [(max(a, left), min(b, right)) for a, b in gaps if a < right and b > left]
+                    if not overlaps:
                         continue
-                    jobs.append(existing)
+                    if one_gap_per_tag:
+                        scheduled_recent |= any(b > recent_start for _, b in overlaps)
+                        scheduled_older |= any(a < recent_start for a, _ in overlaps)
+                    if not one_gap_per_tag:
+                        jobs.append(existing)
                     gaps = [piece for a, b in gaps
                             for piece in ((a, min(b, left)), (max(a, right), b))
                             if piece[0] < piece[1]]
 
-                recent_start = end - timedelta(days=1)
-                windows = [(max(a, recent_start), b, "PRIORITY") for a, b in gaps if b > recent_start]
-                windows.extend((a, min(b, recent_start), "PENDING") for a, b in gaps if a < recent_start)
+                # Keep one recovery in flight for each portion of the period.
+                # A rising reference must not add a job every quarter hour
+                # while the same tag's existing recovery is still pending.
+                windows = []
+                if not scheduled_recent:
+                    windows.extend((max(a, recent_start), b, "PRIORITY") for a, b in gaps if b > recent_start)
+                if not scheduled_older:
+                    windows.extend((a, min(b, recent_start), "PENDING") for a, b in gaps if a < recent_start)
 
+            if one_gap_per_tag:
+                windows = windows[:1]
             for left, right, stage in windows:
                 duplicate = self.db.scalar(active_jobs.where(
                     PiBackfillJob.target_start == left, PiBackfillJob.target_end == right,
                 ).order_by(PiBackfillJob.id).limit(1))
                 if duplicate is not None:
-                    jobs.append(duplicate)
+                    if not one_gap_per_tag:
+                        jobs.append(duplicate)
                     continue
                 job = PiBackfillJob(
                     tag_id=tag_id, mode=mode, interval_seconds=seconds,

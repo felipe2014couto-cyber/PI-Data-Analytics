@@ -384,6 +384,10 @@ def prepare_analysis(db: Session, payload: CepAnalysisRequest):
     # 2. Validate period (semantic — 400)
     _validate_period(payload.start_time, payload.end_time)
 
+    # 2.5 Require explicit equipment, section, or variable selection (never all equipments)
+    if payload.equipment_id is None and payload.section_id is None and not payload.variable_ids:
+        raise ValidationError("Selecione um equipamento ou uma seção para iniciar a análise CEP.")
+
     # 3. Normalize to UTC
     start_utc = payload.start_time.astimezone(UTC)
     end_utc = payload.end_time.astimezone(UTC)
@@ -391,6 +395,8 @@ def prepare_analysis(db: Session, payload: CepAnalysisRequest):
     payload.end_time = end_utc
 
     materialized = _load_and_materialize(db, payload)
+    if len({variable.equipment_id for variable in materialized.variables}) > 1:
+        raise ValidationError("A análise CEP não pode ser executada para múltiplos equipamentos simultaneamente.")
     try:
         _validate_historical_coverage(db, materialized)
     except HistoricalDataNotLoadedError as exc:
@@ -657,8 +663,8 @@ def enable_panel_schedule(equipment_id: int, db: Session = Depends(get_db_sessio
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-    from app.models.cep_panel_snapshot import CepPanelSnapshot
-    from app.services.cep_panel_scheduler import PRESETS
+    from app.models.cep_panel_snapshot import CepPanelShiftSnapshot, CepPanelSnapshot
+    from app.services.cep_panel_scheduler import PRESETS, SHIFTS
 
     equipment = db.get(Equipment, equipment_id)
     if equipment is None or not equipment.active:
@@ -667,31 +673,90 @@ def enable_panel_schedule(equipment_id: int, db: Session = Depends(get_db_sessio
     db.execute(insert(CepPanelSnapshot).values([
         {"equipment_id": equipment_id, "hours": hours} for hours in PRESETS
     ]).on_conflict_do_nothing(index_elements=["equipment_id", "hours"]))
+    db.execute(insert(CepPanelShiftSnapshot).values([
+        {"equipment_id": equipment_id, "shift_code": shift} for shift in SHIFTS
+    ]).on_conflict_do_nothing(index_elements=["equipment_id", "shift_code"]))
     db.commit()
     return {"enabled": True}
 
 
+def _resolve_panel_snapshot_target(hours: int | None, shift: str | None):
+    from app.models.cep_panel_snapshot import CepPanelShiftSnapshot, CepPanelSnapshot
+    from app.services.cep_panel_scheduler import PRESETS, SHIFTS
+
+    if (hours is None) == (shift is None):
+        raise ValidationError("Informe um período em horas ou um turno.")
+    if hours is not None and hours not in PRESETS:
+        raise ValidationError("Período predefinido não disponível.")
+    if shift is not None:
+        normalized = shift.upper()
+        if normalized not in SHIFTS:
+            raise ValidationError("Turno não disponível.")
+        return CepPanelShiftSnapshot, CepPanelShiftSnapshot.shift_code == normalized
+    return CepPanelSnapshot, CepPanelSnapshot.hours == hours
+
+
 @router.get("/panel/{equipment_id}/snapshot")
 def get_panel_snapshot(
-    equipment_id: int, hours: int, after: datetime | None = None, db: Session = Depends(get_db_session),
+    equipment_id: int, hours: int | None = None, shift: str | None = None,
+    after: datetime | None = None, db: Session = Depends(get_db_session),
 ):
-    from app.models.cep_panel_snapshot import CepPanelSnapshot
-    from app.services.cep_panel_scheduler import PRESETS
+    from app.services.cep_panel_scheduler import split_snapshot_payload
 
-    if hours not in PRESETS:
-        raise ValidationError("Período predefinido não disponível.")
-    query = select(CepPanelSnapshot).where(
-        CepPanelSnapshot.equipment_id == equipment_id,
-        CepPanelSnapshot.hours == hours,
-        CepPanelSnapshot.calculated_at.is_not(None),
+    snapshot_model, period_filter = _resolve_panel_snapshot_target(hours, shift)
+    query = select(snapshot_model.calculated_at, snapshot_model.payload).where(
+        snapshot_model.equipment_id == equipment_id,
+        period_filter,
+        snapshot_model.calculated_at.is_not(None),
     )
     if after is not None:
         _validate_timezone(after, "after")
-        query = query.where(CepPanelSnapshot.calculated_at > after.astimezone(UTC))
-    row = db.scalar(query)
+        query = query.where(snapshot_model.calculated_at > after.astimezone(UTC))
+    row = db.execute(query).first()
     if row is None or row.payload is None:
         return None
-    timestamp = row.calculated_at
+    timestamp, payload = row.calculated_at, row.payload
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=UTC)
-    return {**row.payload, "calculated_at": timestamp.astimezone(UTC).isoformat()}
+    if isinstance(payload, dict) and any(
+        isinstance(var, dict)
+        and isinstance(var.get("specification_metrics"), dict)
+        and "capability_segments_count" not in var["specification_metrics"]
+        and isinstance(var["specification_metrics"].get("capability_segments"), list)
+        and len(var["specification_metrics"]["capability_segments"]) > 1
+        for var in (payload.get("result") or {}).get("variables", [])
+    ):
+        payload, _ = split_snapshot_payload(payload)
+    return {**payload, "calculated_at": timestamp.astimezone(UTC).isoformat()}
+
+
+@router.get("/panel/{equipment_id}/snapshot/segments")
+def get_panel_snapshot_segments(
+    equipment_id: int, hours: int | None = None, shift: str | None = None,
+    variable_id: int | None = None, db: Session = Depends(get_db_session),
+):
+    from app.services.cep_panel_scheduler import split_snapshot_payload
+
+    snapshot_model, period_filter = _resolve_panel_snapshot_target(hours, shift)
+    row = db.execute(
+        select(snapshot_model.segments_payload).where(
+            snapshot_model.equipment_id == equipment_id,
+            period_filter,
+            snapshot_model.calculated_at.is_not(None),
+        )
+    ).first()
+    if row is None:
+        return {"segments": []} if variable_id is not None else {"segments_by_variable": {}}
+    segments_map = row.segments_payload
+    if segments_map is None:
+        legacy_payload = db.scalar(
+            select(snapshot_model.payload).where(
+                snapshot_model.equipment_id == equipment_id,
+                period_filter,
+                snapshot_model.calculated_at.is_not(None),
+            )
+        )
+        _, segments_map = split_snapshot_payload(legacy_payload or {})
+    if variable_id is not None:
+        return {"segments": segments_map.get(str(variable_id), [])}
+    return {"segments_by_variable": segments_map}

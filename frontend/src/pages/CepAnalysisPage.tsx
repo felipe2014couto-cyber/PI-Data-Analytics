@@ -349,7 +349,12 @@ export function CepAnalysisPage() {
   useEffect(() => {
     mountedRef.current = true;
     equipmentsApi.list({ active: true, page_size: 200 }).then((r) => {
-      if (mountedRef.current) setEquipments(r.items);
+      if (mountedRef.current) {
+        setEquipments(r.items);
+        if (r.items.length > 0) {
+          setEquipmentId((current) => (current === "" ? r.items[0].id : current));
+        }
+      }
     }).catch(() => {});
     sectionsApi.list({ active: true, page_size: 200 }).then((r) => {
       if (mountedRef.current) setSections(r.items);
@@ -444,6 +449,11 @@ export function CepAnalysisPage() {
 
     if (startIso >= endIso) {
       setError("A data inicial deve ser anterior à data final.");
+      return;
+    }
+
+    if (equipmentId === "" && sectionId === "") {
+      setError("Selecione um equipamento ou uma seção para iniciar a análise.");
       return;
     }
 
@@ -563,7 +573,7 @@ export function CepAnalysisPage() {
                       )) setSectionId("");
                     }}
                   >
-                    <option value="">Todos</option>
+                    <option value="">Selecione um equipamento</option>
                     {equipments.map((eq) => (
                       <option key={eq.id} value={eq.id}>{eq.name}</option>
                     ))}
@@ -637,7 +647,7 @@ export function CepAnalysisPage() {
               </Col>
             </Row>
             <div className="d-flex justify-content-end">
-              <Button variant="primary" onClick={handleSubmit} disabled={submitting}>
+              <Button variant="primary" onClick={handleSubmit} disabled={submitting || (equipmentId === "" && sectionId === "")}>
                 {submitting ? "Iniciando..." : "Iniciar Análise"}
               </Button>
             </div>

@@ -157,23 +157,24 @@ class _AdvisoryLock:
         """Verify that the dedicated connection holding the lock is still valid and holds the lock."""
         if not self._acquired:
             return False
-        if self._conn is None:
+        conn = self._conn
+        if conn is None:
             return True  # Non-PostgreSQL (e.g. SQLite tests)
         try:
-            cursor = self._conn.cursor()
+            cursor = conn.cursor()
             cursor.execute(
                 "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = %s AND pid = pg_backend_pid() AND granted = true",
                 (self._lock_key,),
             )
             row = cursor.fetchone()
-            self._conn.commit()
+            conn.commit()
             if not row or row[0] < 1:
                 logger.warning("advisory_lock_not_held lock=%s name=%s", self._lock_key, self._name)
                 return False
             return True
         except Exception:
             try:
-                self._conn.rollback()
+                conn.rollback()
             except Exception:
                 pass
             logger.warning("advisory_lock_connection_lost lock=%s name=%s", self._lock_key, self._name)
@@ -260,6 +261,7 @@ async def _run_supervised(
     lock: _AdvisoryLock | None = None,
     lock_check_interval: float = 1.0,
     lock_check_timeout: float = 2.0,
+    lock_check_grace: float = 15.0,
     leader_poll_interval: float = 5.0,
 ) -> None:
     """Run *coro_factory()* under supervised leadership.
@@ -267,7 +269,7 @@ async def _run_supervised(
     If *lock* is provided:
       1. Acquires leadership via advisory lock before starting the worker.
       2. Continuously verifies connection liveness with bounded timeout.
-      3. If connection dies, drops or loses session, leadership is immediately
+      3. If the probe confirms loss or exceeds its deadline, leadership is
          marked lost, the worker task is cancelled and awaited, and local
          resources released before a new election can occur.
     """
@@ -300,10 +302,14 @@ async def _run_supervised(
                         if stop_event.is_set() or leadership_lost.is_set():
                             break
                         try:
-                            alive = await asyncio.wait_for(
-                                asyncio.get_event_loop().run_in_executor(None, lock.check_alive),
-                                timeout=lock_check_timeout,
-                            )
+                            probe = asyncio.get_running_loop().run_in_executor(None, lock.check_alive)
+                            try:
+                                alive = await asyncio.wait_for(asyncio.shield(probe), timeout=lock_check_timeout)
+                            except TimeoutError:
+                                # A delayed check says nothing about lock ownership.
+                                # Keep waiting for the same probe within a hard deadline.
+                                logger.warning("leadership_check_delayed worker=%s", name)
+                                alive = await asyncio.wait_for(probe, timeout=lock_check_grace)
                         except Exception:
                             alive = False
                         if not alive:
@@ -328,35 +334,23 @@ async def _run_supervised(
                     stop_wait = asyncio.create_task(stop_event.wait())
                     lost_wait = asyncio.create_task(leadership_lost.wait())
 
-                    finished, pending = await asyncio.wait(
-                        [task, stop_wait, lost_wait],
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-
-                    for p in [stop_wait, lost_wait]:
-                        if p in pending:
-                            p.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await p
+                    children = (task, stop_wait, lost_wait)
+                    try:
+                        await asyncio.wait(children, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        # The supervisor itself can be cancelled during shutdown.
+                        # Let the worker return its leases before releasing leadership.
+                        for child in children:
+                            if not child.done():
+                                child.cancel()
+                        await asyncio.gather(*children, return_exceptions=True)
 
                     if leadership_lost.is_set():
                         status.leader = False
-                        if not task.done():
-                            task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, Exception):
-                            pass
                         logger.warning("worker_cancelled_due_to_lost_leadership worker=%s", name)
                         break  # Exit inner execution loop to release lock and backoff
 
                     if stop_event.is_set():
-                        if not task.done():
-                            task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, Exception):
-                            pass
                         break
 
                     # Task finished (clean or crash)

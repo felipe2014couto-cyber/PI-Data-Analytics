@@ -353,30 +353,103 @@ class SectionService:
         self.db.refresh(section)
         return section
 
-    def delete(self, section_id: int) -> None:
+    def list_dependencies(self, section_id: int) -> dict:
+        from app.models.sip_history import SipDatabaseTag
+        from app.models.sip_source import SipSource
+
         section = self.get(section_id)
-        tags_count = self.repo.count_tags(section_id)
-        if tags_count > 0:
-            raise DependencyExistsError(
-                "Nao e possivel excluir a secao pois existem tags relacionadas. "
-                "Utilize a desativacao logica.",
-                details={"section_id": section_id, "pi_tags": tags_count},
+        cep_variables = self.db.scalars(
+            select(CepVariable)
+            .where(CepVariable.section_id == section_id)
+            .order_by(CepVariable.code, CepVariable.id)
+        ).all()
+        pi_tags = self.db.scalars(
+            select(PiTag)
+            .where(PiTag.section_id == section_id)
+            .order_by(PiTag.pi_tag_name, PiTag.id)
+        ).all()
+        sip_sources = self.db.scalars(
+            select(SipSource)
+            .where(SipSource.section_id == section_id)
+            .order_by(SipSource.name, SipSource.id)
+        ).all()
+        sip_database_tags = self.db.scalars(
+            select(SipDatabaseTag)
+            .where(SipDatabaseTag.section_id == section_id)
+            .order_by(SipDatabaseTag.name, SipDatabaseTag.id)
+        ).all()
+        return {
+            "section": {"id": section.id, "code": section.code, "name": section.name},
+            "cep_variables": [{"id": item.id, "code": item.code, "name": item.name} for item in cep_variables],
+            "pi_tags": [{"id": item.id, "code": item.pi_tag_name, "name": item.display_name} for item in pi_tags],
+            "sip_sources": [{"id": item.id, "code": item.name, "name": item.name} for item in sip_sources],
+            "sip_database_tags": [{"id": item.id, "code": item.name, "name": item.name} for item in sip_database_tags],
+        }
+
+    def delete(self, section_id: int, *, cascade: bool = False) -> None:
+        section = self.get(section_id)
+        if not cascade:
+            tags_count = self.repo.count_tags(section_id)
+            if tags_count > 0:
+                raise DependencyExistsError(
+                    "Nao e possivel excluir a secao pois existem tags relacionadas. "
+                    "Utilize a desativacao logica.",
+                    details={"section_id": section_id, "pi_tags": tags_count},
+                )
+            cep_count = self.db.scalar(
+                select(func.count()).select_from(CepVariable).where(CepVariable.section_id == section_id)
             )
-        cep_count = self.db.scalar(
-            select(func.count()).select_from(CepVariable).where(CepVariable.section_id == section_id)
+            if cep_count:
+                raise DependencyExistsError(
+                    f"A seção tem {cep_count} variáveis CEP vinculadas. "
+                    "Reatribua essas variáveis ou desative a seção.",
+                    details={"section_id": section_id, "cep_variables": cep_count},
+                )
+            try:
+                self.repo.delete(section)
+                self.db.commit()
+            except IntegrityError as exc:
+                self.db.rollback()
+                raise DependencyExistsError(
+                    "A seção possui registros vinculados. Revise os vínculos ou desative a seção.",
+                    details={"section_id": section_id},
+                ) from exc
+            return
+
+        from sqlalchemy import inspect
+
+        from app.models.classification_tag import SectionClassificationTag
+        from app.models.production_unit import ProductionUnitMaterialization
+        from app.models.sip_history import SipDatabaseTag
+        from app.models.sip_source import SipSource
+        from app.services.pi_tag_deletion import (
+            assert_no_external_cep_tag_refs,
+            clear_tag_references,
+            delete_cep_variables_and_deps,
+            delete_or_queue_pi_tags,
+            delete_sip_resources,
         )
-        if cep_count:
-            raise DependencyExistsError(
-                f"A seção tem {cep_count} variáveis CEP vinculadas. "
-                "Reatribua essas variáveis ou desative a seção.",
-                details={"section_id": section_id, "cep_variables": cep_count},
-            )
-        try:
-            self.repo.delete(section)
-            self.db.commit()
-        except IntegrityError as exc:
-            self.db.rollback()
-            raise DependencyExistsError(
-                "A seção possui registros vinculados. Revise os vínculos ou desative a seção.",
-                details={"section_id": section_id},
-            ) from exc
+
+        cep_var_ids = list(self.db.scalars(select(CepVariable.id).where(CepVariable.section_id == section_id)).all())
+        tag_ids = list(self.db.scalars(select(PiTag.id).where(PiTag.section_id == section_id)).all())
+        sip_source_ids = list(self.db.scalars(select(SipSource.id).where(SipSource.section_id == section_id)).all())
+        sip_db_tag_ids = list(self.db.scalars(select(SipDatabaseTag.id).where(SipDatabaseTag.section_id == section_id)).all())
+
+        assert_no_external_cep_tag_refs(self.db, tag_ids, exclude_section_id=section_id)
+        delete_cep_variables_and_deps(self.db, cep_var_ids)
+        delete_sip_resources(self.db, sip_source_ids, sip_db_tag_ids)
+        clear_tag_references(self.db, tag_ids, section_ids=[section_id])
+        delete_or_queue_pi_tags(self.db, tag_ids, detach_section=True, allow_queued=True)
+
+        if inspect(self.db.get_bind()).has_table("production_unit_materializations"):
+            self.db.query(ProductionUnitMaterialization).filter(
+                ProductionUnitMaterialization.section_id == section_id
+            ).delete(synchronize_session=False)
+        self.db.query(SectionClassificationTag).filter(
+            SectionClassificationTag.section_id == section_id
+        ).delete(synchronize_session=False)
+        self.db.flush()
+        self.db.expire_all()
+        section = self.get(section_id)
+        self.repo.delete(section)
+        self.db.commit()

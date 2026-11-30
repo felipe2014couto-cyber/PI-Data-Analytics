@@ -375,3 +375,36 @@ class TestValueContract:
         )[0]
 
         assert (point.good, point.questionable, point.substituted) == expected
+
+
+@pytest.mark.asyncio
+async def test_cancelling_retry_does_not_reacquire_pi_slot(monkeypatch):
+    import asyncio
+
+    from app.integrations.pi import webapi_provider
+
+    semaphore = asyncio.Semaphore(1)
+    monkeypatch.setattr(webapi_provider, "get_global_semaphore", lambda: semaphore)
+    first_attempt = asyncio.Event()
+
+    async def handler(request):
+        if request.url.path.endswith("/slow"):
+            first_attempt.set()
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+        return httpx.Response(200)
+
+    provider = _make_provider()
+    async with httpx.AsyncClient(
+        base_url=provider.base_url, transport=httpx.MockTransport(handler),
+    ) as client:
+        provider._client = client
+        task = asyncio.create_task(provider._request("GET", "/slow"))
+        await asyncio.wait_for(first_attempt.wait(), timeout=1)
+        async with semaphore:
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.2)
+            assert task in done
+            assert task.cancelled()
+            assert semaphore.locked()
+        response = await asyncio.wait_for(provider._request("GET", "/ok"), timeout=1)
+        assert response.status_code == 200

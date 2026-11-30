@@ -64,8 +64,14 @@ def update_equipment(
     return EquipmentResponse.model_validate(item)
 
 
-@router.delete("/{equipment_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Excluir equipamento")
-def delete_equipment(equipment_id: int, db: Session = Depends(get_db_session)) -> None:
+@router.get("/{equipment_id}/dependencies", summary="Listar vinculos do equipamento")
+def get_equipment_dependencies(equipment_id: int, db: Session = Depends(get_db_session)) -> dict:
     service = EquipmentService(db)
-    service.delete(equipment_id)
+    return service.list_dependencies(equipment_id)
+
+
+@router.delete("/{equipment_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Excluir equipamento")
+def delete_equipment(equipment_id: int, cascade: bool = False, db: Session = Depends(get_db_session)) -> None:
+    service = EquipmentService(db)
+    service.delete(equipment_id, cascade=cascade)
     return None

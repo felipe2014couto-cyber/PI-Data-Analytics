@@ -72,8 +72,14 @@ def update_section(
     return SectionResponse.model_validate(item)
 
 
-@router.delete("/{section_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Excluir secao")
-def delete_section(section_id: int, db: Session = Depends(get_db_session)) -> None:
+@router.get("/{section_id}/dependencies", summary="Listar vinculos da secao")
+def get_section_dependencies(section_id: int, db: Session = Depends(get_db_session)) -> dict:
     service = SectionService(db)
-    service.delete(section_id)
+    return service.list_dependencies(section_id)
+
+
+@router.delete("/{section_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Excluir secao")
+def delete_section(section_id: int, cascade: bool = False, db: Session = Depends(get_db_session)) -> None:
+    service = SectionService(db)
+    service.delete(section_id, cascade=cascade)
     return None

@@ -420,11 +420,20 @@ async def _ingest_tag(
     return total_points, requests
 
 
+async def _report_progress(work, callback: Callable[[], None] | None):
+    try:
+        return await work
+    finally:
+        if callback is not None:
+            callback()
+
+
 async def _ingest_recent_minute(
     tag_ids: set[int],
     now: datetime,
     *,
     provider: Any = None,
+    on_progress: Callable[[], None] | None = None,
 ) -> int:
     """Ingest only the most recent completed minute for all tags.
 
@@ -517,7 +526,9 @@ async def _ingest_recent_minute(
                 logger.debug("recent_minute_failed tag_id=%s", tag_id, exc_info=True)
                 return 0
 
-    results = await asyncio.gather(*(_one(tid) for tid in sorted(tag_ids)), return_exceptions=True)
+    results = await asyncio.gather(
+        *(_report_progress(_one(tid), on_progress) for tid in sorted(tag_ids)), return_exceptions=True,
+    )
     for r in results:
         if isinstance(r, int):
             total += r
@@ -529,6 +540,7 @@ async def _reconcile_recent(
     now: datetime,
     *,
     provider: Any = None,
+    on_progress: Callable[[], None] | None = None,
     previous_cycle: datetime | None = None,
 ) -> int:
     """Re-ingest the last N completed minutes to capture late-arriving events.
@@ -581,7 +593,9 @@ async def _reconcile_recent(
                 logger.warning("reconcile_recent_failed tag_id=%s start=%s end=%s", tag_id, interval_start, limit, exc_info=True)
                 return 0
 
-    results = await asyncio.gather(*(_one(tid) for tid in sorted(tag_ids)), return_exceptions=True)
+    results = await asyncio.gather(
+        *(_report_progress(_one(tid), on_progress) for tid in sorted(tag_ids)), return_exceptions=True,
+    )
     for r in results:
         if isinstance(r, int):
             total += r
@@ -619,7 +633,7 @@ async def run_ingestion_loop(
     *,
     once: bool = False,
     stop_event: asyncio.Event | None = None,
-    on_cycle_completed: Callable[[], None] | None = None,
+    on_progress: Callable[[], None] | None = None,
 ) -> None:
     """Run cycles with bounded tag concurrency and per-tag isolation.
 
@@ -645,6 +659,7 @@ async def run_ingestion_loop(
         cycle_started = datetime.now(timezone.utc)
         raw_lock_conn = None
         acquired = False
+        checked_lock = False
         cycle_completed = False
         try:
             from app.database.session import engine
@@ -660,6 +675,7 @@ async def run_ingestion_loop(
             else:
                 acquired = True
 
+            checked_lock = True
             if acquired:
                 with SessionLocal() as db:
                     tags = db.execute(select(PiTag).where(PiTag.active.is_(True))).scalars().all()
@@ -670,9 +686,9 @@ async def run_ingestion_loop(
 
                 if tag_ids:
                     if settings.ingestion_reconciliation_minutes > 0:
-                        await _reconcile_recent(tag_ids, cycle_started, previous_cycle=previous_cycle)
+                        await _reconcile_recent(tag_ids, cycle_started, previous_cycle=previous_cycle, on_progress=on_progress)
                     else:
-                        await _ingest_recent_minute(tag_ids, cycle_started)
+                        await _ingest_recent_minute(tag_ids, cycle_started, on_progress=on_progress)
                     if not once and previous_cycle is None:
                         _queue_outage_recovery(tag_ids, cycle_started)
                     previous_cycle = cycle_started
@@ -718,7 +734,7 @@ async def run_ingestion_loop(
                             logger.exception("ingestion_tag_failed tag_id=%s error=%s", tag_id, _safe_error(exc))
 
                 if tag_ids:
-                    await asyncio.gather(*(run_one(tag_id) for tag_id in sorted(tag_ids)))
+                    await asyncio.gather(*(_report_progress(run_one(tag_id), on_progress) for tag_id in sorted(tag_ids)))
                 logger.info("ingestion_cycle_completed duration_ms=%d points_written=%d tag_count=%d tag_timeouts=%d",
                             int((datetime.now(timezone.utc) - cycle_started).total_seconds() * 1000),
                             total_points, len(tag_ids), tag_timeouts)
@@ -744,8 +760,8 @@ async def run_ingestion_loop(
                         raw_lock_conn.close()
                     except Exception:
                         pass
-        if acquired and cycle_completed and on_cycle_completed is not None:
-            on_cycle_completed()
+        if ((checked_lock and not acquired) or cycle_completed) and on_progress is not None:
+            on_progress()
         if once: return
         elapsed = (datetime.now(timezone.utc) - cycle_started).total_seconds()
         if stop_event is not None:

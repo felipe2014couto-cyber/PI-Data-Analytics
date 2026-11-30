@@ -69,13 +69,52 @@ type Gesture = {
   body?: HTMLElement;
   canvas: HTMLDivElement;
 };
-type Period = { hours: number; start: string; end: string; fixed: boolean };
+type ShiftCode = "TM" | "TT" | "TN";
+type Period = { hours: number; shift?: ShiftCode; start: string; end: string; fixed: boolean };
 type Snapshot = { result: CepAnalysisResult; speed: CepVariableSeries | null; updatedAt: Date; scheduled?: boolean };
 const defaults: Period = { hours: 24, start: "", end: "", fixed: false };
 const layout = widgets.map(({ id, size }) => ({ id, size }));
 const number = new Intl.NumberFormat("pt-BR");
 const percent = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 2 });
 const dateTime = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short", timeZone: "America/Sao_Paulo" });
+const saoPauloClock = new Intl.DateTimeFormat("en-CA", {
+  timeZone: APPLICATION_TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+});
+function activeShift(now = new Date()): ShiftCode {
+  const hour = Number(saoPauloClock.formatToParts(now).find(part => part.type === "hour")?.value ?? 0);
+  return hour >= 7 && hour < 15 ? "TM" : hour >= 15 && hour < 23 ? "TT" : "TN";
+}
+function shiftRange(code: ShiftCode, now = new Date()) {
+  const parts = Object.fromEntries(saoPauloClock.formatToParts(now).map(part => [part.type, part.value]));
+  const localDate = `${parts.year}-${parts.month}-${parts.day}`;
+  const hour = Number(parts.hour);
+  const previousDay = (date: string) => {
+    const previous = new Date(`${date}T00:00:00Z`);
+    previous.setUTCDate(previous.getUTCDate() - 1);
+    return previous.toISOString().slice(0, 10);
+  };
+  let startDate = localDate;
+  let endDate = localDate;
+  const startHour = code === "TM" ? 7 : code === "TT" ? 15 : 23;
+  const endHour = code === "TM" ? 15 : code === "TT" ? 23 : 7;
+  if (activeShift(now) === code) {
+    if (code === "TN" && hour < 7) startDate = previousDay(localDate);
+    return resolveTimePeriod({ kind: "absolute", start: `${startDate}T${String(startHour).padStart(2, "0")}:00`,
+      end: formatDateTimeLocal(now), timezone: APPLICATION_TIMEZONE }, now);
+  }
+  if (code === "TM") {
+    if (hour < 7) startDate = previousDay(localDate);
+  } else if (code === "TT") {
+    if (hour < 15) startDate = previousDay(localDate);
+  } else {
+    startDate = previousDay(localDate);
+    if (hour >= 7) endDate = localDate;
+    else endDate = localDate;
+  }
+  if (code !== "TN") endDate = startDate;
+  return resolveTimePeriod({ kind: "absolute", start: `${startDate}T${String(startHour).padStart(2, "0")}:00`,
+    end: `${endDate}T${String(endHour).padStart(2, "0")}:00`, timezone: APPLICATION_TIMEZONE }, now);
+}
 const normalize = (value: string) => value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/_/g, " ").toUpperCase();
 const evaluated = (variable: CepVariableResult) => variable.conformant + variable.non_conformant;
 const isSpeed = (variable: CepVariableResult) => /VELOCIDADE|^VEL$/i.test(variable.name) || /(^|_)VEL(OCIDADE)?(_|$)/i.test(variable.code)
@@ -151,6 +190,9 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   const [gridError, setGridError] = useState("");
   const [range, setRange] = useState<{ startTime: string; endTime: string; relativePeriod: boolean } | null>(null);
   const [catalogSections, setCatalogSections] = useState<Section[]>([]);
+  const [resolvedEquipmentId, setResolvedEquipmentId] = useState<number | undefined>(equipmentId);
+  const sectionsCache = useRef<Map<number, Section[]>>(new Map());
+  const equipmentCache = useRef<number | undefined>(equipmentId);
   const [loadingSnapshot, setLoadingSnapshot] = useState(true);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
@@ -182,25 +224,33 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         const end = new Date();
         const range = period.fixed
           ? resolveTimePeriod({ kind: "absolute", start: period.start, end: period.end, timezone: APPLICATION_TIMEZONE }, end)
-          : { startTime: new Date(end.getTime() - period.hours * 3600000).toISOString(), endTime: end.toISOString() };
+          : period.shift ? shiftRange(period.shift, end)
+            : { startTime: new Date(end.getTime() - period.hours * 3600000).toISOString(), endTime: end.toISOString() };
         setRange({ ...range, relativePeriod: !period.fixed });
-        const selectedId = equipmentId ?? (await equipmentsApi.list({ search: "RB3", page: 1, page_size: 200 }))
+        const selectedId = equipmentId ?? equipmentCache.current ?? (await equipmentsApi.list({ search: "RB3", page: 1, page_size: 200 }))
           .items.find(item => item.code.toUpperCase() === "RB3")?.id;
         if (disposed) return;
         if (!selectedId) throw new Error("Equipamento indisponível para esta conta.");
-        const sectionsReady = (async () => {
-          const first = await sectionsApi.list({ equipment_id: selectedId, page: 1, page_size: 200 });
-          if (disposed) return [];
-          const remaining = await Promise.all(Array.from({ length: Math.max(0, first.pages - 1) }, (_, index) =>
-            sectionsApi.list({ equipment_id: selectedId, page: index + 2, page_size: 200 }),
-          ));
-          const sections = [first, ...remaining].flatMap(page => page.items);
-          if (!disposed) setCatalogSections(sections.filter(section => section.active));
-          return sections;
-        })().catch(() => {
-          if (!disposed) setNotice("Não foi possível carregar os nomes das seções.");
-          return [];
-        });
+        equipmentCache.current = selectedId;
+        setResolvedEquipmentId(selectedId);
+        const cachedSections = sectionsCache.current.get(selectedId);
+        if (cachedSections) setCatalogSections(cachedSections.filter(section => section.active));
+        const sectionsReady = cachedSections
+          ? Promise.resolve(cachedSections)
+          : (async () => {
+              const first = await sectionsApi.list({ equipment_id: selectedId, page: 1, page_size: 200 });
+              if (disposed) return [];
+              const remaining = await Promise.all(Array.from({ length: Math.max(0, first.pages - 1) }, (_, index) =>
+                sectionsApi.list({ equipment_id: selectedId, page: index + 2, page_size: 200 }),
+              ));
+              const sections = [first, ...remaining].flatMap(page => page.items);
+              sectionsCache.current.set(selectedId, sections);
+              if (!disposed) setCatalogSections(sections.filter(section => section.active));
+              return sections;
+            })().catch(() => {
+              if (!disposed) setNotice("Não foi possível carregar os nomes das seções.");
+              return [];
+            });
         if (!calculate) {
           if (period.fixed) {
             setNotice("Clique em Calcular para consultar as datas selecionadas.");
@@ -208,19 +258,25 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
           }
           let lastSaved: string | undefined;
           let lastCoveredEnd: string | undefined;
+          let hasSavedSnapshot = false;
           async function readCached(id: number) {
             try {
-              const saved = await cepApi.getPanelSnapshot(id, period.hours, lastSaved);
+              const saved = await cepApi.getPanelSnapshot(id, period.shift ?? period.hours, lastSaved);
               if (disposed) return;
               setError("");
               if (saved) {
                 lastSaved = saved.calculated_at;
                 lastCoveredEnd = saved.result.summary.period_end;
+                hasSavedSnapshot = true;
                 setSnapshot({ result: saved.result, speed: saved.speed, updatedAt: new Date(saved.calculated_at), scheduled: true });
               }
               const quarterHour = 15 * 60 * 1000;
               const reference = Math.floor(Date.now() / quarterHour) * quarterHour;
-              if (lastCoveredEnd && Date.parse(lastCoveredEnd) >= reference) {
+              if (period.shift && period.shift !== activeShift()) {
+                setNotice(hasSavedSnapshot
+                  ? `Turno ${period.shift}: exibindo o último cálculo salvo. Será atualizado quando esse turno entrar em produção.`
+                  : `O turno ${period.shift} ainda não tem cálculo salvo; ele será calculado quando entrar em produção.`);
+              } else if (lastCoveredEnd && Date.parse(lastCoveredEnd) >= reference) {
                 setNotice("");
               } else {
                 setNotice(`Aguardando dados ou cálculo para a referência de ${dateTime.format(reference)}.`);
@@ -239,14 +295,14 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         }
         const request = {
           equipment_id: selectedId, start_time: range.startTime, end_time: range.endTime,
-          align_recent_coverage: !period.fixed,
+          align_recent_coverage: !period.fixed && !period.shift,
           use_registered_tag_limits: true,
         };
         const accepted = await cepApi.startAnalysis(request).catch(async reason => {
           if (disposed || period.fixed || !(reason instanceof ApiError) || reason.code !== "HISTORICAL_DATA_NOT_LOADED") {
             throw reason;
           }
-          const saved = await cepApi.getPanelSnapshot(selectedId, period.hours);
+          const saved = await cepApi.getPanelSnapshot(selectedId, period.shift ?? period.hours);
           if (disposed || !saved) throw reason;
           const { period_start, period_end } = saved.result.summary;
           setNotice(`O histórico ainda não cobre até agora. Recalculando o último intervalo disponível, até ${dateTime.format(new Date(period_end))}.`);
@@ -583,10 +639,30 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     }
   }
 
+  const snapshotPeriodKey = !period.fixed && snapshot?.scheduled ? (period.shift ?? period.hours) : null;
+  const snapshotUpdatedMs = snapshot?.updatedAt.getTime() ?? 0;
+
+  const loadVariableSegments = useMemo(() => {
+    if (!resolvedEquipmentId || snapshotPeriodKey === null) return undefined;
+    return async (variableId: number) => {
+      const response = await cepApi.getPanelSnapshotSegments(resolvedEquipmentId, snapshotPeriodKey, variableId);
+      return response.segments ?? [];
+    };
+  }, [resolvedEquipmentId, snapshotPeriodKey, snapshotUpdatedMs]);
+
+  const loadAllSegments = useMemo(() => {
+    if (!resolvedEquipmentId || snapshotPeriodKey === null) return undefined;
+    return async () => {
+      const response = await cepApi.getPanelSnapshotSegments(resolvedEquipmentId, snapshotPeriodKey);
+      return response.segments_by_variable ?? {};
+    };
+  }, [resolvedEquipmentId, snapshotPeriodKey, snapshotUpdatedMs]);
+
   function content(widget: typeof availableWidgets[number], height?: number, settings?: CepCardSettings, selectedColumns = defaultRankingColumns) {
     if (widget.id === "ranking") {
       return <RankingCard ranked={ranked} sectionNames={sectionNames} height={height}
-        selectedColumns={selectedColumns} onDetail={setDetail} />;
+        selectedColumns={selectedColumns} onDetail={setDetail}
+        loadVariableSegments={loadVariableSegments} loadAllSegments={loadAllSegments} />;
     }
     if (widget.id === "speedTrend") {
       return snapshot?.speed ? <SpeedTrend series={snapshot.speed} height={height === undefined ? undefined : Math.max(100, height - 75)} /> : <p className="text-muted mb-0">Sem série de velocidade avaliada no CEP.</p>;
@@ -626,9 +702,12 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   return <div ref={dashboard} className="rb3-dashboard">
     <PageHeader title={name} subtitle={snapshot
       ? `${dateTime.format(new Date(snapshot.result.summary.period_start))} a ${dateTime.format(new Date(snapshot.result.summary.period_end))} · ${snapshot.scheduled ? "Referência automática" : "Calculado em"}: ${dateTime.format(snapshot.updatedAt)}`
-      : period.fixed ? "Período fixo selecionado" : period.hours === 720 ? "Últimos 30 dias" : period.hours === 168 ? "Últimos 7 dias" : `Últimas ${period.hours} horas`}
+      : period.shift ? `Turno ${period.shift} · ${period.shift === "TM" ? "07:00–15:00" : period.shift === "TT" ? "15:00–23:00" : "23:00–07:00"}`
+        : period.fixed ? "Período fixo selecionado" : period.hours === 720 ? "Últimos 30 dias" : period.hours === 168 ? "Últimos 7 dias" : `Últimas ${period.hours} horas`}
       actions={<div className="d-flex flex-wrap gap-2">
-        <Button variant="outline-secondary" disabled={progress !== null} onClick={() => setManual({ period })}>Calcular</Button>
+        <Button variant="outline-secondary" disabled={progress !== null || Boolean(period.shift && period.shift !== activeShift())}
+          title={period.shift && period.shift !== activeShift() ? "O turno só é calculado enquanto está em produção." : undefined}
+          onClick={() => setManual({ period })}>Calcular</Button>
         <Button variant="outline-secondary" onClick={() => { setFilterError(""); setFilterDraft(period); }}>Filtrar</Button>
         {editable && !gridDraft && <Button variant="primary" onClick={() => setGridDraft(placements)}>Editar grade</Button>}
         <Button variant="outline-secondary" onClick={() => {
@@ -771,18 +850,25 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
           {filterError && <Alert variant="danger">{filterError}</Alert>}
           <Form.Group controlId="rb3-period" className="mb-3">
             <Form.Label>Período (São Paulo)</Form.Label>
-            <Form.Select value={filterDraft.fixed ? "fixed" : filterDraft.hours} onChange={event => {
+            <Form.Select value={filterDraft.fixed ? "fixed" : filterDraft.shift ? `shift:${filterDraft.shift}` : filterDraft.hours} onChange={event => {
               const value = event.target.value;
               const now = new Date();
-              setFilterDraft(value === "fixed"
+              setFilterDraft(value.startsWith("shift:")
+                ? { ...filterDraft, fixed: false, shift: value.slice(6) as ShiftCode, start: "", end: "" }
+                : value === "fixed"
                 ? { ...filterDraft, fixed: true,
                     start: formatDateTimeLocal(new Date(now.getTime() - filterDraft.hours * 3600000)),
-                    end: formatDateTimeLocal(now) }
-                : { ...filterDraft, fixed: false, hours: Number(value), start: "", end: "" });
+                    end: formatDateTimeLocal(now), shift: undefined }
+                : { ...filterDraft, fixed: false, shift: undefined, hours: Number(value), start: "", end: "" });
             }}>
-              <option value={8}>Últimas 8 horas</option><option value={24}>Últimas 24 horas</option>
-              <option value={72}>Últimas 72 horas</option><option value={168}>Últimos 7 dias</option>
+              <optgroup label="Turnos de produção">
+                <option value="shift:TM">TM · 07:00–15:00</option><option value="shift:TT">TT · 15:00–23:00</option>
+                <option value="shift:TN">TN · 23:00–07:00</option>
+              </optgroup>
+              <optgroup label="Períodos">
+              <option value={24}>Últimas 24 horas</option><option value={168}>Últimos 7 dias</option>
               <option value={720}>Último mês (30 dias)</option><option value="fixed">Datas fixas</option>
+              </optgroup>
             </Form.Select>
           </Form.Group>
           {filterDraft.fixed && <div className="row mb-3">
@@ -793,7 +879,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
               <Form.Control type="datetime-local" required value={filterDraft.end} onChange={event => setFilterDraft({ ...filterDraft, end: event.target.value })} />
             </Form.Group>
           </div>}
-          <p className="small text-muted mb-0">Os períodos predefinidos são calculados a cada 15 minutos.</p>
+          <p className="small text-muted mb-0">O turno em produção é recalculado a cada 15 minutos. Os demais turnos mantêm o último cálculo até entrarem em produção. Os períodos de 24h, 7 dias e 30 dias seguem atualização automática.</p>
         </Modal.Body>
         <Modal.Footer>
           <Button variant="outline-secondary" onClick={() => setFilterDraft(defaults)}>Restaurar padrão</Button>
@@ -860,7 +946,9 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   </div>;
 }
 
-function rankingValue(item: CepVariableResult, column: RankingColumn) {
+type CapabilitySegmentList = NonNullable<CepVariableResult["specification_metrics"]>["capability_segments"];
+
+function rankingValue(item: CepVariableResult, column: RankingColumn, resolvedSegments?: CapabilitySegmentList) {
   const metrics = item.specification_metrics;
   switch (column) {
     case "evaluated": return String(evaluated(item));
@@ -869,20 +957,33 @@ function rankingValue(item: CepVariableResult, column: RankingColumn) {
     case "meanError": return metrics?.mean_error == null ? "" : percent.format(metrics.mean_error);
     case "cp":
     case "cpk": {
-      const segments = metrics?.capability_segments ?? [];
+      const segments = resolvedSegments ?? metrics?.capability_segments ?? [];
       if (segments.length === 1) return percent.format(segments[0][column]);
+      if (!segments.length && (metrics?.capability_segments_count ?? 0) > 1) return `${metrics?.capability_segments_count} trechos`;
       return segments.map(segment => `${dateTime.format(new Date(segment.start))} a ${dateTime.format(new Date(segment.end))}: ${percent.format(segment[column])}`).join(" / ");
     }
   }
 }
 
-function exportRanking(ranked: CepVariableResult[], sectionNames: Map<number, string>, columns: (typeof rankingColumns)[number][]) {
+async function exportRanking(
+  ranked: CepVariableResult[],
+  sectionNames: Map<number, string>,
+  columns: (typeof rankingColumns)[number][],
+  loadAllSegments?: () => Promise<Record<string, CapabilitySegmentList>>,
+) {
+  const needsDeferredSegments = loadAllSegments && columns.some(c => c.id === "cp" || c.id === "cpk")
+    && ranked.some(item => (item.specification_metrics?.capability_segments_count ?? 0) > 1
+      && !(item.specification_metrics?.capability_segments?.length));
+  const segmentsByVar = needsDeferredSegments ? await loadAllSegments().catch(() => ({} as Record<string, CapabilitySegmentList>)) : {};
   const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
   const csv = [["Seção", "Variável", ...columns.map(column => column.label)].join(";"),
-    ...ranked.map(item => [
-      quote(sectionNames.get(item.section_id) ?? ""), quote(item.name),
-      ...columns.map(column => quote(rankingValue(item, column.id))),
-    ].join(";"))].join("\r\n");
+    ...ranked.map(item => {
+      const resolved = segmentsByVar[String(item.variable_id)];
+      return [
+        quote(sectionNames.get(item.section_id) ?? ""), quote(item.name),
+        ...columns.map(column => quote(rankingValue(item, column.id, resolved))),
+      ].join(";");
+    })].join("\r\n");
   const url = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -891,29 +992,70 @@ function exportRanking(ranked: CepVariableResult[], sectionNames: Map<number, st
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function CapabilitySegments({ segments, metric }: {
-  segments: NonNullable<CepVariableResult["specification_metrics"]>["capability_segments"];
+const SEGMENTS_PAGE_SIZE = 200;
+
+function CapabilitySegments({ count, segments, metric, loadSegments }: {
+  count: number;
+  segments: CapabilitySegmentList;
   metric: "cp" | "cpk";
+  loadSegments?: () => Promise<CapabilitySegmentList>;
 }) {
   const [open, setOpen] = useState(false);
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{segments.length} trechos</summary>
-    {open && <ul className="ps-3 mb-0">
-      {segments.map(segment => <li key={segment.start}>
-        {dateTime.format(new Date(segment.start))} a {dateTime.format(new Date(segment.end))} · {percent.format(segment[metric])}
-      </li>)}
-    </ul>}
+  const [loaded, setLoaded] = useState<CapabilitySegmentList | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [limit, setLimit] = useState(SEGMENTS_PAGE_SIZE);
+
+  useEffect(() => {
+    setLoaded(null);
+    setLoading(false);
+    setLoadError("");
+    setLimit(SEGMENTS_PAGE_SIZE);
+  }, [loadSegments, segments]);
+
+  const effectiveSegments = segments.length > 0 ? segments : (loaded ?? []);
+  const visible = effectiveSegments.slice(0, limit);
+
+  function handleToggle(isOpen: boolean) {
+    setOpen(isOpen);
+    if (!isOpen || segments.length > 0 || loaded !== null || loading || !loadSegments) return;
+    setLoading(true);
+    setLoadError("");
+    void loadSegments()
+      .then(items => setLoaded(items))
+      .catch(() => setLoadError("Erro ao carregar trechos."))
+      .finally(() => setLoading(false));
+  }
+
+  return <details onToggle={event => handleToggle(event.currentTarget.open)}>
+    <summary>{count} trechos</summary>
+    {open && <>
+      {loading && <div className="small text-muted">Carregando trechos…</div>}
+      {loadError && <div className="small text-danger">{loadError}</div>}
+      {!loading && !loadError && <ul className="ps-3 mb-0">
+        {visible.map(segment => <li key={segment.start}>
+          {dateTime.format(new Date(segment.start))} a {dateTime.format(new Date(segment.end))} · {percent.format(segment[metric])}
+        </li>)}
+      </ul>}
+      {effectiveSegments.length > limit && <Button size="sm" variant="link" className="p-0 mt-1"
+        onClick={() => setLimit(current => current + SEGMENTS_PAGE_SIZE)}>
+        Mostrar mais ({effectiveSegments.length - limit} restantes)
+      </Button>}
+    </>}
   </details>;
 }
 
-const RankingCard = memo(function RankingCard({ ranked, sectionNames, height, selectedColumns, onDetail }: {
+const RankingCard = memo(function RankingCard({ ranked, sectionNames, height, selectedColumns, onDetail, loadVariableSegments, loadAllSegments }: {
   ranked: CepVariableResult[];
   sectionNames: Map<number, string>;
   height?: number;
   selectedColumns: RankingColumn[];
   onDetail: (item: CepVariableResult) => void;
+  loadVariableSegments?: (variableId: number) => Promise<CapabilitySegmentList>;
+  loadAllSegments?: () => Promise<Record<string, CapabilitySegmentList>>;
 }) {
   const columns = rankingColumns.filter(column => selectedColumns.includes(column.id));
+  const [exporting, setExporting] = useState(false);
   if (!ranked.length) return <p className="text-muted mb-0">Sem variáveis avaliadas.</p>;
   return <>
     <div className="rb3-ranking" style={{ maxHeight: height === undefined ? undefined : Math.max(60, height - 100) }}>
@@ -925,12 +1067,14 @@ const RankingCard = memo(function RankingCard({ ranked, sectionNames, height, se
             <td>{sectionNames.get(item.section_id) ?? "—"}</td>
             <td><Button variant="link" size="sm" className="p-0 text-start" onClick={() => onDetail(item)}>{item.name}</Button></td>
             {columns.map(({ id }) => {
-              const segments = item.specification_metrics?.capability_segments;
+              const segments = item.specification_metrics?.capability_segments ?? [];
+              const segmentCount = item.specification_metrics?.capability_segments_count ?? segments.length;
               return <td key={id}>{id === "ooc" ? <>
                 <span>{percent.format(ooc)}%</span>
                 <ProgressBar now={ooc} variant="danger" aria-label="Percentual fora dos limites" />
-              </> : (id === "cp" || id === "cpk") && segments && segments.length > 1
-                ? <CapabilitySegments segments={segments} metric={id} />
+              </> : (id === "cp" || id === "cpk") && segmentCount > 1
+                ? <CapabilitySegments count={segmentCount} segments={segments} metric={id}
+                    loadSegments={loadVariableSegments ? () => loadVariableSegments(item.variable_id) : undefined} />
                 : id === "evaluated" ? number.format(evaluated(item))
                 : id === "conformity" ? `${rankingValue(item, id)}%`
                 : rankingValue(item, id) || "—"}</td>;
@@ -939,7 +1083,10 @@ const RankingCard = memo(function RankingCard({ ranked, sectionNames, height, se
         })}</tbody>
       </table>
     </div>
-    <Button size="sm" variant="outline-secondary" className="mt-2" onClick={() => exportRanking(ranked, sectionNames, columns)}>Baixar CSV</Button>
+    <Button size="sm" variant="outline-secondary" className="mt-2" disabled={exporting} onClick={() => {
+      setExporting(true);
+      void exportRanking(ranked, sectionNames, columns, loadAllSegments).finally(() => setExporting(false));
+    }}>{exporting ? "Exportando…" : "Baixar CSV"}</Button>
   </>;
 });
 

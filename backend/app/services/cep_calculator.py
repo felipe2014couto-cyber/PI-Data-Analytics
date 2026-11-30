@@ -39,7 +39,7 @@ class PointQuality:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class CepSample:
     """A single timestamped sample with value and quality."""
     timestamp: datetime
@@ -62,7 +62,7 @@ class ImputationMethod(str, Enum):
     NEIGHBOR_MEAN = "NEIGHBOR_MEAN"
 
 
-@dataclass
+@dataclass(slots=True)
 class RecoveredValue:
     """Result of applying quality validation and imputation to a raw sample."""
     timestamp: datetime
@@ -75,7 +75,7 @@ class RecoveredValue:
     sem_dados_reason: Optional[str] = None
 
 
-@dataclass
+@dataclass(slots=True)
 class CepCalculatedPoint:
     """A fully calculated compliance point."""
     timestamp: datetime
@@ -186,6 +186,36 @@ def _sort_samples(samples: List[CepSample]) -> List[CepSample]:
     return sorted(samples, key=lambda s: s.timestamp)
 
 
+def _validate_and_sort_samples(samples: List[CepSample], label: str) -> List[CepSample]:
+    """Check tz consistency, uniqueness, and sort by timestamp in one fast pass when already ordered."""
+    if not samples:
+        return []
+    first_ts = samples[0].timestamp
+    has_tz = first_ts.tzinfo is not None
+    prev_ts = first_ts
+    strictly_increasing = True
+    for s in samples[1:]:
+        ts = s.timestamp
+        if (ts.tzinfo is not None) != has_tz:
+            raise CepInputError(
+                f"Serie '{label}' mistura timestamps naive e timezone-aware."
+            )
+        if strictly_increasing and not (ts > prev_ts):
+            strictly_increasing = False
+        prev_ts = ts
+    if strictly_increasing:
+        return samples
+    seen: Set[datetime] = set()
+    for s in samples:
+        ts = s.timestamp
+        if ts in seen:
+            raise CepInputError(
+                f"Timestamp duplicado na serie '{label}': {ts.isoformat()}"
+            )
+        seen.add(ts)
+    return sorted(samples, key=lambda s: s.timestamp)
+
+
 # ---------------------------------------------------------------------------
 # Core validation helpers
 # ---------------------------------------------------------------------------
@@ -228,14 +258,36 @@ def _validate_recorded_samples(
     ``imputed`` is always false.
     """
     results: List[RecoveredValue] = []
+    append = results.append
+    isfinite = math.isfinite
     for s in samples:
-        is_bad, reason = _is_bad_value(s.value, s.quality)
-        results.append(RecoveredValue(
+        q = s.quality
+        val = s.value
+        if q.good is False:
+            is_bad, reason = True, "Good=False"
+        elif q.questionable is True:
+            is_bad, reason = True, "Questionable=True"
+        elif val is None:
+            is_bad, reason = True, "value is None"
+        elif type(val) is float:
+            if not isfinite(val):
+                is_bad, reason = True, "value is not numeric finite"
+            elif val == -999.0:
+                is_bad, reason = True, "value is -999"
+            else:
+                is_bad, reason = False, None
+        elif not _is_numeric_finite(val):
+            is_bad, reason = True, "value is not numeric finite"
+        elif val == -999.0:
+            is_bad, reason = True, "value is -999"
+        else:
+            is_bad, reason = False, None
+        append(RecoveredValue(
             timestamp=s.timestamp,
-            raw_value=s.value,
-            effective_value=None if is_bad else s.value,
+            raw_value=val,
+            effective_value=None if is_bad else val,
             is_valid=not is_bad,
-            source_substituted=s.quality.substituted,
+            source_substituted=q.substituted,
             imputed=False,
             sem_dados_reason=reason,
         ))
@@ -293,21 +345,14 @@ def calculate_compliance(
     - All timestamps within a series must be consistently naive or aware.
     - Inputs are sorted internally before processing.
     """
-    # --- Validate inputs ---
-    _check_timestamp_consistency(reading_samples, "leitura")
-    _check_timestamp_consistency(lower_samples, "limite_inferior")
-    _check_timestamp_consistency(upper_samples, "limite_superior")
-    if target_samples:
-        _check_timestamp_consistency(target_samples, "alvo")
-
     # --- Cross-series timezone consistency ---
     _check_cross_series_tz(reading_samples, lower_samples, upper_samples, target_samples)
 
-    # --- Sort inputs ---
-    reading_sorted = _sort_samples(reading_samples)
-    lower_sorted = _sort_samples(lower_samples)
-    upper_sorted = _sort_samples(upper_samples)
-    target_sorted = _sort_samples(target_samples) if target_samples else []
+    # --- Validate timestamps and sort inputs ---
+    reading_sorted = _validate_and_sort_samples(reading_samples, "leitura")
+    lower_sorted = _validate_and_sort_samples(lower_samples, "limite_inferior")
+    upper_sorted = _validate_and_sort_samples(upper_samples, "limite_superior")
+    target_sorted = _validate_and_sort_samples(target_samples, "alvo") if target_samples else []
 
     # --- Validate and recover each series independently ---
     reading_recovered = _validate_recorded_samples(reading_sorted)
@@ -315,82 +360,103 @@ def calculate_compliance(
     upper_recovered = _validate_recorded_samples(upper_sorted)
     target_recovered = _validate_recorded_samples(target_sorted) if target_sorted else []
 
-    # --- Timestamp index for step/as-of matching ---
-    lower_ts = [r.timestamp for r in lower_recovered]
-    upper_ts = [r.timestamp for r in upper_recovered]
-    target_ts = [r.timestamp for r in target_recovered]
-
-    # --- Calculate points using reading timestamps as reference ---
+    # --- Calculate points using reading timestamps as reference (two-pointer as-of merge) ---
     points: List[CepCalculatedPoint] = []
+    append_point = points.append
+    n_lo = len(lower_recovered)
+    n_up = len(upper_recovered)
+    n_tgt = len(target_recovered)
+    lo_next = 0
+    up_next = 0
+    tgt_next = 0
+    lo_rec: Optional[RecoveredValue] = None
+    hi_rec: Optional[RecoveredValue] = None
+    tgt_rec: Optional[RecoveredValue] = None
+
+    conforme_status = CepStatus.CONFORME
+    below_status = CepStatus.FORA_DO_LIMITE_INFERIOR
+    above_status = CepStatus.FORA_DO_LIMITE_SUPERIOR
+    sem_dados_status = CepStatus.SEM_DADOS
+
+    conformant = 0
+    below = 0
+    above = 0
+    no_data = 0
+    imputed_count = 0
 
     for r_rec in reading_recovered:
         ts = r_rec.timestamp
 
         # As-of match: most recent limit event with timestamp <= ts
-        lo_idx = bisect.bisect_right(lower_ts, ts) - 1
-        lo_rec = lower_recovered[lo_idx] if lo_idx >= 0 else None
-
-        up_idx = bisect.bisect_right(upper_ts, ts) - 1
-        hi_rec = upper_recovered[up_idx] if up_idx >= 0 else None
-
-        tgt_idx = bisect.bisect_right(target_ts, ts) - 1 if target_ts else -1
-        tgt_rec = target_recovered[tgt_idx] if tgt_idx >= 0 else None
+        while lo_next < n_lo and lower_recovered[lo_next].timestamp <= ts:
+            lo_rec = lower_recovered[lo_next]
+            lo_next += 1
+        while up_next < n_up and upper_recovered[up_next].timestamp <= ts:
+            hi_rec = upper_recovered[up_next]
+            up_next += 1
+        while tgt_next < n_tgt and target_recovered[tgt_next].timestamp <= ts:
+            tgt_rec = target_recovered[tgt_next]
+            tgt_next += 1
 
         # Determine effective values
-        r_eff = r_rec.effective_value if r_rec and r_rec.is_valid else None
-        lo_eff = lo_rec.effective_value if lo_rec and lo_rec.is_valid else None
-        hi_eff = hi_rec.effective_value if hi_rec and hi_rec.is_valid else None
-        tgt_eff = tgt_rec.effective_value if tgt_rec and tgt_rec.is_valid else None
+        r_eff = r_rec.effective_value if r_rec.is_valid else None
+        lo_eff = lo_rec.effective_value if lo_rec is not None and lo_rec.is_valid else None
+        hi_eff = hi_rec.effective_value if hi_rec is not None and hi_rec.is_valid else None
+        tgt_eff = tgt_rec.effective_value if tgt_rec is not None and tgt_rec.is_valid else None
 
-        # Classify
-        status = classify_point(r_eff, lo_eff, hi_eff)
-
-        # Determine SEM_DADOS reason
+        # Classify and accumulate summary counters inline
         sem_reason: Optional[str] = None
-        if status == CepStatus.SEM_DADOS:
+        if r_eff is None or lo_eff is None or hi_eff is None or lo_eff > hi_eff:
+            status = sem_dados_status
+            no_data += 1
             if r_eff is None:
-                sem_reason = (r_rec.sem_dados_reason if r_rec and not r_rec.is_valid else None) or "reading unavailable"
+                sem_reason = (r_rec.sem_dados_reason if not r_rec.is_valid else None) or "reading unavailable"
             elif lo_eff is None:
-                sem_reason = (lo_rec.sem_dados_reason if lo_rec and not lo_rec.is_valid else None) or "lower limit unavailable"
+                sem_reason = (lo_rec.sem_dados_reason if lo_rec is not None and not lo_rec.is_valid else None) or "lower limit unavailable"
             elif hi_eff is None:
-                sem_reason = (hi_rec.sem_dados_reason if hi_rec and not hi_rec.is_valid else None) or "upper limit unavailable"
-            elif lo_eff > hi_eff:
+                sem_reason = (hi_rec.sem_dados_reason if hi_rec is not None and not hi_rec.is_valid else None) or "upper limit unavailable"
+            else:
                 sem_reason = "lower limit > upper limit"
+        elif r_eff < lo_eff:
+            status = below_status
+            below += 1
+        elif r_eff > hi_eff:
+            status = above_status
+            above += 1
+        else:
+            status = conforme_status
+            conformant += 1
 
-        point = CepCalculatedPoint(
+        r_imp = r_rec.imputed
+        lo_imp = lo_rec.imputed if lo_rec is not None else False
+        up_imp = hi_rec.imputed if hi_rec is not None else False
+        if r_imp or lo_imp or up_imp:
+            imputed_count += 1
+
+        append_point(CepCalculatedPoint(
             timestamp=ts,
             status=status,
             reading_effective=r_eff,
             lower_effective=lo_eff,
             upper_effective=hi_eff,
             target_effective=tgt_eff,
-            reading_source_substituted=r_rec.source_substituted if r_rec else False,
-            reading_imputed=r_rec.imputed if r_rec else False,
-            lower_source_substituted=lo_rec.source_substituted if lo_rec else False,
-            lower_imputed=lo_rec.imputed if lo_rec else False,
-            upper_source_substituted=hi_rec.source_substituted if hi_rec else False,
-            upper_imputed=hi_rec.imputed if hi_rec else False,
-            target_source_substituted=tgt_rec.source_substituted if tgt_rec else False,
-            target_imputed=tgt_rec.imputed if tgt_rec else False,
+            reading_source_substituted=r_rec.source_substituted,
+            reading_imputed=r_imp,
+            lower_source_substituted=lo_rec.source_substituted if lo_rec is not None else False,
+            lower_imputed=lo_imp,
+            upper_source_substituted=hi_rec.source_substituted if hi_rec is not None else False,
+            upper_imputed=up_imp,
+            target_source_substituted=tgt_rec.source_substituted if tgt_rec is not None else False,
+            target_imputed=tgt_rec.imputed if tgt_rec is not None else False,
             sem_dados_reason=sem_reason,
-        )
-        points.append(point)
+        ))
 
     # --- Summary ---
-    classifiable = [p for p in points if p.status != CepStatus.SEM_DADOS]
-    conformant = sum(1 for p in classifiable if p.status == CepStatus.CONFORME)
-    below = sum(1 for p in classifiable if p.status == CepStatus.FORA_DO_LIMITE_INFERIOR)
-    above = sum(1 for p in classifiable if p.status == CepStatus.FORA_DO_LIMITE_SUPERIOR)
-    no_data = sum(1 for p in points if p.status == CepStatus.SEM_DADOS)
-    imputed_count = sum(
-        1 for p in points
-        if p.reading_imputed or p.lower_imputed or p.upper_imputed
-    )
-
-    pct = (conformant / len(classifiable) * 100.0) if classifiable else None
+    total_classifiable = conformant + below + above
+    pct = (conformant / total_classifiable * 100.0) if total_classifiable else None
 
     summary = CepConformitySummary(
-        total_classifiable=len(classifiable),
+        total_classifiable=total_classifiable,
         conformant=conformant,
         non_conformant_below=below,
         non_conformant_above=above,
@@ -494,9 +560,11 @@ def summarize_specification_metrics(points: List[CepCalculatedPoint]) -> dict:
                 "samples": count, "cp": cp, "cpk": cpk,
             })
 
+    sem_dados = CepStatus.SEM_DADOS
+    conforme = CepStatus.CONFORME
     for point in points:
         value, lower, upper = point.reading_effective, point.lower_effective, point.upper_effective
-        if point.status == CepStatus.SEM_DADOS:
+        if point.status is sem_dados:
             if lower is None or upper is None or (lower, upper) != limits:
                 finish_segment()
                 limits = None
@@ -504,7 +572,7 @@ def summarize_specification_metrics(points: List[CepCalculatedPoint]) -> dict:
         if value is None or lower is None or upper is None:
             continue
         evaluated += 1
-        outside += point.status != CepStatus.CONFORME
+        outside += point.status is not conforme
         error_sum += value - (lower / 2 + upper / 2)
         if (lower, upper) != limits:
             finish_segment()

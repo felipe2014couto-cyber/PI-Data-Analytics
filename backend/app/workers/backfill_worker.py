@@ -45,6 +45,7 @@ BACKFILL_ROUNDS = (("R1", 7, 0), ("R2", 30, 7), ("R3", 90, 30), ("R4", 365, 90))
 ROUND_NAMES = tuple(item[0] for item in BACKFILL_ROUNDS)
 TRANSIENT_PI_CODES = frozenset({"PI_RATE_LIMITED", "PI_UNAVAILABLE", "PI_TIMEOUT"})
 LOCK_KEY = 2147483002
+LEASE_SWEEP_SECONDS = 60
 LEASE_OWNER = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:12]}"
 # Per-tag hints are rebuilt from successful reads after a restart.
 _recorded_window_hints: dict[int, tuple[timedelta, int]] = {}
@@ -128,15 +129,11 @@ def _recover_expired_leases() -> list[int]:
     """Recover leased jobs whose lease has expired."""
     now = _now()
     with SessionLocal() as db:
-        ids = list(db.scalars(select(PiBackfillJob.id).where(
+        ids = list(db.scalars(update(PiBackfillJob).where(
             PiBackfillJob.status == "RUNNING",
             PiBackfillJob.mode == "RECORDED",
-            PiBackfillJob.lease_expires_at.is_not(None),
             PiBackfillJob.lease_expires_at < now,
-        )).all())
-        if not ids:
-            return []
-        db.execute(update(PiBackfillJob).where(PiBackfillJob.id.in_(ids)).values(
+        ).values(
             status="PENDING",
             stage=case((PiBackfillJob.stage.in_(("PRIORITY", "RUN_NOW", "FOCUS")), PiBackfillJob.stage), else_="RETRY_WAIT"),
             lease_owner=None,
@@ -145,7 +142,9 @@ def _recover_expired_leases() -> list[int]:
             next_attempt_at=now,
             error_message=case((_GAP_EXISTS, PiBackfillJob.error_message), else_="Lease expirado; job liberado para retomada."),
             updated_at=now,
-        ))
+        ).returning(PiBackfillJob.id)).all())
+        if not ids:
+            return []
         db.commit()
     logger.warning("backfill_expired_leases_recovered job_ids=%s", ids)
     return ids
@@ -289,7 +288,7 @@ def _fail_job(job_id: int, message: str) -> None:
         db.commit()
 
 
-def _release_for_split(job_id: int) -> None:
+def _release_job_lease(job_id: int) -> None:
     with SessionLocal() as db:
         job = db.get(PiBackfillJob, job_id, with_for_update=True)
         if job is None or job.lease_owner != LEASE_OWNER:
@@ -630,6 +629,12 @@ async def backfill_tag_interval(
                         job_id, tag_id, round_name, start, end, len(points), is_final, pi_ms, db_ms,
                     )
                     return True
+        except asyncio.CancelledError:
+            try:
+                _release_job_lease(job_id)
+            except Exception:
+                logger.exception("backfill_cancel_release_failed job_id=%s", job_id)
+            raise
         except PiIntegrationError as exc:
             if exc.code == "PI_TIMEOUT" and end - start > minimum_window:
                 split_window = (start, start + (end - start) / 2)
@@ -653,7 +658,7 @@ async def backfill_tag_interval(
 
     if split_window is None:
         return False
-    _release_for_split(job_id)
+    _release_job_lease(job_id)
     split_start, midpoint = split_window
     smaller_window = max(timedelta(minutes=15), midpoint - split_start)
     hint, _ = _recorded_window_hints.get(tag_id, (smaller_window, 0))
@@ -821,8 +826,12 @@ async def _run_admin_jobs() -> bool:
     active: dict[asyncio.Task[bool], int] = {}
     focused_task: asyncio.Task[bool] | None = None
     stalled: set[int] = set()
+    next_lease_sweep = perf_counter() + LEASE_SWEEP_SECONDS
     try:
         while True:
+            if perf_counter() >= next_lease_sweep:
+                stalled.difference_update(_recover_expired_leases())
+                next_lease_sweep = perf_counter() + LEASE_SWEEP_SECONDS
             free = concurrency - len(active)
             if free:
                 excluded = stalled.union(active.values())
@@ -854,7 +863,11 @@ async def _run_admin_jobs() -> bool:
                     active[task] = job_id
             if not active:
                 return processed
-            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                active,
+                timeout=max(0, next_lease_sweep - perf_counter()),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
             for task in done:
                 job_id = active.pop(task)
                 if task is focused_task:

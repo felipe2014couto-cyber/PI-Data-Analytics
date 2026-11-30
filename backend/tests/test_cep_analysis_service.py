@@ -879,3 +879,47 @@ def test_operating_condition_keeps_only_eligible_readings_and_preserves_invalid_
     assert result.total_points == 2
     assert result.conformant == 1
     assert result.no_data == 1
+
+
+@pytest.mark.asyncio
+async def test_panel_accumulates_all_metrics_and_retains_only_speed_series(db_session, monkeypatch):
+    from dataclasses import replace
+
+    from app.database import session
+    from tests.conftest import TestingSessionLocal
+
+    monkeypatch.setattr(session, "SessionLocal", TestingSessionLocal)
+    variables = [
+        replace(_make_variable(), um_tag_id=30, production_reference=True),
+        replace(_make_variable(var_id=2, reading_tag_id=20), code="VEL", name="Velocidade", um_tag_id=30),
+    ]
+    tags = [_make_tag(tag_id, name) for tag_id, name in (
+        (10, "Processo"), (11, "LI"), (12, "LS"), (20, "Velocidade"), (30, "UM"),
+    )]
+    data = _make_materialized(variables, tags)
+    data.request.use_registered_tag_limits = True
+    ts = "2026-01-01T00:05:00Z"
+    service = CepAnalysisService(FakePiDataProvider(recorded={
+        "W10": [make_value(ts, 100.0)],
+        "W11": [make_value(ts, 40.0)],
+        "W12": [make_value(ts, 60.0)],
+        "W20": [make_value(ts, 50.0)],
+        "W30": [make_value(ts, "bobina")],
+    }))
+
+    async def run(query_id, *, panel_snapshot):
+        store, registry = CepQueryStore(), QueryRegistry()
+        entry = await store.register(query_id, data.request)
+        entry.ready_event.set()
+        await service.run_analysis(query_id, data, store, registry, panel_snapshot=panel_snapshot)
+        result = await store.get(query_id)
+        assert result.query_status == "completed"
+        return result
+
+    interactive = await run("interactive-equivalence", panel_snapshot=False)
+    panel = await run("panel-equivalence", panel_snapshot=True)
+    assert interactive.result.dashboard_metrics == panel.result.dashboard_metrics
+    assert panel.result.dashboard_metrics["by_unit"] == [
+        {"label": "bobina", "conformant": 1, "evaluated": 2},
+    ]
+    assert {series.variable_id for series in panel.variable_series.values()} == {2}

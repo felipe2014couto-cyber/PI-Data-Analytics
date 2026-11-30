@@ -118,8 +118,8 @@ export const httpClient = {
   put<T>(path: string, body?: unknown): Promise<T> {
     return request<T>(path, { method: "PUT", body });
   },
-  delete<T>(path: string): Promise<T> {
-    return request<T>(path, { method: "DELETE" });
+  delete<T>(path: string, query?: Record<string, unknown>): Promise<T> {
+    return request<T>(path, { method: "DELETE", query });
   },
 };
 

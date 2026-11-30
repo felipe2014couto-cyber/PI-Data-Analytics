@@ -122,7 +122,7 @@ def test_cep_all_selection_materializes_only_allowed_equipment_and_enforces_owne
     (eq, _, _), _ = scope(db_session)
     operator = account(db_session, 'operator', 'operator', [eq.id])
     headers = login(access_client, operator)
-    response = access_client.post('/api/cep/analyze', json={'start_time': '2026-01-01T00:00:00Z', 'end_time': '2026-01-02T00:00:00Z'}, headers=headers)
+    response = access_client.post('/api/cep/analyze', json={'equipment_id': eq.id, 'start_time': '2026-01-01T00:00:00Z', 'end_time': '2026-01-02T00:00:00Z'}, headers=headers)
     assert response.status_code == 202, response.text
     qid = response.json()['query_id']
     row = db_session.get(CepQueryOperation, qid)

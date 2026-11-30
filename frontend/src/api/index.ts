@@ -41,12 +41,15 @@ import type {
   CepAnalysisAccepted,
   CepQueryResponse,
   CepQueryCancelled,
+  CepVariableResult,
   CepVariableSeries,
   CepCursorPoint,
   HistoricalReloadJob,
   HistoricalReloadRequest,
   HistoricalReloadSummary,
   DatabaseHealthResponse,
+  SectionDependenciesResponse,
+  EquipmentDependenciesResponse,
 } from "../types";
 
 export const authApi = {
@@ -125,8 +128,11 @@ export const equipmentsApi = {
   update(id: number, payload: EquipmentUpdate) {
     return httpClient.put<Equipment>(`/equipments/${id}`, payload);
   },
-  remove(id: number) {
-    return httpClient.delete<void>(`/equipments/${id}`);
+  dependencies(id: number) {
+    return httpClient.get<EquipmentDependenciesResponse>(`/equipments/${id}/dependencies`);
+  },
+  remove(id: number, cascade?: boolean) {
+    return httpClient.delete<void>(`/equipments/${id}`, cascade ? { cascade: true } : undefined);
   },
 };
 
@@ -143,8 +149,11 @@ export const sectionsApi = {
   update(id: number, payload: SectionUpdate) {
     return httpClient.put<Section>(`/sections/${id}`, payload);
   },
-  remove(id: number) {
-    return httpClient.delete<void>(`/sections/${id}`);
+  dependencies(id: number) {
+    return httpClient.get<SectionDependenciesResponse>(`/sections/${id}/dependencies`);
+  },
+  remove(id: number, cascade?: boolean) {
+    return httpClient.delete<void>(`/sections/${id}`, cascade ? { cascade: true } : undefined);
   },
 };
 
@@ -410,12 +419,23 @@ export const cepApi = {
   enablePanelSchedule(equipmentId: number) {
     return httpClient.put<{ enabled: boolean }>(`/cep/panel/${equipmentId}/schedule`);
   },
-  getPanelSnapshot(equipmentId: number, hours: number, after?: string) {
+  getPanelSnapshot(equipmentId: number, period: number | "TM" | "TT" | "TN", after?: string) {
     return httpClient.get<{
       result: Extract<CepQueryResponse, { query_status: "completed" | "failed" }>;
       speed: CepVariableSeries | null;
       calculated_at: string;
-    } | null>(`/cep/panel/${equipmentId}/snapshot`, { hours, after });
+    } | null>(`/cep/panel/${equipmentId}/snapshot`, {
+      ...(typeof period === "number" ? { hours: period } : { shift: period }), after,
+    });
+  },
+  getPanelSnapshotSegments(equipmentId: number, period: number | "TM" | "TT" | "TN", variableId?: number) {
+    return httpClient.get<{
+      segments?: NonNullable<CepVariableResult["specification_metrics"]>["capability_segments"];
+      segments_by_variable?: Record<string, NonNullable<CepVariableResult["specification_metrics"]>["capability_segments"]>;
+    }>(`/cep/panel/${equipmentId}/snapshot/segments`, {
+      ...(typeof period === "number" ? { hours: period } : { shift: period }),
+      ...(variableId !== undefined ? { variable_id: variableId } : {}),
+    });
   },
   startAnalysis(payload: CepAnalysisRequest) {
     return httpClient.post<CepAnalysisAccepted>("/cep/analyze", payload);

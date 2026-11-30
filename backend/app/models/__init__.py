@@ -12,6 +12,7 @@ from app.models.visual_configuration import VisualConfiguration, VisualConfigura
 from app.models.cep_variable import CepVariable
 from app.models.cep_variable_tag_dependency import CepVariableTagDependency
 from app.models.cep_query_operation import CepQueryOperation
+from app.models.cep_panel_snapshot import CepPanelSnapshot, CepPanelShiftSnapshot
 from app.models.postgres import (
     PiBackfillJob,
     PiIngestionState,
@@ -41,6 +42,8 @@ __all__ = [
     "CepVariable",
     "CepVariableTagDependency",
     "CepQueryOperation",
+    "CepPanelSnapshot",
+    "CepPanelShiftSnapshot",
     "PiSample",
     "PiIngestionCoverage",
     "PiIngestionState",

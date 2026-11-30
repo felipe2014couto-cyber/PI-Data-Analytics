@@ -1010,3 +1010,80 @@ def test_budget_exhausted_not_failure():
     finally:
         iw.settings.ingestion_tag_request_budget = saved_budget
         iw.settings.ingestion_tag_budget_minutes = saved_minutes
+
+
+@pytest.mark.asyncio
+async def test_supervisor_waits_for_child_cleanup_when_cancelled():
+    from app.workers.supervisor import _run_supervised, _WorkerStatus
+
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+
+    async def worker():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup_started.set()
+            await allow_cleanup.wait()
+
+    supervised = asyncio.create_task(_run_supervised(
+        "test", worker, asyncio.Event(), _WorkerStatus("test"),
+    ))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    supervised.cancel()
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+        assert not supervised.done()
+    finally:
+        allow_cleanup.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(supervised, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_delayed_lock_probe_does_not_restart_worker(caplog):
+    from threading import Event
+    from app.workers.supervisor import _run_supervised, _WorkerStatus
+
+    allow_probe = Event()
+    stop = asyncio.Event()
+    worker_started = asyncio.Event()
+    starts = 0
+
+    def check_alive():
+        return allow_probe.wait(timeout=1)
+
+    async def worker():
+        nonlocal starts
+        starts += 1
+        worker_started.set()
+        await asyncio.Event().wait()
+
+    lock = SimpleNamespace(
+        _conn=object(), _lock_key=42, try_acquire=lambda: True,
+        check_alive=check_alive, release=lambda: None,
+    )
+    status = _WorkerStatus("test")
+    task = asyncio.create_task(_run_supervised(
+        "test", worker, stop, status, lock=lock, lock_check_interval=0.01,
+        lock_check_timeout=0.01, lock_check_grace=0.75,
+    ))
+    try:
+        await asyncio.wait_for(worker_started.wait(), timeout=1)
+        for _ in range(100):
+            if "leadership_check_delayed" in caplog.text:
+                break
+            await asyncio.sleep(0.005)
+        assert "leadership_check_delayed" in caplog.text
+        assert status.leader
+        allow_probe.set()
+        await asyncio.sleep(0.04)
+        assert status.leader
+        assert starts == 1
+        assert "leadership_lost" not in caplog.text
+    finally:
+        allow_probe.set()
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)

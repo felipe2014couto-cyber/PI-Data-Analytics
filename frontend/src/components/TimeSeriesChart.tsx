@@ -824,11 +824,9 @@ export function buildTimeSeriesChartOption(props: TimeSeriesChartProps, getUnitH
   }
 
   const tooltipState = buildTooltipState(chart, props, visibleNormLimits);
-  const baseShowSymbol = chart.series.every((series) => series.points.length <= SAMPLE_THRESHOLD);
   const seriesOption = chart.series.map((series, idx) =>
     buildSeriesOption(
       series,
-      baseShowSymbol,
       props.visualRules,
       props.pinnedCursorTs,
       idx === 0,
@@ -1165,7 +1163,6 @@ function buildTooltipState(
 
 function buildSeriesOption(
   series: ChartSeries,
-  baseShowSymbol: boolean,
   visualRules?: VisualRulesState,
   pinnedCursorTs?: number | null,
   isPrimarySeries: boolean = false,
@@ -1175,7 +1172,6 @@ function buildSeriesOption(
   const config: SeriesVisualConfiguration | undefined = visualRules?.enabled
     ? visualRules.bySeries[series.seriesInstanceId ?? `tag:${series.tagId}`]
     : undefined;
-  const showSymbol = baseShowSymbol && series.points.length <= SAMPLE_THRESHOLD;
 
   // STRING-typed series render as categorical step bands on their own hidden
   // Y axis so they share the time axis with numeric measurements without
@@ -1251,7 +1247,7 @@ function buildSeriesOption(
     name: series.displayName,
     type: "line" as const,
     yAxisIndex: series.yAxisIndex,
-    showSymbol: series.unitAggregation ? false : showSymbol,
+    showSymbol: false,
     symbol: "circle",
     symbolSize: 6,
     // The backend already reduced PI Plot buckets to significant ordered
@@ -2505,6 +2501,19 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
             };
           });
 
+          const limitData = (props.limitSeries ?? []).map((limit) => {
+            const { value } = getSeriesValueAtTimestamp(limit.points, markerTs);
+            const valueText = value !== null && Number.isFinite(value)
+              ? `${formatNumericValue(value)}${limit.unit ? ` ${limit.unit}` : ""}${value <= -999 ? " (Sem limite ativo / Parada)" : ""}`
+              : "(sem dado)";
+            return {
+              id: limit.seriesInstanceId ?? `limit:${limit.tagId}`,
+              displayName: limit.displayName,
+              color: limit.color,
+              valueText,
+            };
+          });
+
           const unitContext = chart.series.find(s => s.unitAggregation)?.unitAggregation;
           const markerUnit = unitContext ? findProductionUnitSegment(unitContext.segments, markerTs) : null;
 
@@ -2694,6 +2703,16 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
                         Limite {limit.kind === "lower" ? "inferior" : "superior"}: {limit.text}
                       </div>
                     ))}
+                  </div>
+                ))}
+
+                {limitData.map((ld) => (
+                  <div
+                    key={`limit-${ld.id}`}
+                    data-testid={`marker-limit-${ld.id}`}
+                    style={{ color: ld.color, fontSize: "10px", lineHeight: "13px", marginBottom: 2 }}
+                  >
+                    {ld.displayName}: {ld.valueText}
                   </div>
                 ))}
 

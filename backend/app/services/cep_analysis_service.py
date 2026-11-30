@@ -42,6 +42,7 @@ from app.schemas.cep_analysis import (
     MaterializedVariable,
 )
 from app.services.cep_calculator import (
+    CepStatus,
     calculate_compliance,
     summarize_specification_metrics,
 )
@@ -131,18 +132,47 @@ class CepAnalysisService:
             calculated_points_by_var: dict[int, list[CepCalculatedPoint]] = {}
             tag_names = {tag.id: tag.pi_tag_name for tag in unique_tags}
             tag_types = {tag.id: tag.data_type for tag in unique_tags}
+            collect_metrics = finish_metrics = None
+            if panel_snapshot:
+                from app.services.cep_panel_scheduler import is_speed
+
+                collect_metrics, finish_metrics = await asyncio.to_thread(
+                    self._dashboard_metrics_collector, materialized_data, recorded_data,
+                )
+            operating_cache: dict[tuple[int, str, str, bool], list[tuple[datetime, bool]]] = {}
             for var in materialized_data.variables:
+                operating_transitions = None
+                if var.operating_tag_id is not None and var.operating_operator and var.operating_value is not None:
+                    operating_numeric = tag_types.get(var.operating_tag_id) == "NUMERIC"
+                    op_key = (var.operating_tag_id, var.operating_operator, var.operating_value, operating_numeric)
+                    operating_transitions = operating_cache.get(op_key)
+                    if operating_transitions is None:
+                        operating_transitions = await asyncio.to_thread(
+                            self._compile_operating_transitions,
+                            recorded_data.get(str(var.operating_tag_id), []),
+                            var.operating_operator,
+                            var.operating_value,
+                            operating_numeric,
+                        )
+                        operating_cache[op_key] = operating_transitions
+                else:
+                    operating_numeric = False
                 result, occurrences, calc_points = await asyncio.to_thread(
                     self._calculate_variable_compliance,
                     var, recorded_data, tag_variable_map,
                     tag_names=tag_names,
                     start_time=materialized_data.request.start_time,
                     end_time=materialized_data.request.end_time,
-                    operating_numeric=tag_types.get(var.operating_tag_id) == "NUMERIC",
+                    operating_numeric=operating_numeric,
+                    operating_transitions=operating_transitions,
                 )
                 variable_results.append(result)
-                non_conforming_points[var.id] = occurrences
-                calculated_points_by_var[var.id] = calc_points
+                if collect_metrics is not None:
+                    await asyncio.to_thread(collect_metrics, var, calc_points)
+                if not panel_snapshot or is_speed(result):
+                    non_conforming_points[var.id] = occurrences
+                    calculated_points_by_var[var.id] = calc_points
+                del calc_points, occurrences
                 await store.set_progress(
                     query_id,
                     len(variable_results),
@@ -175,9 +205,12 @@ class CepAnalysisService:
             )
 
             if materialized_data.request.use_registered_tag_limits or materialized_data.request.analysis_base == "unit":
-                analysis_result.dashboard_metrics = await asyncio.to_thread(
-                    self._dashboard_metrics, materialized_data, recorded_data, calculated_points_by_var,
-                )
+                if finish_metrics is not None:
+                    analysis_result.dashboard_metrics = await asyncio.to_thread(finish_metrics)
+                else:
+                    analysis_result.dashboard_metrics = await asyncio.to_thread(
+                        self._dashboard_metrics, materialized_data, recorded_data, calculated_points_by_var,
+                    )
                 if materialized_data.request.analysis_base == "unit":
                     self._apply_unit_summary(analysis_result)
 
@@ -187,7 +220,6 @@ class CepAnalysisService:
             variable_series = {}
             series_variables = materialized_data.variables
             if panel_snapshot:
-                from app.services.cep_panel_scheduler import is_speed
                 from app.models.section import Section
                 speed_results = [result for result in variable_results if is_speed(result)]
                 # Prefer the same furnace speed as the interactive panel.
@@ -428,11 +460,13 @@ class CepAnalysisService:
         }
 
     @classmethod
-    def _operating_readings(
-        cls, readings: list[PiValue], states: list[PiValue],
-        operation: str, expected: str, numeric: bool,
-    ) -> list[PiValue]:
+    def _compile_operating_transitions(
+        cls, states: list[PiValue], operation: str, expected: str, numeric: bool,
+    ) -> list[tuple[datetime, bool]]:
         from operator import eq, ge, gt, le, lt, ne
+
+        if not states:
+            return []
 
         if numeric:
             reference = float(expected)
@@ -450,17 +484,68 @@ class CepAnalysisService:
                 normalized = value.casefold()
                 return reference_text in normalized if operation == "contains" else normalized == reference_text
 
-        transitions = iter(sorted(states, key=lambda point: point.timestamp))
-        next_state = next(transitions, None)
+        is_sorted = True
+        prev_ts = states[0].timestamp
+        for point in states[1:]:
+            if point.timestamp < prev_ts:
+                is_sorted = False
+                break
+            prev_ts = point.timestamp
+        ordered_states = states if is_sorted else sorted(states, key=lambda point: point.timestamp)
+
+        transitions: list[tuple[datetime, bool]] = []
+        prev_op = False
+        for state in ordered_states:
+            val = state.value
+            stopped = type(val) is float and val == -999.0 or (type(val) is int and val == -999)
+            op = (
+                state.good
+                and not state.questionable
+                and not stopped
+                and matches(val)
+            )
+            if op != prev_op:
+                transitions.append((state.timestamp, op))
+                prev_op = op
+        return transitions
+
+    @classmethod
+    def _operating_readings(
+        cls, readings: list[PiValue], states: list[PiValue],
+        operation: str, expected: str, numeric: bool,
+        transitions: list[tuple[datetime, bool]] | None = None,
+    ) -> list[PiValue]:
+        if not readings:
+            return []
+        compiled = (
+            transitions
+            if transitions is not None
+            else cls._compile_operating_transitions(states, operation, expected, numeric)
+        )
+        if not compiled:
+            return []
+
+        is_sorted = True
+        prev_ts = readings[0].timestamp
+        for point in readings[1:]:
+            if point.timestamp < prev_ts:
+                is_sorted = False
+                break
+            prev_ts = point.timestamp
+        ordered_readings = readings if is_sorted else sorted(readings, key=lambda point: point.timestamp)
+
+        n_trans = len(compiled)
+        idx = 0
         is_operating = False
-        eligible = []
-        for reading in sorted(readings, key=lambda point: point.timestamp):
-            while next_state is not None and next_state.timestamp <= reading.timestamp:
-                is_operating = (next_state.good and not next_state.questionable
-                                and not cls._is_machine_stopped(next_state) and matches(next_state.value))
-                next_state = next(transitions, None)
+        eligible: list[PiValue] = []
+        append = eligible.append
+        for reading in ordered_readings:
+            r_ts = reading.timestamp
+            while idx < n_trans and compiled[idx][0] <= r_ts:
+                is_operating = compiled[idx][1]
+                idx += 1
             if is_operating:
-                eligible.append(reading)
+                append(reading)
         return eligible
 
     @staticmethod
@@ -616,6 +701,7 @@ class CepAnalysisService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         operating_numeric: bool = False,
+        operating_transitions: list[tuple[datetime, bool]] | None = None,
     ) -> tuple[CepVariableResult, list[CepNonConformingPoint], list[CepCalculatedPoint]]:
         """Calculate compliance for a single variable."""
         tag_names = tag_names or {}
@@ -629,6 +715,7 @@ class CepAnalysisService:
             reading_values = self._operating_readings(
                 reading_values, recorded_data.get(str(var.operating_tag_id), []),
                 var.operating_operator, var.operating_value, operating_numeric,
+                transitions=operating_transitions,
             )
         lower_values = recorded_data.get(str(var.lower_limit_tag_id), []) if var.lower_limit_tag_id else []
         upper_values = recorded_data.get(str(var.upper_limit_tag_id), []) if var.upper_limit_tag_id else []
@@ -682,24 +769,27 @@ class CepAnalysisService:
         total_classifiable = summary.total_classifiable
         no_data_count = summary.no_data
 
-        from collections import Counter
-        raw_reasons = Counter(
-            p.sem_dados_reason for p in _points
-            if p.status.value == "SEM_DADOS" and p.sem_dados_reason
-        )
         no_data_reasons: dict[str, int] = {}
-        for reason, count in raw_reasons.items():
-            if reason == "lower limit unavailable" and has_configured_limits and lower_limit_samples_count == 0 and not lower_seed_found:
-                mapped_reason = "limite cadastrado mas sem amostras locais (limite inferior)"
-            elif reason == "upper limit unavailable" and has_configured_limits and upper_limit_samples_count == 0 and not upper_seed_found:
-                mapped_reason = "limite cadastrado mas sem amostras locais (limite superior)"
-            elif reason == "lower limit unavailable" and not var.lower_limit_tag_id:
-                mapped_reason = "limite inferior não cadastrado"
-            elif reason == "upper limit unavailable" and not var.upper_limit_tag_id:
-                mapped_reason = "limite superior não cadastrado"
-            else:
-                mapped_reason = reason
-            no_data_reasons[mapped_reason] = no_data_reasons.get(mapped_reason, 0) + count
+        if no_data_count > 0:
+            from collections import Counter
+
+            sem_dados = CepStatus.SEM_DADOS
+            raw_reasons = Counter(
+                p.sem_dados_reason for p in _points
+                if p.status is sem_dados and p.sem_dados_reason
+            )
+            for reason, count in raw_reasons.items():
+                if reason == "lower limit unavailable" and has_configured_limits and lower_limit_samples_count == 0 and not lower_seed_found:
+                    mapped_reason = "limite cadastrado mas sem amostras locais (limite inferior)"
+                elif reason == "upper limit unavailable" and has_configured_limits and upper_limit_samples_count == 0 and not upper_seed_found:
+                    mapped_reason = "limite cadastrado mas sem amostras locais (limite superior)"
+                elif reason == "lower limit unavailable" and not var.lower_limit_tag_id:
+                    mapped_reason = "limite inferior não cadastrado"
+                elif reason == "upper limit unavailable" and not var.upper_limit_tag_id:
+                    mapped_reason = "limite superior não cadastrado"
+                else:
+                    mapped_reason = reason
+                no_data_reasons[mapped_reason] = no_data_reasons.get(mapped_reason, 0) + count
 
         if total_classifiable == 0 and no_data_count == 0:
             status = "no_data"
@@ -716,17 +806,22 @@ class CepAnalysisService:
             conformity_pct = summary.conformity_pct
 
         non_conformant = summary.non_conformant_below + summary.non_conformant_above
-        occurrences = [
-            CepNonConformingPoint(
-                timestamp=point.timestamp,
-                value=point.reading_effective,
-                lower_limit=point.lower_effective,
-                upper_limit=point.upper_effective,
-            )
-            for point in _points
-            if point.status.value in {"FORA_DO_LIMITE_INFERIOR", "FORA_DO_LIMITE_SUPERIOR"}
-            and point.reading_effective is not None
-        ]
+        if non_conformant > 0:
+            below_status = CepStatus.FORA_DO_LIMITE_INFERIOR
+            above_status = CepStatus.FORA_DO_LIMITE_SUPERIOR
+            occurrences = [
+                CepNonConformingPoint(
+                    timestamp=point.timestamp,
+                    value=point.reading_effective,
+                    lower_limit=point.lower_effective,
+                    upper_limit=point.upper_effective,
+                )
+                for point in _points
+                if (point.status is below_status or point.status is above_status)
+                and point.reading_effective is not None
+            ]
+        else:
+            occurrences = []
 
         total_points = summary.total_classifiable + summary.no_data
         evaluated_points = summary.total_classifiable
@@ -767,14 +862,41 @@ class CepAnalysisService:
 
     @classmethod
     def _dashboard_metrics(cls, materialized, recorded_data, calculated_points):
+        collect, finish = cls._dashboard_metrics_collector(materialized, recorded_data)
+        for var in materialized.variables:
+            collect(var, calculated_points.get(var.id, []))
+        return finish()
+
+    @classmethod
+    def _dashboard_metrics_collector(cls, materialized, recorded_data):
         timezone = ZoneInfo("America/Sao_Paulo")
+        utc_tz = UTC
         shifts = {"TM": [0, 0], "TT": [0, 0], "TN": [0, 0]}
         units: dict[str, list[int]] = {}
         base_unit_by_variable = {}
 
-        def shift_at(timestamp):
-            hour = timestamp.astimezone(timezone).hour
-            return "TM" if 7 <= hour < 15 else "TT" if 15 <= hour < 23 else "TN"
+        req_start = materialized.request.start_time
+        req_end = materialized.request.end_time
+        start_off = req_start.astimezone(timezone).utcoffset()
+        end_off = req_end.astimezone(timezone).utcoffset()
+        mid_off = (req_start + (req_end - req_start) / 2).astimezone(timezone).utcoffset()
+        fixed_offset_hours = (
+            int(start_off.total_seconds() // 3600)
+            if start_off is not None and start_off == end_off == mid_off and start_off.total_seconds() % 3600 == 0
+            else None
+        )
+
+        if fixed_offset_hours is not None:
+            def shift_at(timestamp):
+                if timestamp.tzinfo is utc_tz:
+                    hour = (timestamp.hour + fixed_offset_hours) % 24
+                else:
+                    hour = timestamp.astimezone(timezone).hour
+                return "TM" if 7 <= hour < 15 else "TT" if 15 <= hour < 23 else "TN"
+        else:
+            def shift_at(timestamp):
+                hour = timestamp.astimezone(timezone).hour
+                return "TM" if 7 <= hour < 15 else "TT" if 15 <= hour < 23 else "TN"
 
         exclusions_by_tag = {var.um_tag_id: var.um_exclusions for var in materialized.variables}
 
@@ -796,50 +918,94 @@ class CepAnalysisService:
                 for tag_id in {var.um_tag_id for var in materialized.variables if var.um_tag_id is not None}
             )
         }
-        for var in materialized.variables:
+        sem_dados = CepStatus.SEM_DADOS
+        conforme = CepStatus.CONFORME
+        tm_counts = shifts["TM"]
+        tt_counts = shifts["TT"]
+        tn_counts = shifts["TN"]
+
+        def collect(var, points):
             variable_units: dict[str, list[int]] = {}
-            events = iter(unit_events.get(var.um_tag_id, []))
-            event = next(events, None)
+            events_list = unit_events.get(var.um_tag_id, [])
+            n_events = len(events_list)
+            ev_idx = 0
             unit = None
-            for point in calculated_points.get(var.id, []):
-                if point.status.value == "SEM_DADOS":
-                    continue
-                counts = shifts[shift_at(point.timestamp)]
-                counts[0] += int(point.status.value == "CONFORME")
-                counts[1] += 1
-                while event is not None and event[0] <= point.timestamp:
-                    unit = event[1]
-                    event = next(events, None)
-                if unit is not None:
-                    for groups in (units, variable_units):
-                        counts = groups.setdefault(unit, [0, 0])
-                        counts[0] += int(point.status.value == "CONFORME")
-                        counts[1] += 1
+            has_unit_events = n_events > 0
+            if fixed_offset_hours is not None:
+                for point in points:
+                    p_status = point.status
+                    if p_status is sem_dados:
+                        continue
+                    is_conf = 1 if p_status is conforme else 0
+                    ts = point.timestamp
+                    hour = (ts.hour + fixed_offset_hours) % 24 if ts.tzinfo is utc_tz else ts.astimezone(timezone).hour
+                    s_counts = tm_counts if 7 <= hour < 15 else tt_counts if 15 <= hour < 23 else tn_counts
+                    s_counts[0] += is_conf
+                    s_counts[1] += 1
+                    if has_unit_events:
+                        while ev_idx < n_events and events_list[ev_idx][0] <= ts:
+                            unit = events_list[ev_idx][1]
+                            ev_idx += 1
+                        if unit is not None:
+                            u_counts = units.get(unit)
+                            if u_counts is None:
+                                u_counts = [0, 0]
+                                units[unit] = u_counts
+                            u_counts[0] += is_conf
+                            u_counts[1] += 1
+                            vu_counts = variable_units.get(unit)
+                            if vu_counts is None:
+                                vu_counts = [0, 0]
+                                variable_units[unit] = vu_counts
+                            vu_counts[0] += is_conf
+                            vu_counts[1] += 1
+            else:
+                for point in points:
+                    p_status = point.status
+                    if p_status is sem_dados:
+                        continue
+                    is_conf = 1 if p_status is conforme else 0
+                    ts = point.timestamp
+                    s_counts = shifts[shift_at(ts)]
+                    s_counts[0] += is_conf
+                    s_counts[1] += 1
+                    if has_unit_events:
+                        while ev_idx < n_events and events_list[ev_idx][0] <= ts:
+                            unit = events_list[ev_idx][1]
+                            ev_idx += 1
+                        if unit is not None:
+                            for groups in (units, variable_units):
+                                counts = groups.setdefault(unit, [0, 0])
+                                counts[0] += is_conf
+                                counts[1] += 1
             base_unit_by_variable[str(var.id)] = {
                 "conformity_sum": sum(conforming / total for conforming, total in variable_units.values()),
                 "evaluated": len(variable_units),
             }
 
-        production = None
-        source_ids = {var.um_tag_id for var in materialized.variables if var.production_reference and var.um_tag_id}
-        if len(source_ids) == 1:
-            events = unit_events.get(next(iter(source_ids)), [])
-            if events:
-                production = {shift: 0 for shift in shifts}
-                previous = None
-                counted_units = set()
-                for timestamp, unit in events:
-                    if timestamp >= materialized.request.start_time and unit and unit != previous and unit not in counted_units:
-                        production[shift_at(timestamp)] += 1
-                        counted_units.add(unit)
-                    previous = unit
+        def finish():
+            production = None
+            source_ids = {var.um_tag_id for var in materialized.variables if var.production_reference and var.um_tag_id}
+            if len(source_ids) == 1:
+                events = unit_events.get(next(iter(source_ids)), [])
+                if events:
+                    production = {shift: 0 for shift in shifts}
+                    previous = None
+                    counted_units = set()
+                    for timestamp, unit in events:
+                        if timestamp >= materialized.request.start_time and unit and unit != previous and unit not in counted_units:
+                            production[shift_at(timestamp)] += 1
+                            counted_units.add(unit)
+                        previous = unit
 
-        def summarize(groups):
-            return [{"label": label, "conformant": counts[0], "evaluated": counts[1]}
-                    for label, counts in groups.items()]
+            def summarize(groups):
+                return [{"label": label, "conformant": counts[0], "evaluated": counts[1]}
+                        for label, counts in groups.items()]
 
-        return {"by_shift": summarize(shifts), "by_unit": summarize(units), "production_by_shift": production,
-                "base_unit_by_variable": base_unit_by_variable}
+            return {"by_shift": summarize(shifts), "by_unit": summarize(units), "production_by_shift": production,
+                    "base_unit_by_variable": base_unit_by_variable}
+
+        return collect, finish
 
     @staticmethod
     def _apply_unit_summary(result: CepAnalysisResult) -> None:

@@ -1044,3 +1044,59 @@ def test_section_steel_type_tag_rejects_unrelated_variable_type(client: TestClie
     }).json()
     response = client.put(f"/api/sections/{section['id']}", json={"steel_type_tag_id": tag["id"]})
     assert response.status_code == 422
+
+
+def test_section_dependencies_and_cascade_delete_keeps_equipment(client: TestClient, db_session) -> None:
+    from app.models.cep_variable import CepVariable
+    from app.models.sip_source import SipSource
+
+    equipment = _create_equipment(client, code="RB3_SEC_DEL")
+    section = client.post("/api/sections", json={
+        "equipment_id": equipment["id"], "code": "DECAP", "name": "Decapagem",
+    }).json()
+    vt = client.post("/api/variable-types", json={
+        "code": "TEMP_CASC", "name": "Temp Casc", "filter_data_type": "REAL",
+    }).json()
+    tag = client.post("/api/pi-tags", json={
+        "equipment_id": equipment["id"], "section_id": section["id"],
+        "variable_type_id": vt["id"], "pi_server": "PIMS",
+        "pi_tag_name": "TAG.CASC.1", "display_name": "Tag Casc 1",
+    }).json()
+    # Set this tag as equipment's cep_operating_tag_id to ensure cascade clears it without deleting equipment
+    upd = client.put(f"/api/equipments/{equipment['id']}", json={
+        "cep_operating_tag_id": tag["id"],
+        "cep_operating_operator": "gt",
+        "cep_operating_value": "10",
+    })
+    assert upd.status_code == 200, upd.text
+
+    db_session.add(CepVariable(
+        equipment_id=equipment["id"], section_id=section["id"], variable_type_id=vt["id"],
+        reading_tag_id=tag["id"], lower_limit_tag_id=tag["id"], upper_limit_tag_id=tag["id"],
+        code="CV_CASC", name="Variavel Casc", active=True,
+    ))
+    db_session.add(SipSource(
+        equipment_id=equipment["id"], section_id=section["id"], variable_type_id=vt["id"],
+        name="Fonte SIP Sec", sql_text="SELECT 1", timestamp_column="ts", value_column="v", active=True,
+    ))
+    db_session.commit()
+
+    deps_resp = client.get(f"/api/sections/{section['id']}/dependencies")
+    assert deps_resp.status_code == 200, deps_resp.text
+    deps = deps_resp.json()
+    assert "equipment" not in deps
+    assert [item["code"] for item in deps["cep_variables"]] == ["CV_CASC"]
+    assert [item["code"] for item in deps["pi_tags"]] == ["TAG.CASC.1"]
+    assert [item["name"] for item in deps["sip_sources"]] == ["Fonte SIP Sec"]
+
+    # Without cascade=true, still blocked with 409
+    assert client.delete(f"/api/sections/{section['id']}").status_code == 409
+
+    # With cascade=true, deletes section and linked items, keeping equipment intact
+    del_resp = client.delete(f"/api/sections/{section['id']}", params={"cascade": "true"})
+    assert del_resp.status_code == 204, del_resp.text
+    assert client.get(f"/api/sections/{section['id']}").status_code == 404
+    assert client.get(f"/api/pi-tags/{tag['id']}").status_code == 404
+    eq_after = client.get(f"/api/equipments/{equipment['id']}")
+    assert eq_after.status_code == 200
+    assert eq_after.json()["cep_operating_tag_id"] is None

@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { useEffect } from "react";
-import { TimeSeriesChart } from "../src/components/TimeSeriesChart";
+import { TimeSeriesChart, buildTimeSeriesChartOption } from "../src/components/TimeSeriesChart";
 import type { ChartBuildResult, ChartSeries } from "../src/utils/chartData";
 
 let mockEChartsInstance: any;
@@ -697,5 +697,76 @@ describe("TimeSeriesChart - Arraste e Zoom sem Interferência", () => {
     });
 
     expect(screen.getByTestId("marker-line-0")).toBeInTheDocument();
+  });
+
+  it("11. Exibe valores de limitSeries no indicador do marcador e oculta pontinhos da linha de medição", () => {
+    const chart = mockChart();
+    const limitSeries: ChartSeries[] = [
+      {
+        ...mockChartSeries("lim_inf"),
+        tagId: 2,
+        tagName: "LIM_INF",
+        displayName: "Limite inferior",
+        unit: "m/min",
+        dataType: "REAL",
+        color: "#dc3545",
+        total: 2,
+        numeric: 2,
+        points: [
+          [START_TS, 10],
+          [END_TS, 10],
+        ],
+        qualitySeries: [
+          [START_TS, 0],
+          [END_TS, 0],
+        ],
+      },
+      {
+        ...mockChartSeries("lim_sup"),
+        tagId: 3,
+        tagName: "LIM_SUP",
+        displayName: "Limite superior",
+        unit: "m/min",
+        dataType: "REAL",
+        color: "#dc3545",
+        total: 2,
+        numeric: 2,
+        points: [
+          [START_TS, 80],
+          [END_TS, 80],
+        ],
+        qualitySeries: [
+          [START_TS, 0],
+          [END_TS, 0],
+        ],
+      },
+    ];
+
+    const option = buildTimeSeriesChartOption({
+      chart,
+      equipment: "RB3",
+      start: new Date(START_TS),
+      end: new Date(END_TS),
+      mode: "recorded",
+      limitSeries,
+    });
+    const measurementOption = (option.series as Array<{ showSymbol?: boolean }>)[0];
+    expect(measurementOption.showSymbol).toBe(false);
+
+    render(
+      <TimeSeriesChart
+        chart={chart}
+        limitSeries={limitSeries}
+        equipment="RB3"
+        start={new Date(START_TS)}
+        end={new Date(END_TS)}
+        mode="recorded"
+        pinnedCursorTs={START_TS + 1800000}
+      />,
+    );
+
+    const markerBox = screen.getByTestId("marker-box-0");
+    expect(markerBox).toHaveTextContent("Limite inferior: 10 m/min");
+    expect(markerBox).toHaveTextContent("Limite superior: 80 m/min");
   });
 });

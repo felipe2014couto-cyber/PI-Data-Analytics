@@ -115,3 +115,44 @@ def test_backfill_recorded_record_preserves_quality_and_legacy_mode_cannot_be_st
     assert (row["good"], row["questionable"], row["substituted"]) == (False, True, True)
     with pytest.raises(ValueError, match="somente RECORDED"):
         backfill_worker._record(20, point, "INTERPOLATED_300S")
+
+
+@pytest.mark.asyncio
+async def test_admin_queue_recovers_expired_lease_while_busy(db_session, monkeypatch):
+    worker = backfill_worker
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(worker, "LEASE_SWEEP_SECONDS", 0.01)
+    monkeypatch.setattr(worker.settings, "backfill_admin_concurrency", 1)
+    pending = _job(db_session, round_name=None, status="PENDING", stage="PRIORITY")
+    orphan = _job(
+        db_session, round_name=None, stage="PRIORITY", lease_owner="old-worker",
+        lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    pending_id, orphan_id = pending.id, orphan.id
+    recovered = asyncio.Event()
+    actual_sweep = worker._recover_expired_leases
+
+    def sweep():
+        ids = actual_sweep()
+        if orphan_id in ids:
+            recovered.set()
+        return ids
+
+    completed = []
+
+    async def finish(job_id, semaphore, **kwargs):
+        if job_id == pending_id:
+            await recovered.wait()
+        with TestingSessionLocal.begin() as db:
+            job = db.get(PiBackfillJob, job_id)
+            assert job.status == "PENDING"
+            job.status = "COMPLETED"
+        completed.append(job_id)
+        return True
+
+    monkeypatch.setattr(worker, "_recover_expired_leases", sweep)
+    monkeypatch.setattr(worker, "_resume_job_to_completion", finish)
+    assert await asyncio.wait_for(worker._run_admin_jobs(), timeout=2)
+    assert completed == [pending_id, orphan_id]
+    db_session.query(PiBackfillJob).filter(PiBackfillJob.id.in_([pending_id, orphan_id])).delete()
+    db_session.commit()
