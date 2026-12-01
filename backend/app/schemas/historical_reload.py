@@ -73,6 +73,11 @@ class HistoricalReloadJobResponse(BaseModel):
     updated_at: datetime
     materialization_status: str = "NOT_REQUESTED"
     materialization_error: str | None = None
+    tag_name: str | None = None
+    tag_display_name: str | None = None
+    tag_active: bool | None = None
+    equipment_name: str | None = None
+    section_name: str | None = None
 
 
 class HistoricalReloadCoverageResponse(BaseModel):

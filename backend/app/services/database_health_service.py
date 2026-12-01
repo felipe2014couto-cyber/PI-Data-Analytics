@@ -688,15 +688,15 @@ class DatabaseHealthCollector:
             q_jobs = """
             SELECT
                 count(*) as total_jobs,
-                count(*) FILTER (WHERE js.total_failures > 0 OR js.last_run_status = 'Failed') as failed_jobs,
+                count(*) FILTER (WHERE js.last_run_status = 'Failed') as failed_jobs,
                 count(*) FILTER (
                     WHERE
-                        (js.total_failures > 0 OR js.last_run_status = 'Failed')
+                        js.last_run_status = 'Failed'
                         AND (j.proc_name IS NULL OR j.proc_name != 'policy_telemetry')
                         AND (j.application_name IS NULL OR j.application_name NOT ILIKE '%telemetry%')
                 ) as operational_failed_jobs,
                 bool_or(
-                    (js.total_failures > 0 OR js.last_run_status = 'Failed')
+                    js.last_run_status = 'Failed'
                     AND (j.proc_name = 'policy_telemetry' OR j.application_name ILIKE '%telemetry%')
                 ) as telemetry_failed,
                 MAX(js.last_successful_finish) as last_success
@@ -819,7 +819,7 @@ class DatabaseHealthCollector:
             q_bf_stats = """
             SELECT
                 count(*) FILTER (WHERE status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at < NOW()) AS expired_leases,
-                count(*) FILTER (WHERE consecutive_failures > 0) AS with_consecutive_failures
+                count(*) FILTER (WHERE status IN ('PENDING', 'RUNNING') AND consecutive_failures > 0) AS with_consecutive_failures
             FROM pi_backfill_jobs;
             """
             r_stats = self.db.execute(text(q_bf_stats)).mappings().first()

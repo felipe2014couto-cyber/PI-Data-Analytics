@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Form } from "react-bootstrap";
 import type { EChartsOption } from "echarts";
 import { equipmentsApi, piTagsApi, sectionsApi, timeSeriesApi } from "../api";
@@ -120,16 +120,21 @@ const isNumeric = (value: unknown): value is number => typeof value === "number"
 const dateLabel = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" });
 const formatted = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 3 });
 
-export function DashboardTagVisualization({ config, start, end, relativePeriod, height }: {
-  config: TagVisualization; start: string; end: string; relativePeriod: boolean; height: number;
+export function DashboardTagVisualization({ config, start, end, relativePeriod, height, refreshTick = 0 }: {
+  config: TagVisualization; start: string; end: string; relativePeriod: boolean; height: number; refreshTick?: number;
 }) {
   const { kind, tagId, secondaryTagId, extraTagIds } = config;
   const [data, setData] = useState<TimeSeries | null>(null);
   const [error, setError] = useState("");
+  const prevConfigKeyRef = useRef("");
+  const configKey = `${kind}:${tagId}:${secondaryTagId}:${(extraTagIds ?? []).join(",")}`;
   useEffect(() => {
     if (!tagId) return;
     const controller = new AbortController();
-    setData(null);
+    if (prevConfigKeyRef.current !== configKey) {
+      prevConfigKeyRef.current = configKey;
+      setData(null);
+    }
     setError("");
     void timeSeriesApi.query({
       tag_ids: kind === "scatter" ? [tagId, secondaryTagId] : [tagId, ...(extraTagIds ?? [])],
@@ -138,7 +143,7 @@ export function DashboardTagVisualization({ config, start, end, relativePeriod, 
     }, controller.signal).then(result => { if (!controller.signal.aborted) setData(result); })
       .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Falha ao consultar a variável."); });
     return () => controller.abort();
-  }, [tagId, secondaryTagId, extraTagIds, kind, start, end, relativePeriod]);
+  }, [configKey, tagId, secondaryTagId, extraTagIds, kind, start, end, relativePeriod, refreshTick]);
 
   if (!tagId) return <p className="text-muted mb-0">Selecione uma variável.</p>;
   if (error) return <p className="text-danger mb-0" role="alert">{error}</p>;

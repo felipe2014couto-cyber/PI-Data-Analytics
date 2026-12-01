@@ -20,11 +20,12 @@ const CADASTROS_ITEMS: NavItem[] = [
   { to: "/cadastros/secoes", label: "Seções", icon: "bi-diagram-3" },
   { to: "/cadastros/tipos-variavel", label: "Tipos de Variável", icon: "bi-tags" },
   { to: "/cadastros/tags-pi", label: "Tags Temporais", icon: "bi-bookmark-star" },
-  { to: "/cadastros/tags-banco", label: "Tags de Banco", icon: "bi-database" },
+  { to: "/cadastros/tags-banco", label: "Tabelas de Banco", icon: "bi-database" },
 ];
 
 const ANALISES_ITEMS: NavItem[] = [
   { to: "/analises/visualizacao", label: "Visualização de Dados", icon: "bi-graph-up" },
+  { to: "/analises/tabelas", label: "Tabelas", icon: "bi-table" },
   { to: "/analises/cep", label: "Análise CEP", icon: "bi-clipboard-data" },
   { to: "/analises/kanban", label: "Kanban", icon: "bi-kanban" },
 ];

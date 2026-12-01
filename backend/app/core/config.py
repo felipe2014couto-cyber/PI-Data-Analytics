@@ -393,22 +393,28 @@ class Settings(BaseSettings):
         description="Janela inicial do backfill RECORDED em horas.",
     )
     backfill_recorded_max_window_hours: float = Field(
-        default=48.0,
+        default=168.0,
         ge=0.25,
-        le=48.0,
+        le=360.0,
         description="Teto da janela adaptativa do backfill RECORDED em horas.",
     )
     backfill_recorded_max_points: int = Field(
-        default=10000,
+        default=25000,
         ge=100,
         le=1_000_000,
-        description="maxCount conservador usado pelo backfill RECORDED.",
+        description="maxCount usado pelo backfill RECORDED.",
     )
     backfill_admin_concurrency: int = Field(
         default=2,
         ge=1,
         le=8,
         description="Chamadas simultaneas para recargas administrativas.",
+    )
+    backfill_admin_turn_days: int = Field(
+        default=7,
+        ge=1,
+        le=365,
+        description="Fatias temporais maximas por turno de cada job administrativo em recargas multi-tag.",
     )
     backfill_lease_seconds: int = Field(default=900, ge=60, le=7200)
     backfill_heartbeat_seconds: int = Field(default=30, ge=5, le=300)

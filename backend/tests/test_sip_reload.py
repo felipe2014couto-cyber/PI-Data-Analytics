@@ -60,7 +60,21 @@ def test_scalar_database_tag_has_no_timestamp(client, db_session, monkeypatch):
     equipment = Equipment(code="SIP_SCALAR", name="SIP Scalar", active=True)
     variable = VariableType(code="SIP_SCALAR_V", name="SIP Scalar Value", active=True)
     db_session.add_all([equipment, variable]); db_session.commit()
-    monkeypatch.setattr(sip_api.SipOracleService, "inspect_columns", lambda _service, _sql: ["VALUE"])
+    monkeypatch.setattr(
+        sip_api.SipOracleService,
+        "validate_table_sql",
+        lambda _service, sql, date_column=None, preview_limit=5: {
+            "valid": True,
+            "read_only_enforced": True,
+            "normalized_sql": sql,
+            "columns": ["VALUE"],
+            "preview_rows": [{"VALUE": 42}],
+            "row_count_preview": 1,
+            "uses_period_binds": False,
+            "duration_ms": 5,
+            "error": None,
+        },
+    )
     monkeypatch.setattr(sip_api.SipOracleService, "fetch_value", lambda _service, _sql, _column: 42)
     payload = {"equipment_id": equipment.id, "section_id": None, "variable_type_id": variable.id,
         "name": "Último lote", "sql_text": "SELECT 42 AS VALUE FROM DUAL",
@@ -91,28 +105,79 @@ def test_sip_reload_api_contract(client, db_session):
     assert cancelled.status_code == 200 and cancelled.json()["status"] == "CANCELLED"
 
 
-def test_database_tag_row_limit_is_saved_in_sql_without_schema_changes(client, db_session, monkeypatch):
+def test_database_table_allows_default_row_limit_up_to_5000(client, db_session, monkeypatch):
     from app.api import sip as sip_api
-    from app.models import Equipment, VariableType, SipDatabaseTag
+    from app.models import Equipment, SipDatabaseTag
     equipment = Equipment(code='LIMIT-EQ', name='Limit')
-    kind = VariableType(code='LIMIT-TYPE', name='Limit')
-    db_session.add_all([equipment, kind]); db_session.commit()
-    seen = []
-    monkeypatch.setattr(sip_api, '_columns', lambda _sql: ['PI_VALUE'])
-    monkeypatch.setattr(sip_api.SipOracleService, 'fetch_value', lambda _service, sql, _column: seen.append(sql) or 'first')
-    payload = {'equipment_id': equipment.id, 'variable_type_id': kind.id, 'name': 'Current',
-        'sql_text': 'SELECT CODIGO AS PI_VALUE FROM HISTORICOS_UM ORDER BY TS DESC', 'value_column': 'PI_VALUE', 'row_limit': 1}
+    db_session.add(equipment); db_session.commit()
+    monkeypatch.setattr(
+        sip_api.SipOracleService,
+        "validate_table_sql",
+        lambda _service, sql, date_column=None, preview_limit=5: {
+            "valid": True,
+            "read_only_enforced": True,
+            "normalized_sql": sql,
+            "columns": ["CODIGO", "TS"],
+            "preview_rows": [],
+            "row_count_preview": 0,
+            "uses_period_binds": False,
+            "duration_ms": 4,
+            "error": None,
+        },
+    )
+    payload = {
+        "equipment_id": equipment.id,
+        "section_id": None,
+        "name": "Histórico",
+        "sql_text": "SELECT CODIGO, TS FROM HISTORICOS_UM ORDER BY TS DESC",
+        "date_column": "TS",
+        "default_row_limit": 500,
+    }
     response = client.post('/api/sip/database-tags', json=payload)
     assert response.status_code == 201, response.text
     tag_id = response.json()['id']
     stored = db_session.get(SipDatabaseTag, tag_id)
-    assert stored.sql_text.endswith('WHERE ROWNUM <= 1')
-    assert 'ORDER BY TS DESC' in stored.sql_text
-    assert seen[0] == stored.sql_text
-    payload['sql_text'] = stored.sql_text
+    assert stored.default_row_limit == 500
+    assert stored.date_column == 'TS'
+    payload['default_row_limit'] = 5000
     assert client.put(f'/api/sip/database-tags/{tag_id}', json=payload).status_code == 200
     db_session.expire_all()
-    assert db_session.get(SipDatabaseTag, tag_id).sql_text.count('ROWNUM') == 1
-    assert client.get(f'/api/sip/database-tags/{tag_id}/value').json()['value'] == 'first'
-    payload['row_limit'] = 2
+    assert db_session.get(SipDatabaseTag, tag_id).default_row_limit == 5000
+    payload['default_row_limit'] = 5001
     assert client.post('/api/sip/database-tags', json=payload).status_code == 422
+
+
+def test_sip_reload_enqueue_deduplicates_and_merges_coverage(db_session, monkeypatch):
+    from app.models import SipCoverage
+
+    equipment = Equipment(code="SIP_DEDUP", name="SIP Dedup", active=True)
+    variable = VariableType(code="SIP_DEDUP_V", name="SIP Dedup Value", active=True)
+    db_session.add_all([equipment, variable])
+    db_session.commit()
+    source = SipSource(
+        equipment_id=equipment.id,
+        variable_type_id=variable.id,
+        section_id=None,
+        name="SIP Dedup",
+        sql_text="SELECT TS, PV FROM T",
+        timestamp_column="TS",
+        value_column="PV",
+        active=True,
+    )
+    db_session.add(source)
+    db_session.commit()
+
+    j1 = enqueue(db_session, source.id, START, END)
+    j2 = enqueue(db_session, source.id, START, END)
+    assert j1.id == j2.id
+
+    monkeypatch.setattr(SipOracleService, "fetch_rows", lambda _self, _sql, _ts, _val, s, _e: ([(s + timedelta(minutes=1), 1.0)], False))
+    assert process_next(db_session)
+    next_end = END + timedelta(hours=1)
+    enqueue(db_session, source.id, END, next_end)
+    assert process_next(db_session)
+
+    cov_rows = db_session.query(SipCoverage).filter_by(source_id=source.id).all()
+    assert len(cov_rows) == 1
+    assert cov_rows[0].start_time.replace(tzinfo=timezone.utc) == START
+    assert cov_rows[0].end_time.replace(tzinfo=timezone.utc) == next_end

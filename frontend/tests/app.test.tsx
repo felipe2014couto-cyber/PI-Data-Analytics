@@ -49,8 +49,9 @@ describe("App layout", () => {
     expect(screen.getAllByText("Seções").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Tipos de Variável").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Tags Temporais").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Tags de Banco").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Tabelas de Banco").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Visualização de Dados").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Tabelas").length).toBeGreaterThan(0);
   });
 
   it("renders the data visualization page with empty chart state", async () => {

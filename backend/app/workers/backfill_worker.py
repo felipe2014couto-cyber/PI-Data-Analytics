@@ -272,10 +272,10 @@ def _defer_job(job_id: int, code: str, message: str, retry_after: Any = None) ->
     )
 
 
-def _fail_job(job_id: int, message: str) -> None:
+def _fail_job(job_id: int, message: str, *, require_lease: bool = True) -> None:
     with SessionLocal() as db:
         job = db.get(PiBackfillJob, job_id, with_for_update=True)
-        if job is None or job.lease_owner != LEASE_OWNER:
+        if job is None or (require_lease and job.lease_owner != LEASE_OWNER):
             return
         job.stage = "FAILED"
         job.status = "FAILED"
@@ -427,13 +427,13 @@ async def backfill_tag_interval(
     if start >= now:
         logger.warning("backfill_reject_future_start job_id=%s start=%s now=%s", job_id, start, now)
         if job_id:
-            _fail_job(job_id, "Data inicial no futuro não permitida.")
+            _fail_job(job_id, "Data inicial no futuro não permitida.", require_lease=False)
         return False
     if end > now:
         end = now
         if start >= end:
             if job_id:
-                _fail_job(job_id, "Data no futuro não permitida.")
+                _fail_job(job_id, "Data no futuro não permitida.", require_lease=False)
             return False
 
     if job_id is None:
@@ -519,21 +519,24 @@ async def backfill_tag_interval(
                     and isinstance(exc.details, dict)
                     and exc.details.get("null_value_error") is True
                 ):
-                    with SessionLocal() as db:
-                        job = db.get(PiBackfillJob, job_id, with_for_update=True)
-                        if (
-                            job is None or job.status != "RUNNING" or job.lease_owner != LEASE_OWNER
-                            or job.lease_expires_at is None or _as_utc(job.lease_expires_at) < _now()
-                            or _job_cursor(job) != start
-                        ):
-                            return False
-                        _skip_archive_error(job, start, end)
-                        db.commit()
-                        if job.status == "PARTIAL":
-                            from app.services.cagg_refresh_service import enqueue_cagg_refresh
-                            enqueue_cagg_refresh(job_id, tag_id, _as_utc(job.target_start), end)
-                    logger.warning("backfill_window_skipped job_id=%s start=%s end=%s", job_id, start, end)
-                    return True
+                    if end - start > minimum_window:
+                        split_window = (start, start + (end - start) / 2)
+                    else:
+                        with SessionLocal() as db:
+                            job = db.get(PiBackfillJob, job_id, with_for_update=True)
+                            if (
+                                job is None or job.status != "RUNNING" or job.lease_owner != LEASE_OWNER
+                                or job.lease_expires_at is None or _as_utc(job.lease_expires_at) < _now()
+                                or _job_cursor(job) != start
+                            ):
+                                return False
+                            _skip_archive_error(job, start, end)
+                            db.commit()
+                            if job.status == "PARTIAL":
+                                from app.services.cagg_refresh_service import enqueue_cagg_refresh
+                                enqueue_cagg_refresh(job_id, tag_id, _as_utc(job.target_start), end)
+                        logger.warning("backfill_window_skipped job_id=%s start=%s end=%s", job_id, start, end)
+                        return True
                 elif exc.code in TRANSIENT_PI_CODES:
                     retry_after = exc.details.get("retry_after") if isinstance(exc.details, dict) else None
                     _defer_job(job_id, exc.code, exc.safe_message, retry_after)
@@ -602,13 +605,21 @@ async def backfill_tag_interval(
                         return False
 
                     # 2. Only persist points and coverage if lease and checkpoint validation succeeded
+                    had_prior_coverage = bool(
+                        CoverageService.get_coverage(db, tag_id, start, end, mode, interval_seconds)
+                    )
                     _upsert_backfill_samples(db, tag_id, mode, points)
                     archived_timestamps = [
                         point.timestamp.astimezone(timezone.utc)
                         for point in points
                         if start <= point.timestamp.astimezone(timezone.utc) < end
                     ]
-                    if target_job.round_name is None and round_name == "ADMIN" and max_count is not None:
+                    if (
+                        target_job.round_name is None
+                        and round_name == "ADMIN"
+                        and max_count is not None
+                        and had_prior_coverage
+                    ):
                         _delete_missing_samples(db, tag_id, start, end, archived_timestamps)
                     CoverageService.record_coverage(
                         db, tag_id, start, end, mode, interval_seconds,
@@ -736,9 +747,17 @@ async def _resume_job_by_id(job_id: int, semaphore: asyncio.Semaphore, *, explic
     )
 
 
-async def _resume_job_to_completion(job_id: int, semaphore: asyncio.Semaphore, *, explicit: bool = False, focused: bool = False) -> bool:
-    """Process a single job continuously across its windows until it is COMPLETED, FAILED, or deferred."""
+async def _resume_job_to_completion(
+    job_id: int,
+    semaphore: asyncio.Semaphore,
+    *,
+    explicit: bool = False,
+    focused: bool = False,
+    max_span: timedelta | None = None,
+) -> bool:
+    """Process a single job across its windows until it finishes, defers, or reaches max_span."""
     advanced_any = False
+    turn_start: datetime | None = None
     while True:
         with SessionLocal() as db:
             job = db.get(PiBackfillJob, job_id)
@@ -748,6 +767,8 @@ async def _resume_job_to_completion(job_id: int, semaphore: asyncio.Semaphore, *
                 return advanced_any
             if job.next_attempt_at is not None and _as_utc(job.next_attempt_at) > _now():
                 return advanced_any
+            if turn_start is None:
+                turn_start = _job_cursor(job)
         ok = await _resume_job_by_id(job_id, semaphore, explicit=explicit)
         if not ok:
             break
@@ -755,6 +776,13 @@ async def _resume_job_to_completion(job_id: int, semaphore: asyncio.Semaphore, *
         with SessionLocal() as db:
             job = db.get(PiBackfillJob, job_id)
             if job is None or job.status in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
+                break
+            if (
+                not focused
+                and max_span is not None
+                and turn_start is not None
+                and _job_cursor(job) - turn_start >= max_span
+            ):
                 break
     return advanced_any
 
@@ -821,6 +849,7 @@ async def run_immediate_backfill_loop() -> None:
 
 async def _run_admin_jobs() -> bool:
     concurrency = max(1, min(settings.backfill_admin_concurrency, settings.pi_query_concurrency))
+    turn_span = timedelta(days=max(1, getattr(settings, "backfill_admin_turn_days", 7)))
     semaphore = asyncio.Semaphore(concurrency)
     processed = False
     active: dict[asyncio.Task[bool], int] = {}
@@ -859,7 +888,7 @@ async def _run_admin_jobs() -> bool:
                         PiBackfillJob.updated_at, PiBackfillJob.id,
                     ).limit(free)).all()) if free else []
                 for job_id in ids:
-                    task = asyncio.create_task(_resume_job_to_completion(job_id, semaphore))
+                    task = asyncio.create_task(_resume_job_to_completion(job_id, semaphore, max_span=turn_span))
                     active[task] = job_id
             if not active:
                 return processed

@@ -1,9 +1,11 @@
 import { flushSync } from "react-dom";
 import { ApiError } from "../api/http";
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Alert, Button, Form, Modal, ProgressBar } from "react-bootstrap";
 import { cepApi, equipmentsApi, sectionsApi } from "../api";
+import { DashboardTableFields, DashboardTableView, emptyDashboardTableConfig, isValidDashboardTableConfig } from "../components/DashboardTableWidget";
+import type { DashboardTableConfig } from "../components/DashboardTableWidget";
 import { DashboardTagFields, DashboardTagVisualization, dashboardVisualizations, emptyTagVisualization } from "../components/DashboardTagVisualization";
 import type { TagVisualization } from "../components/DashboardTagVisualization";
 import { LazyDashboardChart } from "../components/LazyDashboardChart";
@@ -35,6 +37,7 @@ type Rectangle = { x: number; y: number; width: number; height: number };
 const newIndicatorId = "unconfigured";
 const manualValueId = "manual-value";
 const tagDataId = "tag-data";
+const tableDataId = "table-data";
 const sectionIndicatorId = (id: number) => `cep-section:${id}`;
 const isSectionIndicator = (id: string) => /^cep-section:[1-9]\d*$/.test(id);
 const lightBands = [
@@ -55,8 +58,8 @@ const rankingColumns = [
 ] as const;
 type RankingColumn = typeof rankingColumns[number]["id"];
 const defaultRankingColumns: RankingColumn[] = rankingColumns.filter(column => column.id !== "conformity").map(column => column.id);
-type Placement = { rankingColumns?: RankingColumn[]; id: string; size: number; height?: number; rect?: Rectangle; indicatorId?: string; title?: string; value?: string; unit?: string; tagVisualization?: TagVisualization; cepSettings?: CepCardSettings };
-type CardDraft = { rankingColumns: RankingColumn[]; id: string; title: string; contentId: string; value: string; unit: string; tagVisualization: TagVisualization; cepSettings: CepCardSettings };
+type Placement = { rankingColumns?: RankingColumn[]; id: string; size: number; height?: number; rect?: Rectangle; indicatorId?: string; title?: string; value?: string; unit?: string; tagVisualization?: TagVisualization; tableConfig?: DashboardTableConfig; cepSettings?: CepCardSettings };
+type CardDraft = { rankingColumns: RankingColumn[]; id: string; title: string; contentId: string; value: string; unit: string; tagVisualization: TagVisualization; tableConfig: DashboardTableConfig; cepSettings: CepCardSettings };
 const resizeEdges = ["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const;
 type ResizeEdge = typeof resizeEdges[number];
 type Gesture = {
@@ -73,6 +76,32 @@ type ShiftCode = "TM" | "TT" | "TN";
 type Period = { hours: number; shift?: ShiftCode; start: string; end: string; fixed: boolean };
 type Snapshot = { result: CepAnalysisResult; speed: CepVariableSeries | null; updatedAt: Date; scheduled?: boolean };
 const defaults: Period = { hours: 24, start: "", end: "", fixed: false };
+const AUTO_REFRESH_OPTIONS = [
+  { seconds: 0, label: "Auto-refresh: Desligado" },
+  { seconds: 60, label: "Auto-refresh: 1 min" },
+  { seconds: 300, label: "Auto-refresh: 5 min" },
+  { seconds: 600, label: "Auto-refresh: 10 min" },
+  { seconds: 900, label: "Auto-refresh: 15 min" },
+  { seconds: 1800, label: "Auto-refresh: 30 min" },
+] as const;
+
+function readAutoRefresh(key: string): number {
+  try {
+    const parsed = Number(localStorage.getItem(key) ?? "0");
+    return AUTO_REFRESH_OPTIONS.some(option => option.seconds === parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function computeRange(activePeriod: Period, now = new Date()): { startTime: string; endTime: string; relativePeriod: boolean } {
+  const range = activePeriod.fixed
+    ? resolveTimePeriod({ kind: "absolute", start: activePeriod.start, end: activePeriod.end, timezone: APPLICATION_TIMEZONE }, now)
+    : activePeriod.shift
+      ? shiftRange(activePeriod.shift, now)
+      : { startTime: new Date(now.getTime() - activePeriod.hours * 3600000).toISOString(), endTime: now.toISOString() };
+  return { ...range, relativePeriod: !activePeriod.fixed };
+}
 const layout = widgets.map(({ id, size }) => ({ id, size }));
 const number = new Intl.NumberFormat("pt-BR");
 const percent = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 2 });
@@ -159,7 +188,7 @@ function readLayout(key: string): Placement[] {
     const stored: Placement[] = raw.filter(item => item && typeof item.id === "string" && !item.id.startsWith("shape-"));
     if (new Set(stored.map(item => item.id)).size === stored.length
       && stored.every(item => (widgets.some(widget => widget.id === item.id) || item.id.startsWith("indicator-"))
-        && (item.indicatorId === undefined || item.indicatorId === newIndicatorId || item.indicatorId === manualValueId || item.indicatorId === tagDataId
+        && (item.indicatorId === undefined || item.indicatorId === newIndicatorId || item.indicatorId === manualValueId || item.indicatorId === tagDataId || item.indicatorId === tableDataId
           || isSectionIndicator(item.indicatorId) || widgets.some(widget => widget.id === item.indicatorId))
         && (item.title === undefined || typeof item.title === "string")
         && (item.value === undefined || typeof item.value === "string")
@@ -177,7 +206,12 @@ function readLayout(key: string): Placement[] {
 
 export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { dashboardId: string; editable: boolean; equipmentId?: number; name: string }) {
   const storageKey = `pi-rb3-grid:${dashboardId}`;
+  const refreshStorageKey = `pi-rb3-refresh:${dashboardId}`;
   const [placements, setPlacements] = useState(() => readLayout(storageKey));
+  const [autoRefreshSeconds, setAutoRefreshSeconds] = useState<number>(() => readAutoRefresh(refreshStorageKey));
+  const [refreshTick, setRefreshTick] = useState(0);
+  const lastRefreshAtRef = useRef<number>(Date.now());
+  const snapshotRefreshRef = useRef<(() => void) | null>(null);
   const [gridDraft, setGridDraft] = useState<Placement[] | null>(null);
   const [cardMenu, setCardMenu] = useState<{ item: Placement; x: number; y: number } | null>(null);
   const [cardDraft, setCardDraft] = useState<CardDraft | null>(null);
@@ -197,7 +231,8 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
   const [progress, setProgress] = useState<number | null>(null);
-  const [manual, setManual] = useState<{ period: Period } | null>(null);
+  const [manual, setManual] = useState<{ id: number; period: Period } | null>(null);
+  const consumedManualIdRef = useRef(0);
   const [notice, setNotice] = useState("");
   const [detail, setDetail] = useState<CepVariableResult | null>(null);
   const [detailPlot, setDetailPlot] = useState<CepVariableSeries | null>(null);
@@ -205,13 +240,57 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   const [indicatorRanking, setIndicatorRanking] = useState<{ id: string; title: string; base?: CepBase } | null>(null);
   const dashboard = useRef<HTMLDivElement>(null);
 
+  const updateAutoRefresh = useCallback((seconds: number) => {
+    setAutoRefreshSeconds(seconds);
+    lastRefreshAtRef.current = Date.now();
+    try {
+      localStorage.setItem(refreshStorageKey, String(seconds));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }, [refreshStorageKey]);
+
+  const triggerCardsRefresh = useCallback(() => {
+    lastRefreshAtRef.current = Date.now();
+    if (!period.fixed) {
+      setRange(computeRange(period, new Date()));
+    }
+    setRefreshTick(current => current + 1);
+    snapshotRefreshRef.current?.();
+  }, [period]);
+
   useEffect(() => {
+    if (autoRefreshSeconds <= 0 || gridDraft !== null) return;
+    const intervalMs = autoRefreshSeconds * 1000;
+    const runIfVisible = () => {
+      if (document.hidden) return;
+      triggerCardsRefresh();
+    };
+    const timer = window.setInterval(runIfVisible, intervalMs);
+    const onVisibilityChange = () => {
+      if (!document.hidden && Date.now() - lastRefreshAtRef.current >= intervalMs) {
+        triggerCardsRefresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [autoRefreshSeconds, gridDraft, triggerCardsRefresh]);
+
+  useEffect(() => {
+    const alreadyConsumedManual = Boolean(manual && manual.period === period && manual.id === consumedManualIdRef.current);
+    const sameResolvedEquipment = equipmentId === undefined || equipmentId === equipmentCache.current;
+    if (alreadyConsumedManual && sameResolvedEquipment) {
+      return;
+    }
     let disposed = false;
     let queryId: string | null = null;
     let terminal = false;
     let wake: (() => void) | undefined;
     let pollingTimer: number | undefined;
-    const calculate = manual?.period === period;
+    const calculate = Boolean(manual && manual.period === period && manual.id !== consumedManualIdRef.current);
     setProgress(calculate ? 0 : null);
     setLoadingSnapshot(!calculate && !period.fixed);
     setNotice("");
@@ -221,12 +300,8 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     let cacheTimer: number | undefined;
     async function load() {
       try {
-        const end = new Date();
-        const range = period.fixed
-          ? resolveTimePeriod({ kind: "absolute", start: period.start, end: period.end, timezone: APPLICATION_TIMEZONE }, end)
-          : period.shift ? shiftRange(period.shift, end)
-            : { startTime: new Date(end.getTime() - period.hours * 3600000).toISOString(), endTime: end.toISOString() };
-        setRange({ ...range, relativePeriod: !period.fixed });
+        const range = computeRange(period, new Date());
+        setRange(range);
         const selectedId = equipmentId ?? equipmentCache.current ?? (await equipmentsApi.list({ search: "RB3", page: 1, page_size: 200 }))
           .items.find(item => item.code.toUpperCase() === "RB3")?.id;
         if (disposed) return;
@@ -259,7 +334,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
           let lastSaved: string | undefined;
           let lastCoveredEnd: string | undefined;
           let hasSavedSnapshot = false;
-          async function readCached(id: number) {
+          async function readCached(id: number, reschedule = true) {
             try {
               const saved = await cepApi.getPanelSnapshot(id, period.shift ?? period.hours, lastSaved);
               if (disposed) return;
@@ -286,10 +361,15 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
             } finally {
               if (!disposed) {
                 setLoadingSnapshot(false);
-                cacheTimer = window.setTimeout(() => void readCached(id), 60000);
+                if (reschedule) {
+                  cacheTimer = window.setTimeout(() => void readCached(id), 60000);
+                }
               }
             }
           }
+          snapshotRefreshRef.current = () => {
+            if (!disposed) void readCached(selectedId, false);
+          };
           await readCached(selectedId);
           return;
         }
@@ -314,6 +394,9 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         if (disposed) {
           void cepApi.cancelAnalysis(queryId).catch(() => {});
           return;
+        }
+        if (manual) {
+          consumedManualIdRef.current = manual.id;
         }
         while (!disposed) {
           const status = await cepApi.getStatus(queryId);
@@ -351,6 +434,9 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         if (!disposed) setError(reason instanceof Error ? reason.message : "Não foi possível atualizar o painel.");
       } finally {
         if (!disposed) {
+          if (calculate && manual) {
+            consumedManualIdRef.current = manual.id;
+          }
           setProgress(null);
           setLoadingSnapshot(false);
         }
@@ -359,6 +445,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     void load();
     return () => {
       disposed = true;
+      snapshotRefreshRef.current = null;
       window.clearTimeout(pollingTimer);
       window.clearTimeout(cacheTimer);
       wake?.();
@@ -520,9 +607,10 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     setCardDraft({
       rankingColumns: item.rankingColumns ?? defaultRankingColumns,
       cepSettings: item.cepSettings ?? { goal: String(indicator?.target ?? ""), light: defaultLight },
-      id: item.id, title: item.title ?? "", contentId: availableWidgets.some(widget => widget.id === contentId) || [manualValueId, tagDataId].includes(contentId)
+      id: item.id, title: item.title ?? "", contentId: availableWidgets.some(widget => widget.id === contentId) || [manualValueId, tagDataId, tableDataId].includes(contentId)
         ? contentId : newIndicatorId,
       value: item.value ?? "", unit: item.unit ?? "", tagVisualization: item.tagVisualization ?? emptyTagVisualization,
+      tableConfig: item.tableConfig ?? emptyDashboardTableConfig,
     });
   }
 
@@ -704,10 +792,22 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
       ? `${dateTime.format(new Date(snapshot.result.summary.period_start))} a ${dateTime.format(new Date(snapshot.result.summary.period_end))} · ${snapshot.scheduled ? "Referência automática" : "Calculado em"}: ${dateTime.format(snapshot.updatedAt)}`
       : period.shift ? `Turno ${period.shift} · ${period.shift === "TM" ? "07:00–15:00" : period.shift === "TT" ? "15:00–23:00" : "23:00–07:00"}`
         : period.fixed ? "Período fixo selecionado" : period.hours === 720 ? "Últimos 30 dias" : period.hours === 168 ? "Últimos 7 dias" : `Últimas ${period.hours} horas`}
-      actions={<div className="d-flex flex-wrap gap-2">
+      actions={<div className="d-flex flex-wrap align-items-center gap-2">
+        <Form.Select
+          size="sm"
+          aria-label="Atualização automática"
+          style={{ width: "auto" }}
+          value={autoRefreshSeconds}
+          onChange={event => updateAutoRefresh(Number(event.target.value))}
+        >
+          {AUTO_REFRESH_OPTIONS.map(option => (
+            <option key={option.seconds} value={option.seconds}>{option.label}</option>
+          ))}
+        </Form.Select>
+        <Button variant="outline-secondary" title="Atualizar dados dos cartões agora" onClick={triggerCardsRefresh}>Atualizar</Button>
         <Button variant="outline-secondary" disabled={progress !== null || Boolean(period.shift && period.shift !== activeShift())}
           title={period.shift && period.shift !== activeShift() ? "O turno só é calculado enquanto está em produção." : undefined}
-          onClick={() => setManual({ period })}>Calcular</Button>
+          onClick={() => setManual(current => ({ id: (current?.id ?? 0) + 1, period }))}>Calcular</Button>
         <Button variant="outline-secondary" onClick={() => { setFilterError(""); setFilterDraft(period); }}>Filtrar</Button>
         {editable && !gridDraft && <Button variant="primary" onClick={() => setGridDraft(placements)}>Editar grade</Button>}
         <Button variant="outline-secondary" onClick={() => {
@@ -735,7 +835,8 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
           const resolvedWidgetId = resolveIndicator(item.indicatorId ?? item.id);
           const isCepKpi = resolvedWidgetId === "overall" || resolvedWidgetId === "speed" || isSectionIndicator(resolvedWidgetId);
           const tagConfig = item.indicatorId === tagDataId ? item.tagVisualization : undefined;
-          const title = item.title || widget?.title || (tagConfig ? dashboardVisualizations[tagConfig.kind] : item.indicatorId === manualValueId ? "Valor" : "Indicador");
+          const tableConfig = item.indicatorId === tableDataId ? item.tableConfig : undefined;
+          const title = item.title || widget?.title || tableConfig?.tableName || (tagConfig ? dashboardVisualizations[tagConfig.kind] : item.indicatorId === manualValueId ? "Valor" : "Indicador");
           const rect = freeLayout ? item.rect : undefined;
           return <section data-widget-id={item.id} className={`rb3-widget ${isCepKpi && !gridDraft ? "rb3-widget--clickable" : ""}`} key={item.id}
             role={isCepKpi && !gridDraft ? "button" : undefined}
@@ -775,7 +876,9 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
                 }}><i className="bi bi-grip-horizontal" aria-hidden="true" /></button>}
             </header>
             <div className="rb3-widget-body">{tagConfig && range ? <DashboardTagVisualization config={tagConfig}
-              start={range.startTime} end={range.endTime} relativePeriod={range.relativePeriod} height={rect ? Math.max(100, rect.height - 65) : 235} />
+              start={range.startTime} end={range.endTime} relativePeriod={range.relativePeriod} refreshTick={refreshTick} height={rect ? Math.max(100, rect.height - 65) : 235} />
+              : tableConfig && (!tableConfig.followDashboardPeriod || range) ? <DashboardTableView config={tableConfig}
+                start={range?.startTime} end={range?.endTime} refreshTick={refreshTick} height={rect ? Math.max(100, rect.height - 65) : 235} />
               : loadingSnapshot && !snapshot && (widget || isCepKpi)
                 ? <div className="placeholder-glow" aria-hidden="true"><span className="placeholder col-7 rounded" /></div>
               : widget ? content(widget, rect?.height, item.cepSettings, item.rankingColumns)
@@ -819,7 +922,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
       </div>
     </div>}
     {cardDraft && <CardEditor key={cardDraft.id} initialDraft={cardDraft}
-      cepIndicators={cepIndicators} onClose={() => setCardDraft(null)}
+      cepIndicators={cepIndicators} defaultEquipmentId={resolvedEquipmentId} onClose={() => setCardDraft(null)}
       onApply={draft => {
         setGridDraft(current => current?.map(item => item.id === draft.id ? {
           ...item, title: draft.title.trim() || undefined, indicatorId: draft.contentId,
@@ -828,6 +931,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
           rankingColumns: draft.contentId === "ranking" ? draft.rankingColumns : item.rankingColumns,
           cepSettings: cepIndicators.some(widget => widget.id === draft.contentId) ? draft.cepSettings : undefined,
           tagVisualization: draft.contentId === tagDataId ? draft.tagVisualization : undefined,
+          tableConfig: draft.contentId === tableDataId ? draft.tableConfig : undefined,
         } : item) ?? null);
         setCardDraft(null);
       }} />}
@@ -1090,9 +1194,10 @@ const RankingCard = memo(function RankingCard({ ranked, sectionNames, height, se
   </>;
 });
 
-function CardEditor({ initialDraft, cepIndicators, onApply, onClose }: {
+function CardEditor({ initialDraft, cepIndicators, defaultEquipmentId, onApply, onClose }: {
   initialDraft: CardDraft;
   cepIndicators: Array<{ id: string; title: string; target?: number }>;
+  defaultEquipmentId?: number;
   onApply: (draft: CardDraft) => void;
   onClose: () => void;
 }) {
@@ -1104,13 +1209,14 @@ function CardEditor({ initialDraft, cepIndicators, onApply, onClose }: {
     : isCepIndicator ? "cep-indicator" : cardDraft.contentId;
 
 
-  return <Modal show onHide={onClose}>
+  return <Modal show onHide={onClose} size={cardDraft.contentId === tableDataId ? "lg" : undefined}>
     <Form onSubmit={event => {
       event.preventDefault();
       const config = cardDraft.tagVisualization;
       if (cardDraft.contentId === tagDataId && (!config.equipmentId || !config.tagId
         || (config.kind !== "scatter" && config.extraTagIds?.some(id => !id))
         || (config.kind === "scatter" && (!config.secondaryTagId || config.tagId === config.secondaryTagId)))) return;
+      if (cardDraft.contentId === tableDataId && !isValidDashboardTableConfig(cardDraft.tableConfig)) return;
       onApply(cardDraft);
     }}>
       <Modal.Header closeButton><Modal.Title>Editar cartão</Modal.Title></Modal.Header>
@@ -1138,6 +1244,7 @@ function CardEditor({ initialDraft, cepIndicators, onApply, onClose }: {
             <option value={manualValueId}>Valor manual</option>
             <option value="cep-indicator">Indicador CEP</option>
             <option value={tagDataId}>Visualização de dados</option>
+            <option value={tableDataId}>Tabela de banco</option>
             <option value="process-panel">Painel de processos</option>
           </Form.Select>
         </Form.Group>
@@ -1228,6 +1335,9 @@ function CardEditor({ initialDraft, cepIndicators, onApply, onClose }: {
         })()}
         {cardDraft.contentId === tagDataId && <DashboardTagFields value={cardDraft.tagVisualization}
           onChange={tagVisualization => setCardDraft({ ...cardDraft, tagVisualization })} />}
+        {cardDraft.contentId === tableDataId && <DashboardTableFields value={cardDraft.tableConfig}
+          defaultEquipmentId={defaultEquipmentId}
+          onChange={tableConfig => setCardDraft({ ...cardDraft, tableConfig })} />}
         {cardDraft.contentId === manualValueId && <div className="row g-2">
           <Form.Group className="col" controlId="rb3-card-value">
             <Form.Label>Valor</Form.Label>
@@ -1243,7 +1353,9 @@ function CardEditor({ initialDraft, cepIndicators, onApply, onClose }: {
       </Modal.Body>
       <Modal.Footer>
         <Button variant="outline-secondary" onClick={onClose}>Cancelar</Button>
-        <Button type="submit">Aplicar ao cartão</Button>
+        <Button type="submit" disabled={cardDraft.contentId === tableDataId && !isValidDashboardTableConfig(cardDraft.tableConfig)}>
+          Aplicar ao cartão
+        </Button>
       </Modal.Footer>
     </Form>
   </Modal>;

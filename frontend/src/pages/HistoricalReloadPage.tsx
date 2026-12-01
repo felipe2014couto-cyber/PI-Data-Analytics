@@ -3,8 +3,9 @@ import { Alert, Badge, Button, ButtonGroup, Card, Form, ProgressBar, Table } fro
 import { useSearchParams } from "react-router-dom";
 
 import { equipmentsApi, historicalReloadApi, piTagsApi, sectionsApi } from "../api";
+import { ApiError } from "../api/http";
 import { SipReloadPanel } from "./SipReloadPanel";
-import type { HistoricalReloadJob, HistoricalReloadRequest, HistoricalReloadSummary, PiTag, Section } from "../types";
+import type { HistoricalReloadCounts, HistoricalReloadJob, HistoricalReloadRequest, HistoricalReloadSummary, PiTag, Section } from "../types";
 
 const SELECTABLE_STATUSES = ["PENDING", "RUNNING", "PAUSED", "FAILED"];
 
@@ -152,7 +153,9 @@ function groupReloadJobs(jobs: HistoricalReloadJob[]): HistoricalReloadGroup[] {
 }
 
 function isoFromInput(value: string): string {
-  return new Date(value).toISOString();
+  if (!value) return "";
+  const normalized = value.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(value) ? value : `${value}Z`;
+  return new Date(normalized).toISOString();
 }
 
 function inputFromIso(value: string | null): string {
@@ -170,12 +173,14 @@ export function HistoricalReloadPage() {
   const [tagId, setTagId] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
-  const [missingOnly, setMissingOnly] = useState(false);
+  const [missingOnly, setMissingOnly] = useState(true);
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "paused" | "failed" | "completed">("all");
   const [tags, setTags] = useState<PiTag[]>([]);
   const [sections, setSections] = useState<Section[]>([]);
   const [equipmentNames, setEquipmentNames] = useState<Record<number, string>>({});
   const [tagsLoading, setTagsLoading] = useState(false);
   const [jobs, setJobs] = useState<HistoricalReloadJob[]>([]);
+  const [counts, setCounts] = useState<HistoricalReloadCounts | null>(null);
   const [selectedJobIds, setSelectedJobIds] = useState<Set<number>>(new Set());
   const [currentReloadJobIds, setCurrentReloadJobIds] = useState<Set<number>>(new Set());
   const [summary, setSummary] = useState<HistoricalReloadSummary | null>(null);
@@ -183,6 +188,7 @@ export function HistoricalReloadPage() {
   const [message, setMessage] = useState<string | null>(null);
   const [sortField, setSortField] = useState<SortField>("id");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
+  const summaryTickRef = useRef(0);
 
   const [menu, setMenu] = useState<{ ids: number[]; x: number; y: number } | null>(null);
   useEffect(() => {
@@ -197,14 +203,35 @@ export function HistoricalReloadPage() {
     };
   }, [menu]);
 
-  const load = async () => {
+  const load = async (includeSummary = true) => {
     try {
-      const [nextJobs, nextSummary] = await Promise.all([historicalReloadApi.list(), historicalReloadApi.summary()]);
-      setJobs(nextJobs); setSummary(nextSummary); setError(null);
+      const listPromise = historicalReloadApi.list(
+        statusFilter === "all" ? undefined : { limit: 500, status_filter: statusFilter },
+      );
+      const countsPromise = typeof historicalReloadApi.counts === "function"
+        ? historicalReloadApi.counts()
+        : Promise.resolve(null);
+      const summaryPromise = includeSummary
+        ? historicalReloadApi.summary()
+        : Promise.resolve(null);
+      const [nextJobs, nextCounts, nextSummary] = await Promise.all([listPromise, countsPromise, summaryPromise]);
+      setJobs(nextJobs);
+      if (nextCounts) setCounts(nextCounts);
+      if (nextSummary) setSummary(nextSummary);
+      setError(null);
       setSelectedJobIds((previous) => new Set([...previous].filter((id) => nextJobs.some((job) => job.id === id && SELECTABLE_STATUSES.includes(job.status)))));
     } catch { setError("Não foi possível carregar o estado das recargas."); }
   };
-  useEffect(() => { void load(); const timer = window.setInterval(() => void load(), 10000); return () => window.clearInterval(timer); }, []);
+  useEffect(() => {
+    summaryTickRef.current = 0;
+    void load(true);
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      summaryTickRef.current = (summaryTickRef.current + 1) % 6;
+      void load(summaryTickRef.current === 0);
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [statusFilter]);
 
   useEffect(() => {
     setTagsLoading(true);
@@ -244,6 +271,9 @@ export function HistoricalReloadPage() {
     }
   }, [tagId, tags]);
 
+  const tagsById = useMemo(() => new Map(tags.map((item) => [item.id, item])), [tags]);
+  const sectionsById = useMemo(() => new Map(sections.map((item) => [item.id, item])), [sections]);
+
   const filteredSections = useMemo(() => {
     return sections.filter((sec) => !equipmentId || sec.equipment_id === Number(equipmentId));
   }, [sections, equipmentId]);
@@ -251,25 +281,49 @@ export function HistoricalReloadPage() {
   const filteredTags = useMemo(() => {
     return tags.filter((tag) => !equipmentId || tag.equipment_id === Number(equipmentId));
   }, [tags, equipmentId]);
-  const jobGroups = groupReloadJobs(jobs);
+  const jobGroups = useMemo(() => groupReloadJobs(jobs), [jobs]);
+
+function resolveEquipmentLabel(
+  job: HistoricalReloadJob,
+  tag: PiTag | undefined,
+  equipmentNames: Record<number, string>,
+): string {
+  if (tag) return equipmentNames[tag.equipment_id] ?? `#${tag.equipment_id}`;
+  return job.equipment_name || "—";
+}
+
+function resolveSectionLabel(
+  job: HistoricalReloadJob,
+  tag: PiTag | undefined,
+  sectionsById: Map<number, Section>,
+): string {
+  if (tag?.section_id) return sectionsById.get(tag.section_id)?.name || "";
+  return job.section_name || "";
+}
+
+function resolveTagLabel(job: HistoricalReloadJob, tag: PiTag | undefined): string {
+  if (tag) return `${tag.display_name} (${tag.pi_tag_name})`;
+  if (job.tag_display_name && job.tag_name) return `${job.tag_display_name} (${job.tag_name})`;
+  return job.tag_display_name || job.tag_name || String(job.tag_id);
+}
 
   const sortedJobGroups = useMemo(() => {
     return [...jobGroups].sort((a, b) => {
       let cmp = 0;
       switch (sortField) {
         case "equipment": {
-          const tagA = tags.find((t) => t.id === a.representative.tag_id);
-          const tagB = tags.find((t) => t.id === b.representative.tag_id);
-          const eqA = tagA ? (equipmentNames[tagA.equipment_id] ?? `#${tagA.equipment_id}`) : "";
-          const eqB = tagB ? (equipmentNames[tagB.equipment_id] ?? `#${tagB.equipment_id}`) : "";
-          cmp = eqA.localeCompare(eqB, "pt-BR", { sensitivity: "base", numeric: true });
+          const tagA = tagsById.get(a.representative.tag_id);
+          const tagB = tagsById.get(b.representative.tag_id);
+          const eqA = resolveEquipmentLabel(a.representative, tagA, equipmentNames);
+          const eqB = resolveEquipmentLabel(b.representative, tagB, equipmentNames);
+          cmp = (eqA === "—" ? "" : eqA).localeCompare(eqB === "—" ? "" : eqB, "pt-BR", { sensitivity: "base", numeric: true });
           break;
         }
         case "tag": {
-          const tagA = tags.find((t) => t.id === a.representative.tag_id);
-          const tagB = tags.find((t) => t.id === b.representative.tag_id);
-          const nameA = tagA ? `${tagA.display_name} (${tagA.pi_tag_name})` : String(a.representative.tag_id);
-          const nameB = tagB ? `${tagB.display_name} (${tagB.pi_tag_name})` : String(b.representative.tag_id);
+          const tagA = tagsById.get(a.representative.tag_id);
+          const tagB = tagsById.get(b.representative.tag_id);
+          const nameA = resolveTagLabel(a.representative, tagA);
+          const nameB = resolveTagLabel(b.representative, tagB);
           cmp = nameA.localeCompare(nameB, "pt-BR", { sensitivity: "base", numeric: true });
           break;
         }
@@ -344,15 +398,18 @@ export function HistoricalReloadPage() {
   const activeGroups = jobGroups.filter((group) => group.cancellableJobs.length > 0);
   const processingGroups = jobGroups.filter(group => group.isActivelyProcessing);
   const processingLabels = processingGroups.map(({ representative }) => {
-    const tag = tags.find(item => item.id === representative.tag_id);
-    return tag ? `#${representative.id} ${tag.display_name}` : `#${representative.id}`;
+    const tag = tagsById.get(representative.tag_id);
+    const label = tag?.display_name || representative.tag_display_name || representative.tag_name;
+    return label ? `#${representative.id} ${label}` : `#${representative.id}`;
   });
   const selectableJobs = jobs.filter(job => SELECTABLE_STATUSES.includes(job.status));
   const pauseIds = activeJobs.filter(job => job.status !== "PAUSED" && selectedJobIds.has(job.id)).map(job => job.id);
   const resumeIds = activeJobs.filter(job => job.status === "PAUSED" && selectedJobIds.has(job.id)).map(job => job.id);
   const retryIds = selectableJobs.filter(job => job.status === "FAILED" && selectedJobIds.has(job.id)).map(job => job.id);
+  const cancellableSelectedIds = activeJobs.filter(job => selectedJobIds.has(job.id)).map(job => job.id);
   const allSelected = selectableJobs.length > 0 && selectableJobs.every(job => selectedJobIds.has(job.id));
-  const selectedGroupCount = activeGroups.filter((group) => group.cancellableJobs.some((job) => selectedJobIds.has(job.id))).length;
+  const hasPausedJobs = (counts?.paused ?? 0) > 0 || jobs.some((job) => job.status === "PAUSED");
+  const hasFailedOrPartialJobs = (counts?.failed ?? 0) > 0 || jobs.some((job) => job.status === "FAILED" || job.status === "PARTIAL");
   const progressJobs = currentReloadJobIds.size
     ? jobs.filter((job) => currentReloadJobIds.has(job.id))
     : activeJobs;
@@ -386,16 +443,22 @@ export function HistoricalReloadPage() {
       setError("Informe o período em UTC.");
       return;
     }
+    const startMs = Date.parse(isoFromInput(start));
+    const endMs = Date.parse(isoFromInput(end));
     const nowMs = Date.now() + 60000;
-    if (new Date(start).getTime() > nowMs) {
+    if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
+      setError("Informe datas válidas em UTC.");
+      return;
+    }
+    if (startMs > nowMs) {
       setError("A data de início não pode ser no futuro.");
       return;
     }
-    if (new Date(end).getTime() > nowMs) {
+    if (endMs > nowMs) {
       setError("A data de término não pode ser no futuro.");
       return;
     }
-    if (new Date(start).getTime() >= new Date(end).getTime()) {
+    if (startMs >= endMs) {
       setError("A data inicial deve ser anterior à data final.");
       return;
     }
@@ -447,9 +510,13 @@ export function HistoricalReloadPage() {
       setMessage(created.length
         ? `${created.length} intervalo(s) na fila para ${new Set(created.map((job) => job.tag_id)).size} tag(s).`
         : "O período selecionado já tem cobertura completa.");
-      await load();
-    } catch {
-      setError("Recarga rejeitada. Verifique o período UTC, a seleção e o limite de um ano.");
+      await load(true);
+    } catch (reason) {
+      setError(
+        reason instanceof ApiError && reason.message
+          ? reason.message
+          : "Recarga rejeitada. Verifique o período UTC, a seleção e o limite de um ano."
+      );
     }
   };
 
@@ -510,24 +577,54 @@ export function HistoricalReloadPage() {
     try {
       const result = await historicalReloadApi.clearTerminal();
       setMessage(`${result.deleted} job(s) concluído(s)/cancelado(s) removido(s).`);
-      await load();
+      await load(true);
     } catch { setError("Não foi possível limpar os jobs finalizados."); }
   };
 
-  const removeJob = async (job: HistoricalReloadJob) => {
-    if (["PENDING", "RUNNING", "PAUSED"].includes(job.status)) return;
-    if (!window.confirm(`Remover somente o registro da recarga #${job.id}? As amostras históricas e a cobertura serão preservadas.`)) return;
+  const clearPaused = async () => {
+    if (!window.confirm("Remover todos os jobs PAUSED da fila (além de concluídos e cancelados)? Amostras e cobertura não serão alterados.")) return;
     setError(null); setMessage(null);
     try {
-      await historicalReloadApi.deleteJob(job.id);
-      setJobs((previous) => previous.filter((item) => item.id !== job.id));
+      const result = await historicalReloadApi.clearTerminal({ include_paused: true });
+      setMessage(`${result.deleted} job(s) removido(s) da fila.`);
+      await load(true);
+    } catch { setError("Não foi possível limpar os jobs pausados."); }
+  };
+
+  const clearFailedAndPartial = async () => {
+    if (!window.confirm("Remover todos os jobs FAILED e PARTIAL (além de concluídos e cancelados)? Amostras e cobertura já gravados serão preservados.")) return;
+    setError(null); setMessage(null);
+    try {
+      const result = await historicalReloadApi.clearTerminal({ include_failed: true });
+      setMessage(`${result.deleted} job(s) falho(s)/parcial(is) removido(s).`);
+      await load(true);
+    } catch { setError("Não foi possível limpar os jobs falhos/parciais."); }
+  };
+
+  const removeGroup = async (group: HistoricalReloadGroup) => {
+    const removable = group.jobs.filter((item) => !["PENDING", "RUNNING", "PAUSED"].includes(item.status));
+    if (!removable.length) return;
+    const rep = group.representative;
+    const prompt = removable.length === 1
+      ? `Remover somente o registro da recarga #${rep.id}? As amostras históricas e a cobertura serão preservadas.`
+      : `Remover os ${removable.length} registros deste grupo (a partir de #${rep.id})? As amostras históricas e a cobertura serão preservadas.`;
+    if (!window.confirm(prompt)) return;
+    setError(null); setMessage(null);
+    try {
+      await Promise.all(removable.map((item) => historicalReloadApi.deleteJob(item.id)));
+      const removedIds = new Set(removable.map((item) => item.id));
+      setJobs((previous) => previous.filter((item) => !removedIds.has(item.id)));
       setSelectedJobIds((previous) => {
         const next = new Set(previous);
-        next.delete(job.id);
+        removedIds.forEach((id) => next.delete(id));
         return next;
       });
-      setMessage(`Registro da recarga #${job.id} removido. Amostras históricas e cobertura foram preservadas.`);
-    } catch { setError(`Não foi possível remover o registro da recarga #${job.id}.`); }
+      setMessage(
+        removable.length === 1
+          ? `Registro da recarga #${rep.id} removido. Amostras históricas e cobertura foram preservadas.`
+          : `${removable.length} registros removidos. Amostras históricas e cobertura foram preservadas.`
+      );
+    } catch { setError(`Não foi possível remover o registro da recarga #${rep.id}.`); }
   };
 
   return <>
@@ -722,6 +819,23 @@ export function HistoricalReloadPage() {
             <option value="status_desc">Status (Finalizados primeiro)</option>
           </Form.Select>
         </div>
+        <Form.Label htmlFor="status-filter-select" className="mb-0 text-muted small text-nowrap ms-2">
+          Status:
+        </Form.Label>
+        <Form.Select
+          id="status-filter-select"
+          size="sm"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
+          style={{ width: "auto", fontSize: "0.85rem" }}
+          aria-label="Filtrar recargas por status"
+        >
+          <option value="all">{counts ? `Todos (${counts.total})` : "Todos"}</option>
+          <option value="active">{counts ? `Ativos (${counts.active})` : "Ativos"}</option>
+          <option value="paused">{counts ? `Pausados (${counts.paused})` : "Pausados"}</option>
+          <option value="failed">{counts ? `Falhos/Parciais (${counts.failed})` : "Falhos/Parciais"}</option>
+          <option value="completed">{counts ? `Finalizados (${counts.completed})` : "Finalizados"}</option>
+        </Form.Select>
       </div>
       <div className="d-flex gap-2 flex-wrap justify-content-end">
         <Button size="sm" variant="outline-secondary" onClick={toggleSelectAll} disabled={!selectableJobs.length}>{allSelected ? "Desmarcar todos" : "Selecionar todos"}</Button>
@@ -745,12 +859,18 @@ export function HistoricalReloadPage() {
           disabled={!resumeIds.length || resuming}>
           {resuming ? "Retomando…" : `Continuar selecionadas (${resumeIds.length})`}
         </Button>
-        <Button size="sm" variant="outline-danger" onClick={() => void cancelSelected()} disabled={!selectedGroupCount}>Cancelar selecionados ({selectedGroupCount})</Button>
+        <Button size="sm" variant="outline-danger" onClick={() => void cancelSelected()} disabled={!cancellableSelectedIds.length}>Cancelar selecionados ({cancellableSelectedIds.length})</Button>
         <Button size="sm" variant="outline-primary" onClick={() => void controlReload("retry", retryIds)}
           disabled={!retryIds.length || retryingJobId !== null}>
           {retryingJobId !== null ? "Reenfileirando…" : `Tentar novamente (${retryIds.length})`}
         </Button>
         <Button size="sm" variant="outline-secondary" onClick={() => void clearTerminal()}>Limpar concluídos/cancelados</Button>
+        {hasFailedOrPartialJobs && (
+          <Button size="sm" variant="outline-secondary" onClick={() => void clearFailedAndPartial()}>Limpar falhos/parciais</Button>
+        )}
+        {hasPausedJobs && (
+          <Button size="sm" variant="outline-warning" onClick={() => void clearPaused()}>Limpar pausados</Button>
+        )}
       </div>
     </Card.Header><Card.Body>
       {progressJobs.length ? (
@@ -807,7 +927,7 @@ export function HistoricalReloadPage() {
         <tbody>
           {sortedJobGroups.map((group) => {
             const job = group.representative;
-            const tag = tags.find((item) => item.id === job.tag_id);
+            const tag = tagsById.get(job.tag_id);
             const cancellable = group.cancellableJobs.length > 0;
             const percent = Math.max(0, Math.min(100, group.progressPercent));
             const isActivelyProcessing = Boolean(group.isActivelyProcessing);
@@ -817,6 +937,9 @@ export function HistoricalReloadPage() {
             const isFailed = group.status === "FAILED";
             const selectable = group.jobs.filter(item => SELECTABLE_STATUSES.includes(item.status));
             const isCancelled = group.status === "CANCELLED";
+            const errorDetails = group.jobs.map(item => item.error_message).filter(Boolean).join("\n");
+            const nextAttempt = group.jobs.find(item => item.next_attempt_at && Date.parse(item.next_attempt_at) > Date.now())?.next_attempt_at ?? null;
+            const matStatus = job.materialization_status;
             const variant = isCompleted
               ? "success"
               : isActivelyProcessing
@@ -845,14 +968,22 @@ export function HistoricalReloadPage() {
                 <td>{selectable.length > 0 ? <Form.Check type="checkbox" checked={selectable.every((item) => selectedJobIds.has(item.id))} onChange={() => toggleGroupSelection(selectable)} aria-label={`Selecionar recarga ${job.id}`} /> : null}</td>
                 <td>#{job.id}</td>
                 <td>
-                  {tag ? (equipmentNames[tag.equipment_id] ?? `#${tag.equipment_id}`) : "—"}
-                  {tag?.section_id ? (
-                    <div className="text-muted" style={{ fontSize: "0.75rem" }}>
-                      {sections.find((s) => s.id === tag.section_id)?.name || ""}
-                    </div>
-                  ) : null}
+                  {resolveEquipmentLabel(job, tag, equipmentNames)}
+                  {(() => {
+                    const secLabel = resolveSectionLabel(job, tag, sectionsById);
+                    return secLabel ? (
+                      <div className="text-muted" style={{ fontSize: "0.75rem" }}>
+                        {secLabel}
+                      </div>
+                    ) : null;
+                  })()}
                 </td>
-                <td>{tag ? `${tag.display_name} (${tag.pi_tag_name})` : job.tag_id}</td>
+                <td>
+                  {resolveTagLabel(job, tag)}
+                  {(job.tag_active === false || (!tag && Boolean(job.tag_name || job.tag_display_name))) && (
+                    <Badge bg="secondary" className="ms-1">Inativa</Badge>
+                  )}
+                </td>
                 <td>
                   <div className="d-flex align-items-center gap-2" style={{ minWidth: "130px" }}>
                     <ProgressBar
@@ -897,11 +1028,50 @@ export function HistoricalReloadPage() {
                   ) : (
                     <Badge bg="secondary">{group.status}</Badge>
                   )}
+                  {matStatus && !["NOT_REQUESTED", "COMPLETED"].includes(matStatus) && (
+                    <Badge
+                      bg={matStatus === "FAILED" ? "danger" : "light"}
+                      text={matStatus === "FAILED" ? undefined : "dark"}
+                      className="ms-1 border"
+                      title={job.materialization_error ?? undefined}
+                    >
+                      CAGG: {matStatus}
+                    </Badge>
+                  )}
+                  {isFailed && errorDetails && (
+                    <div className="text-danger small mt-1" style={{ maxWidth: 260, whiteSpace: "pre-wrap" }}>
+                      {errorDetails}
+                    </div>
+                  )}
+                  {nextAttempt && (
+                    <div className="text-muted small">
+                      Próxima tentativa: {new Date(nextAttempt).toLocaleTimeString()}
+                    </div>
+                  )}
                 </td>
                 <td>{group.status === "PARTIAL" && <details className="mb-1">
                   <summary>Ver trechos pulados (UTC)</summary>
-                  <pre className="small mb-0" style={{ whiteSpace: "pre-wrap" }}>{group.jobs.map(item => item.error_message).filter(Boolean).join("\n")}</pre>
-                </details>}{group.jobs.some(item => item.stage === "FOCUS") && <Badge bg="info" className="me-2">Até concluir</Badge>}{group.jobs.some(item => item.stage === "RUN_NOW") && <Badge bg="primary" className="me-2">Início imediato</Badge>}{group.jobs.some(item => item.stage === "PRIORITY") && <Badge bg="info" className="me-2">Prioridade</Badge>}{cancellable ? <Button size="sm" variant="outline-danger" onClick={() => void cancelGroup(group)}>Cancelar</Button> : <Button size="sm" variant="outline-secondary" aria-label={`Remover job #${job.id}`} onClick={() => void removeJob(job)}>Remover</Button>}</td>
+                  <pre className="small mb-0" style={{ whiteSpace: "pre-wrap" }}>{errorDetails}</pre>
+                </details>}{group.jobs.some(item => item.stage === "FOCUS") && <Badge bg="info" className="me-2">Até concluir</Badge>}{group.jobs.some(item => item.stage === "RUN_NOW") && <Badge bg="primary" className="me-2">Início imediato</Badge>}{group.jobs.some(item => item.stage === "PRIORITY") && <Badge bg="info" className="me-2">Prioridade</Badge>}{cancellable ? <span className="d-inline-flex gap-1">
+                  <Button
+                    size="sm"
+                    variant="outline-secondary"
+                    aria-label={`Opções do job #${job.id}`}
+                    title="Opções do job"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      setMenu({
+                        ids: group.cancellableJobs.map((item) => item.id),
+                        x: Math.max(0, Math.min(rect.left, window.innerWidth - 190)),
+                        y: Math.max(0, Math.min(rect.bottom + 4, window.innerHeight - 195)),
+                      });
+                    }}
+                  >
+                    ⋮
+                  </Button>
+                  <Button size="sm" variant="outline-danger" onClick={() => void cancelGroup(group)}>Cancelar</Button>
+                </span> : <Button size="sm" variant="outline-secondary" aria-label={`Remover job #${job.id}`} onClick={() => void removeGroup(group)}>Remover</Button>}</td>
               </tr>
             );
           })}

@@ -450,8 +450,109 @@ describe("HistoricalReloadPage Sorting", () => {
           section_id: 1,
           mode: "recorded",
           all_active: false,
+          start_time: "2026-09-01T00:00:00.000Z",
+          end_time: "2026-09-02T00:00:00.000Z",
         })
       );
+    });
+  });
+
+  it("displays FAILED job error messages and removes all terminal jobs in a grouped row", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.mocked(historicalReloadApi.deleteJob).mockResolvedValue(undefined);
+    vi.mocked(historicalReloadApi.list).mockResolvedValue([
+      {
+        id: 2001,
+        tag_id: 10,
+        mode: "recorded",
+        target_start: "2026-09-01T00:00:00Z",
+        target_end: "2026-09-01T06:00:00Z",
+        next_start: "2026-09-01T00:00:00Z",
+        status: "FAILED",
+        stage: "FAILED",
+        progress_percent: 0,
+        attempts: 1,
+        error_message: "PI_NOT_FOUND: Point not found on PIMS",
+        lease_owner: null,
+        lease_expires_at: null,
+        heartbeat_at: null,
+        next_attempt_at: null,
+        created_at: "2026-09-02T00:00:00Z",
+        updated_at: "2026-09-02T00:00:00Z",
+      },
+      {
+        id: 2002,
+        tag_id: 10,
+        mode: "recorded",
+        target_start: "2026-09-01T06:00:00Z",
+        target_end: "2026-09-01T12:00:00Z",
+        next_start: "2026-09-01T06:00:00Z",
+        status: "FAILED",
+        stage: "FAILED",
+        progress_percent: 0,
+        attempts: 1,
+        error_message: "PI_NOT_FOUND: Point not found on PIMS",
+        lease_owner: null,
+        lease_expires_at: null,
+        heartbeat_at: null,
+        next_attempt_at: null,
+        created_at: "2026-09-02T00:00:01Z",
+        updated_at: "2026-09-02T00:00:01Z",
+      },
+    ]);
+
+    render(<MemoryRouter><HistoricalReloadPage /></MemoryRouter>);
+
+    expect(await screen.findByText(/PI_NOT_FOUND: Point not found on PIMS/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remover job #2001" }));
+
+    await waitFor(() => {
+      expect(historicalReloadApi.deleteJob).toHaveBeenCalledTimes(2);
+      expect(historicalReloadApi.deleteJob).toHaveBeenCalledWith(2001);
+      expect(historicalReloadApi.deleteJob).toHaveBeenCalledWith(2002);
+    });
+  });
+
+  it("renders metadata and Inativa badge for inactive tags and clears failed/partial jobs", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.mocked(historicalReloadApi.clearTerminal).mockResolvedValue({ deleted: 1 });
+    vi.mocked(historicalReloadApi.list).mockResolvedValue([
+      {
+        id: 19506,
+        tag_id: 184,
+        mode: "recorded",
+        target_start: "2026-01-01T00:00:00Z",
+        target_end: "2026-11-18T16:57:00Z",
+        next_start: "2026-11-18T16:57:00Z",
+        status: "PARTIAL",
+        stage: "READY",
+        progress_percent: 100,
+        attempts: 1,
+        error_message: "Trechos pulados por erro no PI:\n2026-03-27T15:00:00+00:00 até 2026-03-28T03:00:00+00:00",
+        lease_owner: null,
+        lease_expires_at: null,
+        heartbeat_at: null,
+        next_attempt_at: null,
+        created_at: "2026-11-18T16:57:00Z",
+        updated_at: "2026-11-18T16:57:00Z",
+        tag_name: "LFI_RB3_PRE_FORN3",
+        tag_display_name: "PRESSÃO DO FORNO 3 - RB3",
+        tag_active: false,
+        equipment_name: "RB3",
+        section_name: "Forno",
+      },
+    ]);
+
+    render(<MemoryRouter><HistoricalReloadPage /></MemoryRouter>);
+
+    expect(await screen.findByText("PRESSÃO DO FORNO 3 - RB3 (LFI_RB3_PRE_FORN3)")).toBeInTheDocument();
+    expect(screen.getByText("RB3")).toBeInTheDocument();
+    expect(screen.getByText("Forno")).toBeInTheDocument();
+    expect(screen.getByText("Inativa")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Limpar falhos/parciais" }));
+    await waitFor(() => {
+      expect(historicalReloadApi.clearTerminal).toHaveBeenCalledWith({ include_failed: true });
     });
   });
 });

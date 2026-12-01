@@ -399,3 +399,312 @@ def test_automatic_recovery_schedules_one_uncovered_gap_per_tag(db_session):
     assert [(job.target_start, job.target_end) for job in second] == [(start + 2 * hour, start + 3 * hour)]
     db_session.commit()
     assert service.queue_windows(requests, missing_only=True, one_gap_per_tag=True) == []
+
+
+def test_backfill_skips_delete_on_uncovered_window_and_reconciles_when_covered(db_session, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.services.coverage_service import CoverageService
+    from app.workers import backfill_worker as worker
+    from tests.conftest import TestingSessionLocal
+
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    middle = start + timedelta(minutes=15)
+    end = start + timedelta(hours=1)
+    # Stray row present even without coverage
+    db_session.add(PiSample(tag_id=tag.id, ts=middle, source_mode="RECORDED", value_type="double", value_double=99.0))
+    job_uncovered = PiBackfillJob(
+        tag_id=tag.id, mode="RECORDED", target_start=start, target_end=end,
+        next_start=start, checkpoint_start=start, stage="PENDING", status="PENDING",
+    )
+    db_session.add(job_uncovered)
+    db_session.commit()
+
+    async def fake_fetch(provider, web_id, s, e, **kwargs):
+        return ([SimpleNamespace(timestamp=s, value=10.0, good=True, questionable=False, substituted=False)], 1)
+
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(worker, "get_pi_data_provider", lambda: object())
+    monkeypatch.setattr(worker, "_fetch_recorded_direct", fake_fetch)
+    monkeypatch.setattr(worker, "_heartbeat_job", lambda *a, **kw: asyncio.sleep(0))
+    from app.services import cagg_refresh_service
+    monkeypatch.setattr(cagg_refresh_service, "enqueue_cagg_refresh", lambda *a, **kw: None)
+
+    tag.pi_web_id = "WEBID-1"
+    db_session.commit()
+
+    # 1. No prior coverage -> _delete_missing_samples skipped, stray middle sample preserved
+    asyncio.run(worker.backfill_tag_interval(
+        tag.id, start, end, start, "ADMIN", asyncio.Semaphore(1),
+        job_id=job_uncovered.id, max_count=1000,
+    ))
+    db_session.expire_all()
+    assert db_session.query(PiSample).filter(PiSample.tag_id == tag.id, PiSample.ts == middle).count() == 1
+
+    # 2. Re-reload with existing coverage -> _delete_missing_samples runs and removes missing middle sample
+    CoverageService.record_coverage(db_session, tag.id, start, end, "RECORDED", None, status="COMPLETE")
+    job_covered = PiBackfillJob(
+        tag_id=tag.id, mode="RECORDED", target_start=start, target_end=end,
+        next_start=start, checkpoint_start=start, stage="PENDING", status="PENDING",
+    )
+    db_session.add(job_covered)
+    db_session.commit()
+
+    asyncio.run(worker.backfill_tag_interval(
+        tag.id, start, end, start, "ADMIN", asyncio.Semaphore(1),
+        job_id=job_covered.id, max_count=1000,
+    ))
+    db_session.expire_all()
+    assert db_session.query(PiSample).filter(PiSample.tag_id == tag.id, PiSample.ts == middle).count() == 0
+
+
+def test_backfill_window_grows_up_to_168h_on_sparse_reads(monkeypatch):
+    from app.workers import backfill_worker as worker
+
+    monkeypatch.setattr(worker, "_recorded_window_hints", {})
+    monkeypatch.setattr(worker.settings, "backfill_recorded_window_hours", 12.0)
+    monkeypatch.setattr(worker.settings, "backfill_recorded_max_window_hours", 168.0)
+
+    current = timedelta(hours=12)
+    worker._recorded_window_hints[42] = (current, 0)
+    for _ in range(15):
+        current = worker._recorded_window_hints[42][0]
+        for _ in range(3):
+            worker._learn_recorded_window(42, current, 0, 25000)
+
+    final_window, _ = worker._recorded_window_hints[42]
+    assert final_window == timedelta(hours=168)
+
+
+def test_resume_job_to_completion_yields_after_max_span_unless_focused(db_session, monkeypatch):
+    import asyncio
+    from app.workers import backfill_worker as worker
+    from tests.conftest import TestingSessionLocal
+
+    tag = _tag(db_session)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(days=20)
+    job = PiBackfillJob(
+        tag_id=tag.id, mode="RECORDED", target_start=start, target_end=end,
+        next_start=start, checkpoint_start=start, stage="PENDING", status="PENDING",
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+
+    async def fake_step(job_id, semaphore, *, explicit=False):
+        with TestingSessionLocal.begin() as db:
+            row = db.get(PiBackfillJob, job_id)
+            next_cursor = worker._job_cursor(row) + timedelta(days=3)
+            row.checkpoint_start = next_cursor
+            row.next_start = next_cursor
+            if next_cursor >= worker._as_utc(row.target_end):
+                row.status = "COMPLETED"
+        return True
+
+    monkeypatch.setattr(worker, "_resume_job_by_id", fake_step)
+
+    # Normal turn yields after advancing >= 7 days (3 + 3 + 3 = 9 days)
+    resumed = asyncio.run(
+        worker._resume_job_to_completion(job.id, asyncio.Semaphore(1), max_span=timedelta(days=7))
+    )
+    assert resumed is True
+    db_session.expire_all()
+    assert worker._job_cursor(db_session.get(PiBackfillJob, job.id)) == start + timedelta(days=9)
+    assert db_session.get(PiBackfillJob, job.id).status == "PENDING"
+
+    # Focused ignores max_span and drains to COMPLETED
+    db_session.get(PiBackfillJob, job.id).stage = "FOCUS"
+    db_session.commit()
+    resumed_focus = asyncio.run(
+        worker._resume_job_to_completion(job.id, asyncio.Semaphore(1), focused=True, max_span=timedelta(days=7))
+    )
+    assert resumed_focus is True
+    db_session.expire_all()
+    assert db_session.get(PiBackfillJob, job.id).status == "COMPLETED"
+
+
+def test_coverage_service_merges_mixed_statuses_in_place_and_keeps_pure_empty(db_session):
+    from app.services.coverage_service import CoverageService
+
+    tag = _tag(db_session)
+    t0 = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
+
+    # Pure EMPTY_CONFIRMED remains EMPTY_CONFIRMED across adjacent writes
+    CoverageService.record_coverage(db_session, tag.id, t0, t0 + timedelta(minutes=1), status="EMPTY_CONFIRMED")
+    CoverageService.record_coverage(db_session, tag.id, t0 + timedelta(minutes=1), t0 + timedelta(minutes=2), status="EMPTY_CONFIRMED")
+    db_session.commit()
+    rows = db_session.query(PiIngestionCoverage).filter_by(tag_id=tag.id).all()
+    assert len(rows) == 1
+    assert rows[0].status == "EMPTY_CONFIRMED"
+    original_id = rows[0].id
+
+    # Adjacent COMPLETE merges into the existing row in-place and upgrades status to COMPLETE
+    CoverageService.record_coverage(db_session, tag.id, t0 + timedelta(minutes=2), t0 + timedelta(minutes=3), status="COMPLETE")
+    db_session.commit()
+    rows = db_session.query(PiIngestionCoverage).filter_by(tag_id=tag.id).all()
+    assert len(rows) == 1
+    assert rows[0].id == original_id
+    assert rows[0].status == "COMPLETE"
+    assert rows[0].range_end.replace(tzinfo=UTC) == t0 + timedelta(minutes=3)
+
+    # Writing EMPTY_CONFIRMED inside an already-covered COMPLETE interval does not create a duplicate row
+    CoverageService.record_coverage(db_session, tag.id, t0 + timedelta(minutes=1), t0 + timedelta(minutes=2), status="EMPTY_CONFIRMED")
+    db_session.commit()
+    rows = db_session.query(PiIngestionCoverage).filter_by(tag_id=tag.id).all()
+    assert len(rows) == 1
+    assert rows[0].id == original_id
+    assert rows[0].status == "COMPLETE"
+
+
+def test_reload_coverage_endpoint_counts_and_section_limit_tags(client, db_session):
+    from app.services.coverage_service import CoverageService
+
+    pv = _tag(db_session)
+    # Create linked limit tag outside the PV's section (section_id=None)
+    limit_tag = PiTag(
+        equipment_id=pv.equipment_id,
+        section_id=None,
+        variable_type_id=pv.variable_type_id,
+        pi_server="PI",
+        pi_tag_name="RELOAD.LIMIT",
+        display_name="Limit",
+        data_type=PiTagDataType.NUMERIC,
+        active=True,
+    )
+    db_session.add(limit_tag)
+    db_session.flush()
+    pv.upper_limit_tag_id = limit_tag.id
+    start = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
+    end = start + timedelta(hours=2)
+    CoverageService.record_coverage(db_session, pv.id, start, start + timedelta(hours=1), status="COMPLETE")
+    db_session.add(PiBackfillJob(tag_id=pv.id, mode="RECORDED", target_start=start, target_end=end, status="PAUSED", stage="PAUSED"))
+    db_session.commit()
+
+    # 1. Coverage endpoint (previously raised TypeError 500)
+    cov_resp = client.get(
+        f"/api/admin/historical-reloads/coverage/{pv.id}",
+        params={"start_time": start.isoformat(), "end_time": end.isoformat()},
+    )
+    assert cov_resp.status_code == 200
+    assert cov_resp.json()["complete"] is False
+    assert len(cov_resp.json()["covered"]) == 1
+    assert len(cov_resp.json()["missing"]) == 1
+
+    # 2. Counts endpoint & status filter + clear paused
+    counts_resp = client.get("/api/admin/historical-reloads/counts")
+    assert counts_resp.status_code == 200
+    assert counts_resp.json()["paused"] == 1
+    paused_list = client.get("/api/admin/historical-reloads", params={"status_filter": "paused"})
+    assert paused_list.status_code == 200
+    assert len(paused_list.json()) == 1
+
+    cleared = client.delete("/api/admin/historical-reloads/terminal", params={"include_paused": True})
+    assert cleared.status_code == 200
+    assert cleared.json()["deleted"] == 1
+
+    # 3. Section reload includes linked limit tag even with section_id=None
+    section_jobs = HistoricalReloadService(db_session).create(
+        HistoricalReloadRequest(start_time=start, end_time=end, section_id=pv.section_id)
+    )
+    assert {job.tag_id for job in section_jobs} == {pv.id, limit_tag.id}
+
+
+def test_list_reloads_enriches_inactive_tag_metadata(client, db_session):
+    inactive_tag = _tag(db_session)
+    inactive_tag.active = False
+    inactive_tag.pi_tag_name = "LFI_RB3_PRE_FORN3"
+    inactive_tag.display_name = "PRESSÃO DO FORNO 3 - RB3"
+    start = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
+    end = start + timedelta(hours=2)
+    job = PiBackfillJob(
+        tag_id=inactive_tag.id,
+        mode="RECORDED",
+        target_start=start,
+        target_end=end,
+        status="PARTIAL",
+        stage="READY",
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    resp = client.get("/api/admin/historical-reloads")
+    assert resp.status_code == 200
+    payload = next(item for item in resp.json() if item["id"] == job.id)
+    assert payload["tag_name"] == "LFI_RB3_PRE_FORN3"
+    assert payload["tag_display_name"] == "PRESSÃO DO FORNO 3 - RB3"
+    assert payload["tag_active"] is False
+    assert payload["equipment_name"] == "Reload"
+    assert payload["section_name"] == "Reload"
+
+
+def test_backfill_null_value_error_splits_before_skipping(db_session, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.integrations.pi.errors import PiInvalidResponseError
+    from app.workers import backfill_worker as worker
+    from tests.conftest import TestingSessionLocal
+
+    tag = _tag(db_session)
+    tag.pi_web_id = "WEBID-NULL-SPLIT"
+    start = datetime(2026, 3, 27, 0, 0, tzinfo=UTC)
+    end = start + timedelta(minutes=30)
+    job = PiBackfillJob(
+        tag_id=tag.id,
+        mode="RECORDED",
+        target_start=start,
+        target_end=end,
+        next_start=start,
+        checkpoint_start=start,
+        stage="PENDING",
+        status="PENDING",
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    midpoint = start + timedelta(minutes=15)
+
+    async def fake_fetch(provider, web_id, s, e, **kwargs):
+        if e - s > timedelta(minutes=15):
+            raise PiInvalidResponseError(
+                "Null value in archive",
+                details={"null_value_error": True},
+            )
+        if s == start:
+            return ([SimpleNamespace(timestamp=s, value=42.0, good=True, questionable=False, substituted=False)], 1)
+        raise PiInvalidResponseError(
+            "Null value in archive",
+            details={"null_value_error": True},
+        )
+
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(worker, "get_pi_data_provider", lambda: object())
+    monkeypatch.setattr(worker, "_fetch_recorded_direct", fake_fetch)
+    monkeypatch.setattr(worker, "_heartbeat_job", lambda *a, **kw: asyncio.sleep(0))
+    from app.services import cagg_refresh_service
+    monkeypatch.setattr(cagg_refresh_service, "enqueue_cagg_refresh", lambda *a, **kw: None)
+
+    ok = asyncio.run(
+        worker.backfill_tag_interval(
+            tag.id,
+            start,
+            end,
+            start,
+            "ADMIN",
+            asyncio.Semaphore(1),
+            job_id=job.id,
+            max_count=1000,
+        )
+    )
+    assert ok is True
+    db_session.expire_all()
+    saved_job = db_session.get(PiBackfillJob, job.id)
+    assert saved_job.status == "PARTIAL"
+    # First 15-minute half succeeded and persisted sample; only second 15-minute half was skipped.
+    assert midpoint.isoformat() in (saved_job.error_message or "")
+    assert start.isoformat() not in (saved_job.error_message or "")
+    assert db_session.query(PiSample).filter(PiSample.tag_id == tag.id).count() == 1

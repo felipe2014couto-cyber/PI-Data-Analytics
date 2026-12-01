@@ -33,6 +33,22 @@ export interface HistoricalReloadJob {
   next_attempt_at: string | null;
   created_at: string;
   updated_at: string;
+  materialization_status?: string;
+  materialization_error?: string | null;
+  tag_name?: string | null;
+  tag_display_name?: string | null;
+  tag_active?: boolean | null;
+  equipment_name?: string | null;
+  section_name?: string | null;
+}
+
+export interface HistoricalReloadCounts {
+  total: number;
+  active: number;
+  paused: number;
+  failed: number;
+  completed: number;
+  by_status: Record<string, number>;
 }
 
 export interface HistoricalReloadSummary {
@@ -248,15 +264,58 @@ export interface SipDatabaseTag {
   id: number;
   equipment_id: number;
   section_id: number | null;
-  variable_type_id: number;
+  variable_type_id: number | null;
   name: string;
+  description: string | null;
   sql_text: string;
-  value_column: string;
+  value_column: string | null;
+  date_column: string | null;
+  default_row_limit: number;
+  columns: string[];
+  uses_period_binds: boolean;
+  last_validated_at: string | null;
   active: boolean;
   created_at: string;
   updated_at: string;
 }
-export type SipDatabaseTagCreate = Omit<SipDatabaseTag, "id" | "created_at" | "updated_at"> & { row_limit?: 1 | null };
+
+export interface SipDatabaseTagCreate {
+  equipment_id: number;
+  section_id: number | null;
+  variable_type_id?: number | null;
+  name: string;
+  description?: string | null;
+  sql_text: string;
+  value_column?: string | null;
+  date_column?: string | null;
+  default_row_limit: number;
+  active: boolean;
+}
+
+export interface SipTableValidationResult {
+  valid: boolean;
+  read_only_enforced: boolean;
+  normalized_sql: string | null;
+  columns: string[];
+  preview_rows: Record<string, unknown>[];
+  row_count_preview: number;
+  uses_period_binds: boolean;
+  duration_ms: number;
+  error: string | null;
+}
+
+export interface SipTableRowsResult {
+  id: number;
+  name: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  row_count: number;
+  truncated: boolean;
+  limit: number;
+  duration_ms: number;
+  cached: boolean;
+  fetched_at: string;
+}
 
 export interface SipReloadJob {
   id: number;

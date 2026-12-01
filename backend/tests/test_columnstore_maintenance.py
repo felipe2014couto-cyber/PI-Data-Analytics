@@ -577,6 +577,29 @@ def test_operational_job_failure_triggers_warning():
     assert "1 job(s) operacional(is)" in ts_jobs_item.message
 
 
+def test_timescale_jobs_query_ignores_historical_failures_when_last_run_succeeded():
+    """Verify job failure diagnostics look at last_run_status rather than cumulative total_failures."""
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar.side_effect = ["2.27.1", 10, 5, 4, 1, 1]
+    mock_db.execute.return_value.mappings.return_value.first.return_value = {
+        "total_jobs": 14,
+        "failed_jobs": 0,
+        "operational_failed_jobs": 0,
+        "telemetry_failed": False,
+        "last_success": _utc_dt(0),
+    }
+
+    collector = DatabaseHealthCollector(mock_db)
+    collector.dialect = "postgresql"
+    info = collector._collect_timescale()
+
+    assert info.operational_failed_jobs == 0
+    executed_sqls = [str(call.args[0]) for call in mock_db.execute.call_args_list]
+    jobs_sql = next(sql for sql in executed_sqls if "timescaledb_information.job_stats" in sql)
+    assert "js.last_run_status = 'Failed'" in jobs_sql
+    assert "total_failures" not in jobs_sql
+
+
 def test_storage_breakdown_pure_heap_no_double_counting():
     """Verify StorageInfo fields can separate tables_heap from toast_bytes without double counting."""
     info = StorageInfo(
@@ -653,4 +676,121 @@ def test_find_candidates_re_eligibility_after_backfill_write():
     assert candidates[0].chunk_name == "_hyper_1_330_chunk"
     assert candidates[0].live_tuples == 5000
     assert total_pending == 2097152 + 4194304
+
+
+def test_find_index_bloat_candidates_selects_empty_compressed_chunks():
+    """Verify that compressed chunks with 0 heap/live tuples and bloated indexes are returned."""
+    svc = ColumnstoreMaintenanceService()
+    mock_engine = MagicMock()
+    mock_conn = MagicMock()
+    mock_engine.dialect.name = "postgresql"
+    mock_engine.connect.return_value.__enter__.return_value = mock_conn
+
+    hist_date = _utc_dt(30)
+    mock_conn.execute.return_value.mappings.return_value.all.return_value = [
+        {
+            "chunk_schema": "_timescaledb_internal",
+            "chunk_name": "_hyper_1_986_chunk",
+            "range_start": hist_date - timedelta(days=1),
+            "range_end": hist_date,
+            "is_compressed": True,
+            "heap_bytes": 0,
+            "index_bytes": 539000000,
+            "toast_bytes": 0,
+            "total_bytes": 539000000,
+            "live_tuples": 0,
+            "dead_tuples": 0,
+        }
+    ]
+    svc.engine = mock_engine
+
+    candidates = svc.find_index_bloat_candidates(min_index_bytes=8 * 1024 * 1024)
+    assert len(candidates) == 1
+    assert candidates[0].chunk_name == "_hyper_1_986_chunk"
+    assert candidates[0].heap_bytes == 0
+    assert candidates[0].index_bytes == 539000000
+
+
+def test_reindex_empty_compressed_chunk_reclaims_indexes_and_guards_nonempty():
+    """Verify REINDEX executes only when rowstore heap and live tuples are zero."""
+    svc = ColumnstoreMaintenanceService(vacuum_lock_timeout_seconds=3, statement_timeout_seconds=90)
+    mock_engine = MagicMock()
+    mock_conn = MagicMock()
+    mock_engine.dialect.name = "postgresql"
+    mock_engine.connect.return_value.execution_options.return_value.__enter__.return_value = mock_conn
+    svc.engine = mock_engine
+
+    with patch.object(
+        svc,
+        "measure_chunk_storage",
+        side_effect=[
+            {"heap_bytes": 0, "index_bytes": 515_000_000, "total_bytes": 515_000_000, "live_tuples": 0, "dead_tuples": 0},
+            {"heap_bytes": 0, "index_bytes": 65_536, "total_bytes": 65_536, "live_tuples": 0, "dead_tuples": 0},
+        ],
+    ):
+        ok, _, recovered, err = svc.reindex_empty_compressed_chunk("_hyper_1_986_chunk")
+
+    assert ok is True
+    assert err is None
+    assert recovered == 515_000_000 - 65_536
+    calls = [str(c[0][0]) for c in mock_conn.execute.call_args_list]
+    assert any("lock_timeout = '3000ms'" in c for c in calls)
+    assert any("REINDEX TABLE _timescaledb_internal._hyper_1_986_chunk;" in c for c in calls)
+
+    # Guard: refuses if heap is non-empty
+    mock_conn.reset_mock()
+    with patch.object(
+        svc,
+        "measure_chunk_storage",
+        return_value={"heap_bytes": 8192, "index_bytes": 50_000_000, "total_bytes": 50_008_192, "live_tuples": 10, "dead_tuples": 0},
+    ):
+        ok2, _, recovered2, err2 = svc.reindex_empty_compressed_chunk("_hyper_1_987_chunk")
+
+    assert ok2 is False
+    assert recovered2 == 0
+    assert "não está vazio" in (err2 or "")
+
+
+def test_cagg_refresh_respects_retention_cutoff(monkeypatch):
+    """Verify process_one_cagg_refresh skips CAGGs outside their retention window."""
+    from contextlib import contextmanager
+    from app.services import cagg_refresh_service
+
+    now = datetime.now(timezone.utc)
+    fake_job = MagicMock()
+    fake_job.id = 99
+    fake_job.backfill_job_id = 199
+    fake_job.tag_id = 10
+    fake_job.attempts = 0
+    # Range strictly older than 60 days -> beyond 10s (30d) and 1m (45d) retention
+    fake_job.range_start = now - timedelta(days=70)
+    fake_job.range_end = now - timedelta(days=60)
+
+    mock_db = MagicMock()
+    mock_db.scalars.return_value.all.side_effect = [[fake_job], [fake_job]]
+
+    @contextmanager
+    def _fake_begin():
+        yield mock_db
+
+    mock_conn = MagicMock()
+    mock_conn.execute.return_value.scalar_one.return_value = True
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value.execution_options.return_value.__enter__.return_value = mock_conn
+
+    monkeypatch.setattr(cagg_refresh_service, "SessionLocal", MagicMock(begin=_fake_begin))
+    monkeypatch.setattr(cagg_refresh_service, "engine", mock_engine)
+    monkeypatch.setattr(cagg_refresh_service, "invalidate_time_series_cache", lambda *a, **kw: 0)
+
+    processed = cagg_refresh_service.process_one_cagg_refresh()
+    assert processed is True
+
+    refreshed = [
+        call.args[1]["name"]
+        for call in mock_conn.execute.call_args_list
+        if len(call.args) >= 2 and isinstance(call.args[1], dict) and "name" in call.args[1]
+    ]
+    assert "pi_recorded_plot_10s" not in refreshed
+    assert "pi_recorded_plot_1m" not in refreshed
+    assert refreshed == ["pi_recorded_plot_5m", "pi_recorded_plot_hourly", "pi_recorded_plot_daily"]
 

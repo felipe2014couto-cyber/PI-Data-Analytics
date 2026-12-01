@@ -23,6 +23,7 @@ const SectionsPage = lazy(() => import("./pages/SectionsPage").then(module => ({
 const VariableTypesPage = lazy(() => import("./pages/VariableTypesPage").then(module => ({ default: module.VariableTypesPage })));
 const PiTagsPage = lazy(() => import("./pages/PiTagsPage").then(module => ({ default: module.PiTagsPage })));
 const DatabaseTagsPage = lazy(() => import("./pages/DatabaseTagsPage").then(module => ({ default: module.DatabaseTagsPage })));
+const DatabaseTablesAnalysisPage = lazy(() => import("./pages/DatabaseTablesAnalysisPage").then(module => ({ default: module.DatabaseTablesAnalysisPage })));
 const CepAnalysisPage = lazy(() => import("./pages/CepAnalysisPage").then(module => ({ default: module.CepAnalysisPage })));
 const KanbanPage = lazy(() => import("./pages/KanbanPage").then(module => ({ default: module.KanbanPage })));
 const AdminUsersPage = lazy(() => import("./pages/AdminUsersPage").then(module => ({ default: module.AdminUsersPage })));
@@ -56,6 +57,9 @@ export default function App() {
           <Route path="cadastros/tipos-variavel" element={<VariableTypesPage />} />
           <Route path="cadastros/tags-pi" element={<PiTagsPage />} />
           <Route path="cadastros/tags-banco" element={<DatabaseTagsPage />} />
+          </Route>
+          <Route element={<ProtectedRoute roles={["superadmin", "admin", "operator", "user"]} />}>
+          <Route path="analises/tabelas" element={<DatabaseTablesAnalysisPage />} />
           </Route>
           <Route element={<ProtectedRoute roles={["superadmin", "operator", "user"]} />}>
           <Route path="analises/visualizacao" element={<DataVisualizationPage />} />

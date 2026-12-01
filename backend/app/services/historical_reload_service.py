@@ -71,9 +71,45 @@ class HistoricalReloadService:
             tags = list(self.db.scalars(
                 select(PiTag).where(PiTag.section_id == payload.section_id, PiTag.active.is_(True)).order_by(PiTag.id)
             ).all())
-            if not tags:
+            extra_ids: set[int] = {
+                tid for tid in (
+                    section.width_tag_id,
+                    section.um_tag_id,
+                    section.thickness_tag_id,
+                    section.steel_type_tag_id,
+                    getattr(section, "cep_operating_tag_id", None),
+                    getattr(section.equipment, "cep_operating_tag_id", None) if section.equipment is not None else None,
+                    *(sat.pi_tag_id for sat in (section.analysis_tags or [])),
+                )
+                if tid
+            }
+            for tag in list(tags):
+                for lid in (tag.lower_limit_tag_id, tag.upper_limit_tag_id):
+                    if lid:
+                        extra_ids.add(lid)
+            if extra_ids:
+                tags.extend(self.db.scalars(
+                    select(PiTag).where(PiTag.id.in_(extra_ids), PiTag.active.is_(True)).order_by(PiTag.id)
+                ).all())
+            limit_names = [
+                name.strip()
+                for tag in list(tags)
+                for name in (tag.lower_limit_tag, tag.upper_limit_tag)
+                if name and name.strip()
+            ]
+            if limit_names:
+                servers = {tag.pi_server for tag in tags if tag.pi_server}
+                tags.extend(self.db.scalars(
+                    select(PiTag).where(
+                        PiTag.pi_server.in_(servers),
+                        PiTag.pi_tag_name.in_(limit_names),
+                        PiTag.active.is_(True),
+                    ).order_by(PiTag.id)
+                ).all())
+            deduped = list({item.id: item for item in tags}.values())
+            if not deduped:
                 raise NotFoundError("Nenhuma tag ativa encontrada para esta zona/seção.", details={"section_id": payload.section_id})
-            return tags
+            return deduped
         if payload.equipment_id:
             equipment = self.db.get(Equipment, payload.equipment_id)
             if equipment is None or not equipment.active:
@@ -203,15 +239,43 @@ class HistoricalReloadService:
                 jobs.append(job)
         return jobs
 
-    def list(self, limit: int = 100) -> list[PiBackfillJob]:
+    def list(self, limit: int = 100, *, offset: int = 0, status_filter: str | None = None) -> list[PiBackfillJob]:
+        stmt = select(PiBackfillJob).where(PiBackfillJob.round_name.is_(None))
+        if status_filter:
+            normalized = status_filter.strip().lower()
+            status_groups = {
+                "active": ("PENDING", "RUNNING"),
+                "paused": ("PAUSED",),
+                "failed": ("FAILED", "PARTIAL"),
+                "completed": ("COMPLETED", "CANCELLED"),
+            }
+            if normalized in status_groups:
+                stmt = stmt.where(PiBackfillJob.status.in_(status_groups[normalized]))
+            elif normalized != "all":
+                stmt = stmt.where(PiBackfillJob.status == status_filter.strip().upper())
         return list(
             self.db.scalars(
-                select(PiBackfillJob)
-                .where(PiBackfillJob.round_name.is_(None))
-                .order_by(PiBackfillJob.id.desc())
+                stmt.order_by(PiBackfillJob.id.desc())
+                .offset(offset)
                 .limit(limit)
             ).all()
         )
+
+    def counts(self) -> dict[str, object]:
+        rows = self.db.execute(
+            select(PiBackfillJob.status, func.count())
+            .where(PiBackfillJob.round_name.is_(None))
+            .group_by(PiBackfillJob.status)
+        ).all()
+        by_status = {str(status_name): int(count) for status_name, count in rows}
+        return {
+            "total": sum(by_status.values()),
+            "active": by_status.get("PENDING", 0) + by_status.get("RUNNING", 0),
+            "paused": by_status.get("PAUSED", 0),
+            "failed": by_status.get("FAILED", 0) + by_status.get("PARTIAL", 0),
+            "completed": by_status.get("COMPLETED", 0) + by_status.get("CANCELLED", 0),
+            "by_status": by_status,
+        }
 
     def get(self, job_id: int) -> PiBackfillJob:
         job = self.db.get(PiBackfillJob, job_id)
@@ -289,10 +353,15 @@ class HistoricalReloadService:
             self.db.refresh(job)
         return jobs
 
-    def clear_terminal(self) -> int:
-        """Remove only terminal job records; samples and coverage are untouched."""
+    def clear_terminal(self, *, include_failed: bool = False, include_paused: bool = False) -> int:
+        """Remove finished (and optionally failed/paused) job records; samples and coverage are untouched."""
+        statuses = ["COMPLETED", "CANCELLED"]
+        if include_failed:
+            statuses.extend(["FAILED", "PARTIAL"])
+        if include_paused:
+            statuses.append("PAUSED")
         result = self.db.execute(
-            delete(PiBackfillJob).where(PiBackfillJob.status.in_(("COMPLETED", "CANCELLED")))
+            delete(PiBackfillJob).where(PiBackfillJob.status.in_(statuses))
         )
         self.db.commit()
         return int(result.rowcount or 0)
@@ -305,7 +374,7 @@ class HistoricalReloadService:
         self.db.delete(job)
         self.db.commit()
 
-    def coverage(self, tag_id: int, start: datetime, end: datetime, mode: str, interval: str | None) -> dict:
+    def coverage(self, tag_id: int, start: datetime, end: datetime, mode: str, interval: str | None = None) -> dict:
         self.validate_period(start, end)
         if mode.lower() != "recorded":
             raise ValidationError("A cobertura histórica aceita somente RECORDED.")
@@ -316,7 +385,7 @@ class HistoricalReloadService:
         covered = CoverageService.get_coverage(self.db, tag_id, start, end, normalized, seconds)
         missing = CoverageService.get_missing_intervals(self.db, tag_id, start, end, normalized, seconds)
         encode = lambda rows: [{"start": a.isoformat(), "end": b.isoformat()} for a, b in rows]
-        return {"tag_id": tag_id, "mode": normalized, "complete": not missing, "covered": encode(covered), "missing": encode(missing)}
+        return {"tag_id": tag_id, "mode": "recorded", "complete": not missing, "covered": encode(covered), "missing": encode(missing)}
 
     def summary(self) -> dict:
         active = list(self.db.scalars(select(PiTag).where(PiTag.active.is_(True))).all())

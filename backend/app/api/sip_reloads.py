@@ -5,12 +5,16 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db_session, require_admin
+from app.api.deps import get_db_session, require_admin, validate_csrf
 from app.core.exceptions import NotFoundError
 from app.models import SipReloadJob
 from app.services.sip_reload_service import enqueue
 
-router = APIRouter(prefix="/admin/sip-reloads", tags=["sip-reloads"], dependencies=[Depends(require_admin)])
+router = APIRouter(
+    prefix="/admin/sip-reloads",
+    tags=["sip-reloads"],
+    dependencies=[Depends(require_admin), Depends(validate_csrf)],
+)
 
 
 class SipReloadRequest(BaseModel):

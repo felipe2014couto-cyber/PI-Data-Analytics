@@ -403,7 +403,9 @@ async def test_incremental_confirms_empty_coverage_gap_before_tail(reload_sessio
     )]
     with TestingSessionLocal() as db:
         assert _coverage_gaps_to_cursor(db, tag_id, START + timedelta(minutes=3)) == []
-        assert db.query(PiIngestionCoverage).filter_by(status="EMPTY_CONFIRMED").count() == 1
+        rows = db.query(PiIngestionCoverage).filter_by(tag_id=tag_id).all()
+        assert len(rows) == 1
+        assert rows[0].status == "COMPLETE"
 
 
 def _materialized_watermark(db, tag_id):

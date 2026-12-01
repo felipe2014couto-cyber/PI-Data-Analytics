@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, text
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import NotFoundError, ValidationError
@@ -44,6 +44,19 @@ def enqueue(db: Session, source_id: int, start: datetime, end: datetime) -> SipR
     start, end = normalized(start), normalized(end)
     if start >= end or end - start > timedelta(days=366) or end > datetime.now(timezone.utc) + timedelta(minutes=1):
         raise ValidationError("Escolha um período válido de até um ano.")
+    existing = db.scalar(
+        select(SipReloadJob)
+        .where(
+            SipReloadJob.source_id == source_id,
+            SipReloadJob.target_start == start,
+            SipReloadJob.target_end == end,
+            SipReloadJob.status.in_(("PENDING", "RUNNING")),
+        )
+        .order_by(SipReloadJob.id)
+        .limit(1)
+    )
+    if existing is not None:
+        return existing
     job = SipReloadJob(source_id=source_id, target_start=start, target_end=end,
                        next_start=start, status="PENDING", progress_percent=0, rows_written=0)
     db.add(job)
@@ -64,7 +77,16 @@ def _fetch_complete(source: SipSource, start: datetime, end: datetime, depth: in
 
 
 def process_next(db: Session) -> bool:
-    job = db.scalars(select(SipReloadJob).where(SipReloadJob.status.in_(("PENDING", "RUNNING"))).order_by(SipReloadJob.id)).first()
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        locked = bool(db.execute(text("SELECT pg_try_advisory_xact_lock(2147483006)")).scalar())
+        if not locked:
+            return False
+    job = db.scalars(
+        select(SipReloadJob)
+        .where(SipReloadJob.status.in_(("PENDING", "RUNNING")))
+        .order_by(SipReloadJob.id)
+        .with_for_update(skip_locked=True)
+    ).first()
     if job is None:
         return False
     source = db.get(SipSource, job.source_id)
@@ -73,7 +95,7 @@ def process_next(db: Session) -> bool:
         db.commit()
         return True
     start = normalized(job.next_start)
-    end = min(start + timedelta(hours=6), normalized(job.target_end))
+    end = min(start + timedelta(days=7), normalized(job.target_end))
     if start >= end:
         job.status, job.progress_percent = "COMPLETED", 100
         db.commit()
@@ -106,12 +128,23 @@ def process_next(db: Session) -> bool:
             }
         if batch:
             db.execute(SipSample.__table__.insert(), list(batch.values()))
-        coverage = db.get(SipCoverage, (source.id, start))
-        if coverage is None:
-            coverage = SipCoverage(source_id=source.id, start_time=start, end_time=end, query_fingerprint=query_hash)
-            db.add(coverage)
-        else:
-            coverage.end_time, coverage.query_fingerprint = end, query_hash
+        adjacent_covs = list(db.scalars(
+            select(SipCoverage)
+            .where(
+                SipCoverage.source_id == source.id,
+                SipCoverage.query_fingerprint == query_hash,
+                SipCoverage.end_time >= start,
+                SipCoverage.start_time <= end,
+            )
+            .order_by(SipCoverage.start_time.asc())
+        ).all())
+        merged_start = min([start, *(normalized(c.start_time) for c in adjacent_covs)])
+        merged_end = max([end, *(normalized(c.end_time) for c in adjacent_covs)])
+        for c in adjacent_covs:
+            db.delete(c)
+        if adjacent_covs:
+            db.flush()
+        db.add(SipCoverage(source_id=source.id, start_time=merged_start, end_time=merged_end, query_fingerprint=query_hash))
         job.next_start = end
         job.rows_written += len(batch)
         job.progress_percent = 100 * (end - normalized(job.target_start)) / (normalized(job.target_end) - normalized(job.target_start))

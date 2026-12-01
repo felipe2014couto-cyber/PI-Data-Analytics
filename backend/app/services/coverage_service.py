@@ -111,9 +111,8 @@ class CoverageService:
         pi_web_id: Optional[str] = None,
     ) -> None:
         """
-        Registra um novo intervalo de cobertura no banco de dados.
-        (Opcionalmente poderia mesclar registros no DB para evitar muitas linhas,
-        mas por simplicidade inserimos e deixamos o get_coverage mesclar em tempo de leitura).
+        Registra e consolida intervalos contínuos/sobrepostos na tabela de cobertura,
+        atualizando o registro existente in-place sempre que possível.
         """
         if start.tzinfo is None:
             start = start.replace(tzinfo=timezone.utc)
@@ -130,24 +129,59 @@ class CoverageService:
                     PiIngestionCoverage.tag_id == tag_id,
                     PiIngestionCoverage.mode == mode,
                     PiIngestionCoverage.interval_seconds == interval_seconds,
-                    PiIngestionCoverage.status == status,
+                    PiIngestionCoverage.status.in_(("COMPLETE", "EMPTY_CONFIRMED")),
                     PiIngestionCoverage.range_end >= start,
                     PiIngestionCoverage.range_start <= end,
                 )
-            ).with_for_update()
+            ).order_by(PiIngestionCoverage.range_start.asc(), PiIngestionCoverage.id.asc()).with_for_update()
         ).scalars().all()
-        merged_start, merged_end = start, end
-        for row in adjacent:
-            merged_start = min(merged_start, _utc(row.range_start))
-            merged_end = max(merged_end, _utc(row.range_end))
-            pi_web_id = pi_web_id or row.pi_web_id
-            db.delete(row)
+        merged_start = min([_utc(start), *(_utc(row.range_start) for row in adjacent)])
+        merged_end = max([_utc(end), *(_utc(row.range_end) for row in adjacent)])
+        merged_status = (
+            "COMPLETE"
+            if (status == "COMPLETE" or any(row.status == "COMPLETE" for row in adjacent))
+            else "EMPTY_CONFIRMED"
+        )
+        merged_web_id = pi_web_id or next((row.pi_web_id for row in adjacent if row.pi_web_id), None)
+
+        if len(adjacent) == 1:
+            primary = adjacent[0]
+            if (
+                _utc(primary.range_start) == merged_start
+                and _utc(primary.range_end) == merged_end
+                and primary.status == merged_status
+                and (not merged_web_id or primary.pi_web_id == merged_web_id)
+            ):
+                return
+            primary.range_start = merged_start
+            primary.range_end = merged_end
+            primary.status = merged_status
+            if merged_web_id:
+                primary.pi_web_id = merged_web_id
+            primary.updated_at = datetime.now(timezone.utc)
+            db.flush()
+            return
+
+        if len(adjacent) > 1:
+            primary = adjacent[0]
+            primary.range_start = merged_start
+            primary.range_end = merged_end
+            primary.status = merged_status
+            if merged_web_id:
+                primary.pi_web_id = merged_web_id
+            primary.updated_at = datetime.now(timezone.utc)
+            for duplicate in adjacent[1:]:
+                db.delete(duplicate)
+            db.flush()
+            return
+
         db.add(PiIngestionCoverage(
             tag_id=tag_id,
             range_start=merged_start,
             range_end=merged_end,
             mode=mode,
             interval_seconds=interval_seconds,
-            status=status,
-            pi_web_id=pi_web_id,
+            status=merged_status,
+            pi_web_id=merged_web_id,
         ))
+        db.flush()

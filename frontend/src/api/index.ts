@@ -18,6 +18,8 @@ import type {
   SipSourceUpdate,
   SipDatabaseTag,
   SipDatabaseTagCreate,
+  SipTableRowsResult,
+  SipTableValidationResult,
   SipReloadJob,
   Section,
   SectionCreate,
@@ -44,6 +46,7 @@ import type {
   CepVariableResult,
   CepVariableSeries,
   CepCursorPoint,
+  HistoricalReloadCounts,
   HistoricalReloadJob,
   HistoricalReloadRequest,
   HistoricalReloadSummary,
@@ -70,7 +73,14 @@ export const adminUsersApi = {
 
 export const historicalReloadApi = {
   create(payload: HistoricalReloadRequest) { return httpClient.post<HistoricalReloadJob[]>("/admin/historical-reloads", payload); },
-  list() { return httpClient.get<HistoricalReloadJob[]>("/admin/historical-reloads", { limit: 500 }); },
+  list(params?: { limit?: number; offset?: number; status_filter?: string }) {
+    return httpClient.get<HistoricalReloadJob[]>("/admin/historical-reloads", {
+      limit: params?.limit ?? 500,
+      ...(params?.offset ? { offset: params.offset } : {}),
+      ...(params?.status_filter && params.status_filter !== "all" ? { status_filter: params.status_filter } : {}),
+    });
+  },
+  counts() { return httpClient.get<HistoricalReloadCounts>("/admin/historical-reloads/counts"); },
   summary() { return httpClient.get<HistoricalReloadSummary>("/admin/historical-reloads/summary"); },
   control(action: "pause" | "resume" | "prioritize" | "run-now" | "retry" | "focus", job_ids: number[]) {
     return httpClient.post<HistoricalReloadJob[]>(`/admin/historical-reloads/control/${action}`, { job_ids });
@@ -80,7 +90,9 @@ export const historicalReloadApi = {
     return httpClient.post<HistoricalReloadJob[]>("/admin/historical-reloads/cancel-batch", { job_ids: jobIds });
   },
   deleteJob(id: number) { return httpClient.delete<void>(`/admin/historical-reloads/${id}`); },
-  clearTerminal() { return httpClient.delete<{ deleted: number }>("/admin/historical-reloads/terminal"); },
+  clearTerminal(options?: { include_failed?: boolean; include_paused?: boolean }) {
+    return httpClient.delete<{ deleted: number }>("/admin/historical-reloads/terminal", options);
+  },
 };
 
 export const visualConfigurationsApi = {
@@ -321,9 +333,33 @@ export const sipApi = {
 
 export const sipDatabaseTagsApi = {
   list() { return httpClient.get<SipDatabaseTag[]>("/sip/database-tags"); },
+  columns(id: number, signal?: AbortSignal) {
+    return httpClient.get<{ columns: string[] }>(`/sip/database-tags/${id}/columns`, undefined, signal);
+  },
+  validate(payload: { sql_text: string; date_column?: string | null; preview_limit?: number }) {
+    return httpClient.post<SipTableValidationResult>("/sip/database-tags/validate", payload);
+  },
   create(payload: SipDatabaseTagCreate) { return httpClient.post<SipDatabaseTag>("/sip/database-tags", payload); },
   update(id: number, payload: SipDatabaseTagCreate) { return httpClient.put<SipDatabaseTag>(`/sip/database-tags/${id}`, payload); },
   remove(id: number) { return httpClient.delete<void>(`/sip/database-tags/${id}`); },
+  rows(
+    id: number,
+    params?: { limit?: number; start_time?: string; end_time?: string; refresh?: boolean },
+    signal?: AbortSignal,
+  ) {
+    return httpClient.get<SipTableRowsResult>(
+      `/sip/database-tags/${id}/rows`,
+      params
+        ? {
+            limit: params.limit,
+            start_time: params.start_time,
+            end_time: params.end_time,
+            refresh: params.refresh ? "true" : undefined,
+          }
+        : undefined,
+      signal,
+    );
+  },
   value(id: number) { return httpClient.get<{ id: number; value: string | number | boolean | null }>(`/sip/database-tags/${id}/value`); },
 };
 

@@ -258,6 +258,96 @@ class ColumnstoreMaintenanceService:
 
         return candidates, total_pending
 
+    def find_index_bloat_candidates(self, min_index_bytes: int = 8 * 1024 * 1024) -> List[ChunkCandidate]:
+        """Find compressed chunks with empty heap (0 live tuples) but bloated B-tree indexes."""
+        if not self.is_postgresql():
+            return []
+
+        q = """
+        SELECT
+            c.chunk_schema,
+            c.chunk_name,
+            c.range_start,
+            c.range_end,
+            c.is_compressed,
+            pg_relation_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) AS heap_bytes,
+            pg_indexes_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) AS index_bytes,
+            COALESCE(pg_total_relation_size(cl.reltoastrelid), 0) AS toast_bytes,
+            pg_total_relation_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) AS total_bytes,
+            COALESCE(st.n_live_tup, 0) AS live_tuples,
+            COALESCE(st.n_dead_tup, 0) AS dead_tuples
+        FROM timescaledb_information.chunks c
+        JOIN pg_class cl ON cl.relname = c.chunk_name
+        JOIN pg_namespace n ON n.oid = cl.relnamespace AND n.nspname = c.chunk_schema
+        LEFT JOIN pg_stat_all_tables st ON st.schemaname = c.chunk_schema AND st.relname = c.chunk_name
+        WHERE c.hypertable_name = 'pi_samples_timescale'
+          AND c.is_compressed = true
+          AND pg_relation_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) = 0
+          AND COALESCE(st.n_live_tup, 0) = 0
+          AND pg_indexes_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) >= :min_index_bytes
+          AND c.range_end < NOW() - INTERVAL '7 days'
+        ORDER BY pg_indexes_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) DESC;
+        """
+        candidates: List[ChunkCandidate] = []
+        with self.engine.connect() as conn:
+            conn.execution_options(isolation_level="AUTOCOMMIT")
+            rows = conn.execute(text(q), {"min_index_bytes": min_index_bytes}).mappings().all()
+            for r in rows:
+                candidates.append(
+                    ChunkCandidate(
+                        chunk_schema=str(r["chunk_schema"]),
+                        chunk_name=str(r["chunk_name"]),
+                        range_start=r["range_start"],
+                        range_end=r["range_end"],
+                        is_compressed=bool(r["is_compressed"]),
+                        heap_bytes=int(r["heap_bytes"] or 0),
+                        index_bytes=int(r["index_bytes"] or 0),
+                        toast_bytes=int(r["toast_bytes"] or 0),
+                        total_bytes=int(r["total_bytes"] or 0),
+                        live_tuples=int(r["live_tuples"] or 0),
+                        dead_tuples=int(r["dead_tuples"] or 0),
+                    )
+                )
+        return candidates
+
+    def reindex_empty_compressed_chunk(self, chunk_name: str) -> Tuple[bool, float, int, Optional[str]]:
+        """Reclaim bloated B-tree index space on an already compressed chunk with empty heap."""
+        if not self.is_postgresql():
+            return False, 0.0, 0, "Disponível apenas em PostgreSQL."
+
+        t0 = _now()
+        try:
+            with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.execute(text(f"SET lock_timeout = '{self.vacuum_lock_timeout_seconds * 1000}ms';"))
+                conn.execute(text(f"SET statement_timeout = '{self.statement_timeout_seconds}s';"))
+                pre = self.measure_chunk_storage(chunk_name)
+                if pre["heap_bytes"] != 0 or pre["live_tuples"] != 0:
+                    dur = (_now() - t0).total_seconds()
+                    return (
+                        False,
+                        dur,
+                        0,
+                        f"Chunk não está vazio no rowstore (heap={pre['heap_bytes']}, live={pre['live_tuples']}).",
+                    )
+                index_before = pre["index_bytes"]
+                conn.execute(text(f"REINDEX TABLE _timescaledb_internal.{chunk_name};"))
+            post = self.measure_chunk_storage(chunk_name)
+            recovered = max(0, index_before - post["index_bytes"])
+            dur = (_now() - t0).total_seconds()
+            logger.info(
+                "chunk_reindex_success chunk=%s index_before=%d index_after=%d recovered=%d duration=%.2fs",
+                chunk_name,
+                index_before,
+                post["index_bytes"],
+                recovered,
+                dur,
+            )
+            return True, dur, recovered, None
+        except Exception as exc:
+            dur = (_now() - t0).total_seconds()
+            logger.warning("chunk_reindex_failed chunk=%s duration=%.2fs err=%s", chunk_name, dur, exc)
+            return False, dur, 0, f"REINDEX não concluído: {exc}"
+
     def check_overlapping_backfill(self, range_start: datetime, range_end: datetime) -> Optional[str]:
         """Check if any backfill job or leg blocks recompression of [range_start, range_end].
 
@@ -818,6 +908,17 @@ class ColumnstoreMaintenanceService:
                             heap_after = storage_post["heap_bytes"]
                             index_after = storage_post["index_bytes"]
                             total_after = storage_post["total_bytes"]
+                            if (
+                                heap_after == 0
+                                and storage_post["live_tuples"] == 0
+                                and index_after >= 8 * 1024 * 1024
+                            ):
+                                reidx_ok, _, _, _ = self.reindex_empty_compressed_chunk(candidate.chunk_name)
+                                if reidx_ok:
+                                    storage_post = self.measure_chunk_storage(candidate.chunk_name)
+                                    heap_after = storage_post["heap_bytes"]
+                                    index_after = storage_post["index_bytes"]
+                                    total_after = storage_post["total_bytes"]
                             recovered = max(0, pre.total_bytes - total_after)
                         else:
                             vacuum_pending = True
@@ -892,6 +993,59 @@ async def run_columnstore_maintenance_loop(stop_event: asyncio.Event) -> None:
             maintenance_status.pending_delta_bytes = total_pending
 
             if not candidates:
+                if svc.vacuum_enabled:
+                    bloat_candidates = await asyncio.get_event_loop().run_in_executor(
+                        None, svc.find_index_bloat_candidates
+                    )
+                    selected_bloat: Optional[ChunkCandidate] = None
+                    for cand in bloat_candidates:
+                        blocked = await asyncio.get_event_loop().run_in_executor(
+                            None, svc.check_overlapping_backfill, cand.range_start, cand.range_end
+                        )
+                        if blocked:
+                            continue
+                        lk_conflict = await asyncio.get_event_loop().run_in_executor(
+                            None, svc.check_conflicting_locks, cand.chunk_name
+                        )
+                        if not lk_conflict:
+                            selected_bloat = cand
+                            break
+                    if selected_bloat is not None:
+                        maintenance_status.backfill_blocked = False
+                        maintenance_status.current_chunk = selected_bloat.chunk_name
+                        maintenance_status.chunk_range = (
+                            f"{selected_bloat.range_start.isoformat()} -> {selected_bloat.range_end.isoformat()}"
+                        )
+                        maintenance_status.started_at = _now()
+                        maintenance_status.waiting_reason = (
+                            f"Reindexando índices vazios de {selected_bloat.chunk_name}..."
+                        )
+                        ok, dur, recovered, err = await asyncio.get_event_loop().run_in_executor(
+                            None, svc.reindex_empty_compressed_chunk, selected_bloat.chunk_name
+                        )
+                        maintenance_status.last_duration_seconds = dur
+                        maintenance_status.last_cycle_completed = _now()
+                        maintenance_status.current_chunk = None
+                        if ok:
+                            maintenance_status.last_success = _now()
+                            maintenance_status.chunks_processed_total += 1
+                            maintenance_status.bytes_recovered_total += recovered
+                            maintenance_status.last_error = None
+                            maintenance_status.waiting_reason = (
+                                f"Índices de {selected_bloat.chunk_name} compactados "
+                                f"({recovered // (1024 * 1024)} MB recuperados)."
+                            )
+                        else:
+                            maintenance_status.last_error = err
+                            maintenance_status.waiting_reason = (
+                                f"Falha ao reindexar {selected_bloat.chunk_name}: {err}"
+                            )
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=float(interval))
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+
                 maintenance_status.waiting_reason = "Nenhum chunk com delta rowstore pendente."
                 maintenance_status.last_cycle_completed = _now()
                 try:

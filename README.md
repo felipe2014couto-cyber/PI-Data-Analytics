@@ -1,5 +1,7 @@
 # PI Analytics Data
 
+> **Documentação de Arquitetura:** Veja [docs/ARQUITETURA.md](docs/ARQUITETURA.md) para a visão completa e atualizada do sistema, diagramas Mermaid (fluxo, sequência SIP e modelo de dados), workers, cache e operação.
+
 ## Configuração permanente da autenticação
 
 O backend já carrega variáveis de ambiente e o arquivo local `backend/.env` pelo mecanismo único de `pydantic-settings`. Não versione esse arquivo quando ele contiver credenciais.

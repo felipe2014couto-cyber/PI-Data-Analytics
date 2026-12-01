@@ -9,15 +9,24 @@ vi.mock("../src/api", () => ({
   sectionsApi: { list: vi.fn() },
   variableTypesApi: { list: vi.fn() },
   sipApi: { list: vi.fn(), inspectColumns: vi.fn() },
-  sipDatabaseTagsApi: { list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), value: vi.fn() },
+  sipDatabaseTagsApi: { list: vi.fn(), validate: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), rows: vi.fn() },
   sipReloadApi: { list: vi.fn(), create: vi.fn(), cancel: vi.fn(), clearTerminal: vi.fn() },
 }));
 
 const page = (items: unknown[]) => ({ items, page: 1, page_size: 200, total: items.length, pages: 1 });
 const equipment = { id: 1, name: "RB1", code: "RB1", active: true };
 const variable = { id: 2, name: "Aço", code: "ACO", active: true };
-const source = { id: 3, equipment_id: 1, section_id: null, variable_type_id: 2,
-  name: "Aço SIP", sql_text: "SELECT TS, PV FROM T", timestamp_column: "TS", value_column: "PV", active: true };
+const source = {
+  id: 3,
+  equipment_id: 1,
+  section_id: null,
+  variable_type_id: 2,
+  name: "Aço SIP",
+  sql_text: "SELECT TS, PV FROM T",
+  timestamp_column: "TS",
+  value_column: "PV",
+  active: true,
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -30,27 +39,75 @@ beforeEach(() => {
 });
 
 describe("SIP pages", () => {
-  it("registers a database tag with Value and no timestamp", async () => {
-    vi.mocked(sipApi.inspectColumns).mockResolvedValue({ columns: ["VALUE"] });
+  it("validates SQL read-only, shows preview, and saves a multi-column database table", async () => {
+    vi.mocked(sipDatabaseTagsApi.validate).mockResolvedValue({
+      valid: true,
+      read_only_enforced: true,
+      normalized_sql: "SELECT EVENTO, DTH_EVENTO FROM PARADAS",
+      columns: ["EVENTO", "DTH_EVENTO"],
+      preview_rows: [{ EVENTO: "Troca de cilindro", DTH_EVENTO: "2026-12-01T10:00:00" }],
+      row_count_preview: 1,
+      uses_period_binds: false,
+      duration_ms: 14,
+      error: null,
+    });
     vi.mocked(sipDatabaseTagsApi.create).mockResolvedValue({ id: 4 } as never);
+
     render(<DatabaseTagsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: /Nova Tag de Banco/ }));
-    expect(screen.queryByText("Coluna Timestamp")).not.toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Limite de linhas" })).toHaveValue("1");
-    const selects = screen.getAllByRole("combobox");
-    fireEvent.change(selects[0], { target: { value: "1" } });
-    fireEvent.change(selects[2], { target: { value: "2" } });
-    const name = screen.getAllByRole("textbox")[0];
-    fireEvent.change(name, { target: { value: "Lote atual" } });
-    fireEvent.change(document.querySelector("textarea")!, { target: { value: "SELECT 42 AS VALUE FROM DUAL" } });
-    fireEvent.click(screen.getByRole("button", { name: "Ler colunas do SQL" }));
-    await waitFor(() => expect(sipApi.inspectColumns).toHaveBeenCalled());
-    fireEvent.change(screen.getAllByRole("combobox")[3], { target: { value: "VALUE" } });
+    fireEvent.click(await screen.findByRole("button", { name: /\+ Nova Tabela/ }));
+
+    fireEvent.change(screen.getByLabelText("Equipamento"), { target: { value: "1" } });
+    fireEvent.change(screen.getByLabelText("Nome da Tabela"), { target: { value: "Paradas RB1" } });
+    fireEvent.change(screen.getByLabelText("SQL de leitura (SELECT)"), {
+      target: { value: "SELECT EVENTO, DTH_EVENTO FROM PARADAS" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Validar SQL" }));
+    await waitFor(() => expect(sipDatabaseTagsApi.validate).toHaveBeenCalledWith({
+      sql_text: "SELECT EVENTO, DTH_EVENTO FROM PARADAS",
+      date_column: null,
+      preview_limit: 5,
+    }));
+
+    expect(await screen.findByText(/SQL válido em modo somente leitura/i)).toBeInTheDocument();
+    expect(screen.getByText("Troca de cilindro")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Coluna de Data/Hora (opcional)"), { target: { value: "DTH_EVENTO" } });
+    fireEvent.change(screen.getByLabelText("Limite padrão de linhas"), { target: { value: "custom" } });
+    fireEvent.change(screen.getByLabelText("Limite padrão personalizado"), { target: { value: "350" } });
     fireEvent.click(screen.getByRole("button", { name: "Salvar" }));
+
     await waitFor(() => expect(sipDatabaseTagsApi.create).toHaveBeenCalledWith(expect.objectContaining({
-      equipment_id: 1, variable_type_id: 2, name: "Lote atual", value_column: "VALUE", row_limit: 1,
+      equipment_id: 1,
+      section_id: null,
+      name: "Paradas RB1",
+      date_column: "DTH_EVENTO",
+      default_row_limit: 350,
+      active: true,
     })));
-    expect(vi.mocked(sipDatabaseTagsApi.create).mock.calls[0][0]).not.toHaveProperty("timestamp_column");
+  });
+
+  it("shows exact SQL/Oracle error when validation fails", async () => {
+    vi.mocked(sipDatabaseTagsApi.validate).mockResolvedValue({
+      valid: false,
+      read_only_enforced: true,
+      normalized_sql: null,
+      columns: [],
+      preview_rows: [],
+      row_count_preview: 0,
+      uses_period_binds: false,
+      duration_ms: 8,
+      error: "ORA-00942: table or view does not exist",
+    });
+
+    render(<DatabaseTagsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /\+ Nova Tabela/ }));
+    fireEvent.change(screen.getByLabelText("SQL de leitura (SELECT)"), {
+      target: { value: "SELECT * FROM TABELA_ERRADA" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Validar SQL" }));
+
+    expect(await screen.findByText(/ORA-00942: table or view does not exist/)).toBeInTheDocument();
   });
 
   it("submits the chosen SIP period in UTC", async () => {
