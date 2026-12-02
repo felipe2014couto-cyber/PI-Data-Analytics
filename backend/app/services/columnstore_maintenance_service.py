@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import text
@@ -259,7 +259,7 @@ class ColumnstoreMaintenanceService:
         return candidates, total_pending
 
     def find_index_bloat_candidates(self, min_index_bytes: int = 8 * 1024 * 1024) -> List[ChunkCandidate]:
-        """Find compressed chunks with empty heap (0 live tuples) but bloated B-tree indexes."""
+        """Find compressed chunks with 0 live tuples and empty heap or bloated B-tree indexes."""
         if not self.is_postgresql():
             return []
 
@@ -282,11 +282,16 @@ class ColumnstoreMaintenanceService:
         LEFT JOIN pg_stat_all_tables st ON st.schemaname = c.chunk_schema AND st.relname = c.chunk_name
         WHERE c.hypertable_name = 'pi_samples_timescale'
           AND c.is_compressed = true
-          AND pg_relation_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) = 0
           AND COALESCE(st.n_live_tup, 0) = 0
-          AND pg_indexes_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) >= :min_index_bytes
+          AND (
+              pg_relation_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass)
+              + pg_indexes_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass)
+          ) >= :min_index_bytes
           AND c.range_end < NOW() - INTERVAL '7 days'
-        ORDER BY pg_indexes_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass) DESC;
+        ORDER BY (
+            pg_relation_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass)
+            + pg_indexes_size(format('%I.%I', c.chunk_schema, c.chunk_name)::regclass)
+        ) DESC;
         """
         candidates: List[ChunkCandidate] = []
         with self.engine.connect() as conn:
@@ -673,6 +678,77 @@ class ColumnstoreMaintenanceService:
             logger.warning("chunk_vacuum_failed_or_timed_out chunk=%s duration=%.2fs err=%s", chunk_name, dur, exc)
             return False, dur, f"Desalocação física pendente (VACUUM não concluído: {exc})"
 
+    def is_chunk_rowstore_empty(self, chunk_name: str) -> bool:
+        """Return True only when the uncompressed rowstore heap of the chunk has zero rows."""
+        if not self.is_postgresql():
+            return False
+
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                text(f"SELECT 1 FROM ONLY _timescaledb_internal.{chunk_name} LIMIT 1;")
+            ).first()
+        return row is None
+
+    def compact_empty_compressed_chunk(self, chunk_name: str) -> Tuple[bool, float, int, Optional[str]]:
+        """Physically reclaim empty heap pages and bloated B-tree indexes via VACUUM FULL.
+
+        Only runs when ``vacuum_enabled`` is True and ``ONLY _timescaledb_internal.<chunk>``
+        is verified empty (0 rows in rowstore). Always enforces ``lock_timeout`` and
+        ``statement_timeout`` on a dedicated autocommit connection.
+        """
+        if not self.is_postgresql():
+            return False, 0.0, 0, "Disponível apenas em PostgreSQL."
+        if not self.vacuum_enabled:
+            return False, 0.0, 0, "VACUUM desabilitado por configuração."
+
+        t0 = _now()
+        try:
+            if not self.is_chunk_rowstore_empty(chunk_name):
+                dur = (_now() - t0).total_seconds()
+                return (
+                    False,
+                    dur,
+                    0,
+                    f"Chunk {chunk_name} ainda possui linhas no rowstore; VACUUM FULL abortado.",
+                )
+
+            pre = self.measure_chunk_storage(chunk_name)
+            before_bytes = pre["heap_bytes"] + pre["index_bytes"]
+
+            logger.info(
+                "chunk_compact_full_start chunk=%s lock_timeout=%ss statement_timeout=%ss heap_before=%d index_before=%d",
+                chunk_name,
+                self.vacuum_lock_timeout_seconds,
+                self.vacuum_statement_timeout_seconds,
+                pre["heap_bytes"],
+                pre["index_bytes"],
+            )
+            with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.execute(text(f"SET lock_timeout = '{self.vacuum_lock_timeout_seconds * 1000}ms';"))
+                conn.execute(text(f"SET statement_timeout = '{self.vacuum_statement_timeout_seconds}s';"))
+                conn.execute(text(f"VACUUM FULL _timescaledb_internal.{chunk_name};"))
+                conn.execute(text(f"ANALYZE _timescaledb_internal.{chunk_name};"))
+
+            post = self.measure_chunk_storage(chunk_name)
+            after_bytes = post["heap_bytes"] + post["index_bytes"]
+            recovered = max(0, before_bytes - after_bytes)
+            dur = (_now() - t0).total_seconds()
+            logger.info(
+                "chunk_compact_full_success chunk=%s heap_before=%d heap_after=%d index_before=%d index_after=%d recovered=%d duration=%.2fs",
+                chunk_name,
+                pre["heap_bytes"],
+                post["heap_bytes"],
+                pre["index_bytes"],
+                post["index_bytes"],
+                recovered,
+                dur,
+            )
+            return True, dur, recovered, None
+        except Exception as exc:
+            dur = (_now() - t0).total_seconds()
+            logger.warning("chunk_compact_full_failed chunk=%s duration=%.2fs err=%s", chunk_name, dur, exc)
+            return False, dur, 0, f"Compactação física (VACUUM FULL) não concluída: {exc}"
+
     def verify_post_metrics(self, pre: PreConversionMetrics) -> Tuple[int, int, int]:
         """Verify post-recompression integrity across the chunk's interval on the hypertable.
 
@@ -909,16 +985,35 @@ class ColumnstoreMaintenanceService:
                             index_after = storage_post["index_bytes"]
                             total_after = storage_post["total_bytes"]
                             if (
-                                heap_after == 0
-                                and storage_post["live_tuples"] == 0
-                                and index_after >= 8 * 1024 * 1024
+                                (heap_after > 0 or index_after >= 8 * 1024 * 1024)
+                                and self.is_chunk_rowstore_empty(candidate.chunk_name)
                             ):
-                                reidx_ok, _, _, _ = self.reindex_empty_compressed_chunk(candidate.chunk_name)
-                                if reidx_ok:
+                                comp_ok, comp_dur, _, comp_msg = self.compact_empty_compressed_chunk(
+                                    candidate.chunk_name
+                                )
+                                vacuum_duration += comp_dur
+                                if comp_ok:
                                     storage_post = self.measure_chunk_storage(candidate.chunk_name)
                                     heap_after = storage_post["heap_bytes"]
                                     index_after = storage_post["index_bytes"]
                                     total_after = storage_post["total_bytes"]
+                                else:
+                                    if (
+                                        heap_after == 0
+                                        and storage_post["live_tuples"] == 0
+                                        and index_after >= 8 * 1024 * 1024
+                                    ):
+                                        reidx_ok, reidx_dur, _, _ = self.reindex_empty_compressed_chunk(
+                                            candidate.chunk_name
+                                        )
+                                        vacuum_duration += reidx_dur
+                                        if reidx_ok:
+                                            storage_post = self.measure_chunk_storage(candidate.chunk_name)
+                                            heap_after = storage_post["heap_bytes"]
+                                            index_after = storage_post["index_bytes"]
+                                            total_after = storage_post["total_bytes"]
+                                    if comp_msg and not vacuum_message:
+                                        vacuum_message = comp_msg
                             recovered = max(0, pre.total_bytes - total_after)
                         else:
                             vacuum_pending = True
@@ -960,12 +1055,15 @@ async def run_columnstore_maintenance_loop(stop_event: asyncio.Event) -> None:
     global maintenance_status
     svc = ColumnstoreMaintenanceService()
     interval = getattr(settings, "columnstore_maintenance_interval_seconds", 300)
+    chunks_per_cycle = max(1, int(getattr(settings, "columnstore_maintenance_chunks_per_cycle", 1)))
+    cooldown_until: Dict[str, datetime] = {}
 
     maintenance_status.enabled = getattr(settings, "columnstore_maintenance_enabled", False)
     maintenance_status.vacuum_enabled = getattr(settings, "columnstore_maintenance_vacuum_enabled", False)
     logger.info(
-        "columnstore_maintenance_worker_started interval=%ss enabled=%s vacuum_enabled=%s",
+        "columnstore_maintenance_worker_started interval=%ss chunks_per_cycle=%s enabled=%s vacuum_enabled=%s",
         interval,
+        chunks_per_cycle,
         maintenance_status.enabled,
         maintenance_status.vacuum_enabled,
     )
@@ -985,120 +1083,161 @@ async def run_columnstore_maintenance_loop(stop_event: asyncio.Event) -> None:
         maintenance_status.last_cycle_started = _now()
         maintenance_status.waiting_reason = "Buscando chunks candidatos..."
 
+        now = _now()
+        cooldown_until = {k: v for k, v in cooldown_until.items() if v > now}
+
         try:
-            candidates, total_pending = await asyncio.get_event_loop().run_in_executor(
-                None, svc.find_candidates
-            )
+            loop = asyncio.get_event_loop()
+            candidates, total_pending = await loop.run_in_executor(None, svc.find_candidates)
             maintenance_status.candidate_chunks_count = len(candidates)
             maintenance_status.pending_delta_bytes = total_pending
 
-            if not candidates:
-                if svc.vacuum_enabled:
-                    bloat_candidates = await asyncio.get_event_loop().run_in_executor(
-                        None, svc.find_index_bloat_candidates
+            eligible_candidates = [c for c in candidates if c.chunk_name not in cooldown_until]
+            selected_candidates: List[ChunkCandidate] = []
+            backfill_blocked_any = False
+            for cand in eligible_candidates:
+                blocked = await loop.run_in_executor(
+                    None, svc.check_overlapping_backfill, cand.range_start, cand.range_end
+                )
+                if not blocked:
+                    selected_candidates.append(cand)
+                    if len(selected_candidates) >= chunks_per_cycle:
+                        break
+                else:
+                    backfill_blocked_any = True
+                    logger.debug("candidate_skipped_due_to_backfill chunk=%s", cand.chunk_name)
+
+            if selected_candidates:
+                for idx, selected_candidate in enumerate(selected_candidates):
+                    if stop_event.is_set():
+                        break
+                    maintenance_status.backfill_blocked = False
+                    maintenance_status.current_chunk = selected_candidate.chunk_name
+                    maintenance_status.chunk_range = (
+                        f"{selected_candidate.range_start.isoformat()} -> {selected_candidate.range_end.isoformat()}"
                     )
-                    selected_bloat: Optional[ChunkCandidate] = None
+                    maintenance_status.started_at = _now()
+                    maintenance_status.waiting_reason = (
+                        f"Processando reconversão de {selected_candidate.chunk_name}..."
+                    )
+
+                    result = await loop.run_in_executor(
+                        None, svc.process_one_chunk, selected_candidate, stop_event
+                    )
+
+                    maintenance_status.last_duration_seconds = result.duration_seconds
+                    maintenance_status.last_cycle_completed = _now()
+                    maintenance_status.current_chunk = None
+
+                    if result.success:
+                        maintenance_status.last_success = _now()
+                        maintenance_status.chunks_processed_total += 1
+                        maintenance_status.bytes_recovered_total += result.bytes_recovered
+                        maintenance_status.last_error = None
+                        maintenance_status.waiting_reason = (
+                            f"Sucesso no chunk {result.chunk_name} "
+                            f"({result.bytes_recovered // (1024 * 1024)} MB recuperados)."
+                        )
+                        if result.bytes_recovered == 0 and result.heap_after > 0:
+                            cooldown_until[selected_candidate.chunk_name] = _now() + timedelta(hours=6)
+                            logger.info(
+                                "chunk_cooldown_applied chunk=%s hours=6 reason=zero_bytes_recovered",
+                                selected_candidate.chunk_name,
+                            )
+                    else:
+                        maintenance_status.last_error = result.error_message
+                        maintenance_status.waiting_reason = (
+                            f"Falha no chunk {result.chunk_name}: {result.error_message}"
+                        )
+
+                    if idx + 1 < len(selected_candidates) and not stop_event.is_set():
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            pass
+
+            elif eligible_candidates and backfill_blocked_any:
+                maintenance_status.waiting_reason = "Todos os candidatos possuem backfills sobrepostos ativos."
+                maintenance_status.backfill_blocked = True
+                maintenance_status.last_cycle_completed = _now()
+
+            else:
+                bloat_processed = False
+                if svc.vacuum_enabled:
+                    bloat_candidates = await loop.run_in_executor(None, svc.find_index_bloat_candidates)
+                    selected_bloats: List[ChunkCandidate] = []
                     for cand in bloat_candidates:
-                        blocked = await asyncio.get_event_loop().run_in_executor(
+                        if cand.chunk_name in cooldown_until:
+                            continue
+                        blocked = await loop.run_in_executor(
                             None, svc.check_overlapping_backfill, cand.range_start, cand.range_end
                         )
                         if blocked:
                             continue
-                        lk_conflict = await asyncio.get_event_loop().run_in_executor(
+                        lk_conflict = await loop.run_in_executor(
                             None, svc.check_conflicting_locks, cand.chunk_name
                         )
                         if not lk_conflict:
-                            selected_bloat = cand
-                            break
-                    if selected_bloat is not None:
-                        maintenance_status.backfill_blocked = False
-                        maintenance_status.current_chunk = selected_bloat.chunk_name
-                        maintenance_status.chunk_range = (
-                            f"{selected_bloat.range_start.isoformat()} -> {selected_bloat.range_end.isoformat()}"
-                        )
-                        maintenance_status.started_at = _now()
-                        maintenance_status.waiting_reason = (
-                            f"Reindexando índices vazios de {selected_bloat.chunk_name}..."
-                        )
-                        ok, dur, recovered, err = await asyncio.get_event_loop().run_in_executor(
-                            None, svc.reindex_empty_compressed_chunk, selected_bloat.chunk_name
-                        )
-                        maintenance_status.last_duration_seconds = dur
-                        maintenance_status.last_cycle_completed = _now()
-                        maintenance_status.current_chunk = None
-                        if ok:
-                            maintenance_status.last_success = _now()
-                            maintenance_status.chunks_processed_total += 1
-                            maintenance_status.bytes_recovered_total += recovered
-                            maintenance_status.last_error = None
-                            maintenance_status.waiting_reason = (
-                                f"Índices de {selected_bloat.chunk_name} compactados "
-                                f"({recovered // (1024 * 1024)} MB recuperados)."
+                            selected_bloats.append(cand)
+                            if len(selected_bloats) >= chunks_per_cycle:
+                                break
+
+                    if selected_bloats:
+                        bloat_processed = True
+                        for idx, selected_bloat in enumerate(selected_bloats):
+                            if stop_event.is_set():
+                                break
+                            maintenance_status.backfill_blocked = False
+                            maintenance_status.current_chunk = selected_bloat.chunk_name
+                            maintenance_status.chunk_range = (
+                                f"{selected_bloat.range_start.isoformat()} -> {selected_bloat.range_end.isoformat()}"
                             )
-                        else:
-                            maintenance_status.last_error = err
-                            maintenance_status.waiting_reason = (
-                                f"Falha ao reindexar {selected_bloat.chunk_name}: {err}"
-                            )
-                        try:
-                            await asyncio.wait_for(stop_event.wait(), timeout=float(interval))
-                        except asyncio.TimeoutError:
-                            pass
-                        continue
+                            maintenance_status.started_at = _now()
+                            if selected_bloat.heap_bytes > 0:
+                                maintenance_status.waiting_reason = (
+                                    f"Compactando chunk vazio {selected_bloat.chunk_name}..."
+                                )
+                                ok, dur, recovered, err = await loop.run_in_executor(
+                                    None, svc.compact_empty_compressed_chunk, selected_bloat.chunk_name
+                                )
+                            else:
+                                maintenance_status.waiting_reason = (
+                                    f"Reindexando índices vazios de {selected_bloat.chunk_name}..."
+                                )
+                                ok, dur, recovered, err = await loop.run_in_executor(
+                                    None, svc.reindex_empty_compressed_chunk, selected_bloat.chunk_name
+                                )
+                            maintenance_status.last_duration_seconds = dur
+                            maintenance_status.last_cycle_completed = _now()
+                            maintenance_status.current_chunk = None
+                            if ok:
+                                maintenance_status.last_success = _now()
+                                maintenance_status.chunks_processed_total += 1
+                                maintenance_status.bytes_recovered_total += recovered
+                                maintenance_status.last_error = None
+                                maintenance_status.waiting_reason = (
+                                    f"Chunk {selected_bloat.chunk_name} compactado "
+                                    f"({recovered // (1024 * 1024)} MB recuperados)."
+                                )
+                                if recovered == 0:
+                                    cooldown_until[selected_bloat.chunk_name] = _now() + timedelta(hours=6)
+                            else:
+                                maintenance_status.last_error = err
+                                maintenance_status.waiting_reason = (
+                                    f"Falha ao compactar {selected_bloat.chunk_name}: {err}"
+                                )
+                                if err and "ainda possui linhas no rowstore" in err:
+                                    cooldown_until[selected_bloat.chunk_name] = _now() + timedelta(hours=6)
 
-                maintenance_status.waiting_reason = "Nenhum chunk com delta rowstore pendente."
-                maintenance_status.last_cycle_completed = _now()
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=float(interval))
-                except asyncio.TimeoutError:
-                    pass
-                continue
+                            if idx + 1 < len(selected_bloats) and not stop_event.is_set():
+                                try:
+                                    await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                                except asyncio.TimeoutError:
+                                    pass
 
-            # Pick the first safe candidate (smallest)
-            selected_candidate: Optional[ChunkCandidate] = None
-            for cand in candidates:
-                blocked = await asyncio.get_event_loop().run_in_executor(
-                    None, svc.check_overlapping_backfill, cand.range_start, cand.range_end
-                )
-                if not blocked:
-                    selected_candidate = cand
-                    break
-                else:
-                    logger.debug("candidate_skipped_due_to_backfill chunk=%s", cand.chunk_name)
-
-            if not selected_candidate:
-                maintenance_status.waiting_reason = "Todos os candidatos possuem backfills sobrepostos ativos."
-                maintenance_status.backfill_blocked = True
-                maintenance_status.last_cycle_completed = _now()
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=float(interval))
-                except asyncio.TimeoutError:
-                    pass
-                continue
-
-            maintenance_status.backfill_blocked = False
-            maintenance_status.current_chunk = selected_candidate.chunk_name
-            maintenance_status.chunk_range = f"{selected_candidate.range_start.isoformat()} -> {selected_candidate.range_end.isoformat()}"
-            maintenance_status.started_at = _now()
-            maintenance_status.waiting_reason = f"Processando reconversão de {selected_candidate.chunk_name}..."
-
-            result = await asyncio.get_event_loop().run_in_executor(
-                None, svc.process_one_chunk, selected_candidate, stop_event
-            )
-
-            maintenance_status.last_duration_seconds = result.duration_seconds
-            maintenance_status.last_cycle_completed = _now()
-            maintenance_status.current_chunk = None
-
-            if result.success:
-                maintenance_status.last_success = _now()
-                maintenance_status.chunks_processed_total += 1
-                maintenance_status.bytes_recovered_total += result.bytes_recovered
-                maintenance_status.last_error = None
-                maintenance_status.waiting_reason = f"Sucesso no chunk {result.chunk_name} ({result.bytes_recovered // (1024*1024)} MB recuperados)."
-            else:
-                maintenance_status.last_error = result.error_message
-                maintenance_status.waiting_reason = f"Falha no chunk {result.chunk_name}: {result.error_message}"
+                if not bloat_processed:
+                    maintenance_status.waiting_reason = "Nenhum chunk com delta rowstore pendente."
+                    maintenance_status.last_cycle_completed = _now()
 
         except Exception as exc:
             logger.error("columnstore_maintenance_cycle_error err=%s", exc, exc_info=True)

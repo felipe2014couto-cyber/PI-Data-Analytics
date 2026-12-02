@@ -794,3 +794,100 @@ def test_cagg_refresh_respects_retention_cutoff(monkeypatch):
     assert "pi_recorded_plot_1m" not in refreshed
     assert refreshed == ["pi_recorded_plot_5m", "pi_recorded_plot_hourly", "pi_recorded_plot_daily"]
 
+
+def test_compact_empty_compressed_chunk_reclaims_space_and_guards_nonempty():
+    """Verify VACUUM FULL runs only when rowstore is verified empty and vacuum_enabled is True."""
+    svc = ColumnstoreMaintenanceService(
+        vacuum_enabled=True,
+        vacuum_lock_timeout_seconds=2,
+        vacuum_statement_timeout_seconds=60,
+    )
+    mock_engine = MagicMock()
+    mock_conn = MagicMock()
+    mock_engine.dialect.name = "postgresql"
+    mock_engine.connect.return_value.execution_options.return_value.__enter__.return_value = mock_conn
+    svc.engine = mock_engine
+
+    # Guard: refuses if rowstore has rows
+    with patch.object(svc, "is_chunk_rowstore_empty", return_value=False):
+        ok_nonempty, _, rec_nonempty, err_nonempty = svc.compact_empty_compressed_chunk("_hyper_1_220_chunk")
+
+    assert ok_nonempty is False
+    assert rec_nonempty == 0
+    assert "ainda possui linhas no rowstore" in (err_nonempty or "")
+    assert not mock_conn.execute.called
+
+    # Executes VACUUM FULL + ANALYZE when rowstore is empty
+    mock_conn.reset_mock()
+    with patch.object(svc, "is_chunk_rowstore_empty", return_value=True), \
+         patch.object(
+             svc,
+             "measure_chunk_storage",
+             side_effect=[
+                 {"heap_bytes": 137_117_696, "index_bytes": 134_725_632, "total_bytes": 271_917_056, "live_tuples": 1100, "dead_tuples": 0},
+                 {"heap_bytes": 0, "index_bytes": 65_536, "total_bytes": 65_536, "live_tuples": 0, "dead_tuples": 0},
+             ],
+         ):
+        ok, _, recovered, err = svc.compact_empty_compressed_chunk("_hyper_1_220_chunk")
+
+    assert ok is True
+    assert err is None
+    assert recovered == (137_117_696 + 134_725_632) - 65_536
+    calls = [str(c[0][0]) for c in mock_conn.execute.call_args_list]
+    assert any("lock_timeout = '2000ms'" in c for c in calls)
+    assert any("statement_timeout = '60s'" in c for c in calls)
+    assert any("VACUUM FULL _timescaledb_internal._hyper_1_220_chunk;" in c for c in calls)
+    assert any("ANALYZE _timescaledb_internal._hyper_1_220_chunk;" in c for c in calls)
+
+
+def test_process_one_chunk_compacts_when_heap_after_remains_and_rowstore_empty():
+    """Verify process_one_chunk runs compact_empty_compressed_chunk when plain VACUUM leaves empty heap/indexes."""
+    svc = ColumnstoreMaintenanceService(vacuum_enabled=True)
+    cand = ChunkCandidate(
+        chunk_schema="_timescaledb_internal",
+        chunk_name="_hyper_1_220_chunk",
+        range_start=_utc_dt(30),
+        range_end=_utc_dt(29),
+        is_compressed=True,
+        heap_bytes=137_117_696,
+        index_bytes=134_725_632,
+        toast_bytes=73_728,
+        total_bytes=271_917_056,
+        live_tuples=1100,
+        dead_tuples=0,
+    )
+
+    pre_inst = MagicMock()
+    pre_inst.total_rows = 3_028_635
+    pre_inst.total_bytes = 271_917_056
+
+    with patch.object(svc, "check_overlapping_backfill", return_value=None), \
+         patch.object(svc, "check_conflicting_locks", return_value=None), \
+         patch.object(svc, "collect_pre_metrics", return_value=pre_inst), \
+         patch.object(svc, "execute_recompression"), \
+         patch.object(svc, "verify_post_metrics", return_value=(3_028_635, 134_725_632, 137_117_696)), \
+         patch.object(svc, "execute_vacuum", return_value=(True, 0.4, None)), \
+         patch.object(svc, "is_chunk_rowstore_empty", return_value=True), \
+         patch.object(
+             svc,
+             "compact_empty_compressed_chunk",
+             return_value=(True, 1.1, 271_777_792, None),
+         ) as mock_compact, \
+         patch.object(
+             svc,
+             "measure_chunk_storage",
+             side_effect=[
+                 {"heap_bytes": 137_117_696, "index_bytes": 134_725_632, "total_bytes": 271_917_056, "live_tuples": 1100, "dead_tuples": 0},
+                 {"heap_bytes": 137_117_696, "index_bytes": 134_725_632, "total_bytes": 271_917_056, "live_tuples": 1100, "dead_tuples": 0},
+                 {"heap_bytes": 0, "index_bytes": 65_536, "total_bytes": 139_264, "live_tuples": 0, "dead_tuples": 0},
+             ],
+         ):
+        result = svc.process_one_chunk(cand)
+
+    assert result.success is True
+    assert mock_compact.called
+    assert result.heap_after == 0
+    assert result.index_after == 65_536
+    assert result.bytes_recovered == 271_917_056 - 139_264
+
+
