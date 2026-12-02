@@ -1,6 +1,9 @@
 # PI Analytics Data
 
-> **Documentação de Arquitetura:** Veja [docs/ARQUITETURA.md](docs/ARQUITETURA.md) para a visão completa e atualizada do sistema, diagramas Mermaid (fluxo, sequência SIP e modelo de dados), workers, cache e operação.
+> **Documentação de Arquitetura:**
+> - Documento completo no GitHub: [docs/ARQUITETURA.md](docs/ARQUITETURA.md)
+> - Diagramas visuais: [Simplificado (PNG)](docs/arquitetura-simplificada.png) · [Técnico Completo (PNG)](docs/arquitetura-completa.png)
+> - Explorador interativo HTML: [docs/arquitetura-interativa.html](docs/arquitetura-interativa.html)
 
 ## Configuração permanente da autenticação
 

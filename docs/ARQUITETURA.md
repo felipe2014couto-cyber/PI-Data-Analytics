@@ -2,9 +2,22 @@
 
 Documentação técnica oficial da arquitetura atual do **PI Analytics Data** (frontend React/Vite, backend FastAPI, workers assíncronos, banco TimescaleDB/PostgreSQL e integrações somente leitura com PI Web API e SIP Oracle).
 
+> **Versão visual e interativa:**
+> - **Explorador HTML Interativo (abrir no navegador):** [arquitetura-interativa.html](arquitetura-interativa.html)
+> - **Diagrama Simplificado:** [arquitetura-simplificada.png](arquitetura-simplificada.png) · [SVG](arquitetura-simplificada.svg)
+> - **Diagrama Técnico Completo:** [arquitetura-completa.png](arquitetura-completa.png) · [SVG](arquitetura-completa.svg)
+
 ---
 
-## 1. Visão Geral
+## 1. Visão Simplificada (Executiva)
+
+![Arquitetura Simplificada — PI Analytics Data](arquitetura-simplificada.png)
+
+---
+
+## 2. Visão Geral Técnica (Completa)
+
+![Arquitetura Completa — PI Analytics Data](arquitetura-completa.png)
 
 ```mermaid
 flowchart TB

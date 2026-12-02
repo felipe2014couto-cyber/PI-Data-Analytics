@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arquitetura Interativa — PI Analytics Data</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --content: #f1f5f9;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --accent: #059669;
+    }
+    html[data-theme="dark"] {
+      --bg: #0b1220;
+      --card: #111a2e;
+      --content: #17233b;
+      --border: #2a3b5c;
+      --card-border: #22304d;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --accent: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: "DejaVu Sans", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      background: var(--content);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--card-border);
+    }
+    .container { max-width: 1320px; margin: 0 auto; padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .subcard { background: var(--content); border: 1px solid var(--card-border); border-radius: 10px; padding: 12px; }
+    .header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .badge {
+      display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--content); color: var(--fg);
+    }
+    .badge-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .h1 { font-size: 20px; font-weight: 700; margin: 8px 0 4px; }
+    .h2 { font-size: 16px; font-weight: 700; margin: 0 0 6px; }
+    .muted { color: var(--muted); font-size: 13px; margin: 0; }
+    .small { font-size: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .tabs { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+    .btn {
+      padding: 8px 13px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--card); color: var(--fg); font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--primary); }
+    .btn.active, .btn-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .hidden { display: none !important; }
+    .overview-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 960px) { .overview-grid { grid-template-columns: 1fr; } }
+    .layer-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+      font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; margin-bottom: 8px;
+    }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 900px) { .grid-4, .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 600px) { .grid-4, .grid-2, .grid-5 { grid-template-columns: 1fr; } }
+    .arch-node {
+      text-align: left; width: 100%; padding: 10px 12px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--card); color: var(--fg);
+      cursor: pointer; transition: transform .15s, border-color .15s, opacity .15s;
+    }
+    .arch-node:hover { transform: translateY(-1px); }
+    .arch-node.selected { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary); }
+    .arch-node.connected { border-color: var(--accent); }
+    .arch-node.dimmed { opacity: 0.5; }
+    .arch-node-title { font-weight: 700; font-size: 13px; margin-bottom: 3px; }
+    .arch-node-sub { font-size: 12px; color: var(--muted); }
+    .arrow-band { text-align: center; font-size: 12px; color: var(--muted); padding: 4px 0; }
+    .diagram-frame { background: #ffffff; border: 1px solid var(--border); border-radius: 10px; padding: 10px; overflow-x: auto; }
+    .diagram-frame svg { width: 100%; height: auto; display: block; min-width: 720px; }
+    .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .flow-layout { display: grid; grid-template-columns: 5fr 7fr; gap: 14px; align-items: start; }
+    @media (max-width: 860px) { .flow-layout { grid-template-columns: 1fr; } }
+    .step-btn {
+      width: 100%; text-align: left; padding: 10px 12px; border-radius: 8px;
+      border: 1px solid var(--card-border); background: var(--card); color: var(--fg); cursor: pointer;
+    }
+    .step-btn.active { border-color: var(--primary); background: var(--content); }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--card-border); vertical-align: top; }
+    th { font-size: 12px; color: var(--muted); }
+    input[type="search"] {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--content); color: var(--fg); font-size: 12px; min-width: 220px;
+    }
+    .stack-col { display: flex; flex-direction: column; gap: 10px; }
+    .row-wrap { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    ul { margin: 6px 0 0; padding-left: 18px; }
+    li { margin-bottom: 4px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="card header">
+      <div>
+        <div class="badges">
+          <span class="badge badge-primary">PI Analytics Data</span>
+          <span class="badge mono">Alembic: 20261201_sip_db_tables</span>
+          <span class="badge mono">GitHub Ready (100% offline)</span>
+        </div>
+        <h1 class="h1">Arquitetura Interativa do Sistema</h1>
+        <p class="muted">React 18 + Vite (:9001) &rarr; FastAPI (:9000) &rarr; TimescaleDB / PG 18 (:6543) &amp; Fontes Somente Leitura (PI Web API · SIP Oracle)</p>
+      </div>
+      <div class="row-wrap">
+        <button type="button" id="theme-toggle" class="btn btn-sm">Alternar Tema (Claro / Escuro)</button>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Abas de arquitetura">
+      <button type="button" data-tab="overview" class="btn active">1. Mapa Interativo</button>
+      <button type="button" data-tab="complete" class="btn">2. Diagrama Completo</button>
+      <button type="button" data-tab="simple" class="btn">3. Diagrama Simplificado</button>
+      <button type="button" data-tab="flows" class="btn">4. Fluxos de Dados</button>
+      <button type="button" data-tab="workers" class="btn">5. Workers &amp; TimescaleDB</button>
+      <button type="button" data-tab="routes" class="btn">6. Módulos &amp; Rotas</button>
+    </nav>
+
+    <!-- TAB 1: MAPA INTERATIVO -->
+    <section id="tab-overview" class="tab-panel overview-grid">
+      <div class="card stack-col">
+        <div class="toolbar" style="margin-bottom:4px;">
+          <strong>Clique em qualquer componente para ver arquivos, limites e conexões</strong>
+          <button type="button" id="reset-node-selection" class="btn btn-sm">Limpar seleção</button>
+        </div>
+
+        <div class="subcard">
+          <div class="layer-head">
+            <span>Camada 1 · Frontend (React 18 + TypeScript + Vite + ECharts · :9001)</span>
+            <span class="mono">frontend/src/</span>
+          </div>
+          <div class="grid-4">
+            <button type="button" data-node="fe-cadastros" class="arch-node"><div class="arch-node-title">Cadastros</div><div class="arch-node-sub">Equipamentos · Tags PI · Tabelas SIP</div></button>
+            <button type="button" data-node="fe-analises" class="arch-node"><div class="arch-node-title">Análises</div><div class="arch-node-sub">Visualização · Tabelas · CEP · Kanban</div></button>
+            <button type="button" data-node="fe-dashboards" class="arch-node"><div class="arch-node-title">Dashboards</div><div class="arch-node-sub">Grade livre · Tabelas · Auto-refresh</div></button>
+            <button type="button" data-node="fe-admin" class="arch-node"><div class="arch-node-title">Sistema / Admin</div><div class="arch-node-sub">Usuários · Recargas · Saúde DB</div></button>
+          </div>
+        </div>
+
+        <div class="arrow-band mono">&darr; HTTPS / JSON + GZip (&ge; 1 KB) · Cookie HttpOnly JWT + CSRF &uarr;</div>
+
+        <div class="subcard">
+          <div class="layer-head">
+            <span>Camada 2 · Backend FastAPI (Python 3.12 · ASGI · :9000)</span>
+            <span class="mono">backend/app/</span>
+          </div>
+          <div class="grid-4">
+            <button type="button" data-node="be-auth" class="arch-node"><div class="arch-node-title">Segurança &amp; Escopo</div><div class="arch-node-sub">JWT · CSRF · RBAC · Equipment Scope</div></button>
+            <button type="button" data-node="be-api" class="arch-node"><div class="arch-node-title">API &amp; Consultas</div><div class="arch-node-sub">TimeSeries · CEP · Tabelas SIP · Saúde</div></button>
+            <button type="button" data-node="be-cache" class="arch-node"><div class="arch-node-title">Caches em Memória</div><div class="arch-node-sub">WebId 24h · Visual · Tabelas SIP 45s</div></button>
+            <button type="button" data-node="be-workers" class="arch-node"><div class="arch-node-title">Workers &amp; Scheduler</div><div class="arch-node-sub">9 workers PG Lock + CEP 15m</div></button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="subcard stack-col">
+            <div class="layer-head" style="margin-bottom:0;">
+              <span>Camada 3 · TimescaleDB (:6543)</span>
+              <span class="mono">PG 18 Docker</span>
+            </div>
+            <button type="button" data-node="db-hypertables" class="arch-node"><div class="arch-node-title">Hypertables (Bruto + Hypercore)</div><div class="arch-node-sub">pi_samples_timescale (&gt;7d) · sip_samples_timescale</div></button>
+            <button type="button" data-node="db-cagg" class="arch-node"><div class="arch-node-title">Continuous Aggregates (Plot)</div><div class="arch-node-sub">10s · 1m · 5m · hourly · daily</div></button>
+            <button type="button" data-node="db-meta" class="arch-node"><div class="arch-node-title">Catálogo, Cobertura &amp; Snapshots</div><div class="arch-node-sub">tags · sip_database_tags · coverage · cep_panel_snapshots</div></button>
+          </div>
+
+          <div class="subcard stack-col">
+            <div class="layer-head" style="margin-bottom:0;">
+              <span>Camada 4 · Fontes Externas (READ ONLY)</span>
+              <span class="mono">Zero escrita</span>
+            </div>
+            <button type="button" data-node="ext-pi" class="arch-node"><div class="arch-node-title">PI Web API (Só Workers)</div><div class="arch-node-sub">/points · /streamsets · /streams/{id}/recorded · Lock PG</div></button>
+            <button type="button" data-node="ext-sip" class="arch-node"><div class="arch-node-title">SIP Oracle (READ ONLY)</div><div class="arch-node-sub">sqlglot AST + SET TRANSACTION READ ONLY · 30s · máx 5.000</div></button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="card stack-col">
+        <div class="small muted mono" style="text-transform:uppercase;font-weight:700;">Inspetor de Componente</div>
+        <div id="inspector-body" class="stack-col"></div>
+      </aside>
+    </section>
+
+    <!-- TAB 2: DIAGRAMA COMPLETO -->
+    <section id="tab-complete" class="tab-panel hidden card">
+      <div class="toolbar">
+        <div>
+          <h2 class="h2">Arquitetura Técnica Completa</h2>
+          <p class="muted">Visão detalhada de camadas, portas, locks PostgreSQL, caches e garantias somente leitura.</p>
+        </div>
+        <div class="row-wrap">
+          <button type="button" class="btn btn-sm" onclick="downloadSvg('svg-complete', 'arquitetura-completa.svg')">Baixar SVG</button>
+          <button type="button" class="btn btn-sm btn-primary" onclick="downloadPng('svg-complete', 'arquitetura-completa.png', 1600, 1060)">Baixar PNG</button>
+        </div>
+      </div>
+      <div class="diagram-frame" id="complete-diagram-container"></div>
+    </section>
+
+    <!-- TAB 3: DIAGRAMA SIMPLIFICADO -->
+    <section id="tab-simple" class="tab-panel hidden card">
+      <div class="toolbar">
+        <div>
+          <h2 class="h2">Arquitetura Simplificada (Executiva)</h2>
+          <p class="muted">Fluxo de ponta a ponta resumido em 4 pilares para apresentação e alinhamento rápido.</p>
+        </div>
+        <div class="row-wrap">
+          <button type="button" class="btn btn-sm" onclick="downloadSvg('svg-simple', 'arquitetura-simplificada.svg')">Baixar SVG</button>
+          <button type="button" class="btn btn-sm btn-primary" onclick="downloadPng('svg-simple', 'arquitetura-simplificada.png', 1400, 720)">Baixar PNG</button>
+        </div>
+      </div>
+      <div class="diagram-frame" id="simple-diagram-container"></div>
+    </section>
+
+    <!-- TAB 4: FLUXOS -->
+    <section id="tab-flows" class="tab-panel hidden card stack-col">
+      <div class="row-wrap" id="flow-selector"></div>
+      <div class="flow-layout">
+        <div class="stack-col" id="flow-steps"></div>
+        <div class="subcard stack-col" id="flow-detail"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: WORKERS & TIMESCALE -->
+    <section id="tab-workers" class="tab-panel hidden stack-col">
+      <div class="card stack-col">
+        <div class="toolbar" style="margin-bottom:0;">
+          <div>
+            <h2 class="h2">Workers em Segundo Plano &amp; Agendadores</h2>
+            <p class="muted">Coordenados por <code>WorkerSupervisor</code> com eleição de líder via PostgreSQL Advisory Locks.</p>
+          </div>
+          <input id="worker-filter" type="search" placeholder="Filtrar worker ou lock..." />
+        </div>
+        <div class="grid-2" id="workers-grid"></div>
+      </div>
+
+      <div class="card stack-col">
+        <h2 class="h2">Estratégia de Resolução no TimescaleDB (Continuous Aggregates)</h2>
+        <p class="muted">O <code>DatabaseTimeSeriesService</code> escolhe automaticamente o nível de detalhe para manter ~1.200 pts/tag sem consultar o PI Web API online.</p>
+        <div class="grid-5">
+          <div class="subcard"><div class="mono" style="font-weight:700;">&le; 6 horas</div><div class="small muted"><code>pi_recorded_plot_10s</code></div></div>
+          <div class="subcard"><div class="mono" style="font-weight:700;">&le; 2 dias</div><div class="small muted"><code>pi_recorded_plot_1m</code></div></div>
+          <div class="subcard"><div class="mono" style="font-weight:700;">&le; 14 dias</div><div class="small muted"><code>pi_recorded_plot_5m</code></div></div>
+          <div class="subcard"><div class="mono" style="font-weight:700;">&le; 31 dias</div><div class="small muted"><code>pi_recorded_plot_hourly</code></div></div>
+          <div class="subcard"><div class="mono" style="font-weight:700;">&gt; 31 dias</div><div class="small muted"><code>pi_recorded_plot_daily</code></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: ROTAS -->
+    <section id="tab-routes" class="tab-panel hidden card stack-col">
+      <div class="toolbar" style="margin-bottom:0;">
+        <div>
+          <h2 class="h2">Mapa de Rotas &amp; Permissões</h2>
+          <p class="muted">Filtre pelo perfil de usuário para ver quais telas ficam acessíveis.</p>
+        </div>
+        <div class="row-wrap" id="role-filters"></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seção</th>
+              <th>Rota</th>
+              <th>Página / Componente</th>
+              <th>Perfis</th>
+              <th>Finalidade</th>
+            </tr>
+          </thead>
+          <tbody id="routes-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const SVG_COMPLETE = `<svg id="svg-complete" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1060" width="1600" height="1060" font-family="DejaVu Sans, Arial, Helvetica, sans-serif">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" /></marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" /></marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5" /></marker>
+  </defs>
+  <rect width="1600" height="1060" fill="#f8fafc" />
+  <rect x="40" y="20" width="1520" height="68" rx="12" fill="#0f172a" />
+  <text x="68" y="49" fill="#ffffff" font-size="22" font-weight="700">PI Analytics Data — Arquitetura Técnica Atual</text>
+  <text x="68" y="73" fill="#cbd5e1" font-size="13">React 18 + Vite (:9001)  ·  FastAPI (:9000)  ·  TimescaleDB / PG 18 (:6543)  ·  PI Web API &amp; SIP Oracle (Somente Leitura)</text>
+  <rect x="1310" y="34" width="224" height="38" rx="8" fill="#1e293b" stroke="#334155" />
+  <text x="1422" y="58" text-anchor="middle" fill="#93c5fd" font-size="12" font-weight="700">Alembic: 20261201_sip_db_tables</text>
+  <rect x="40" y="104" width="1520" height="156" rx="14" fill="#eff6ff" stroke="#93c5fd" stroke-width="2" />
+  <text x="64" y="130" fill="#1e3a8a" font-size="13" font-weight="700">CAMADA 1 · FRONTEND (React 18 + TypeScript + Vite + Apache ECharts · Porta 9001 · frontend/src/)</text>
+  <rect x="64" y="146" width="354" height="96" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
+  <text x="80" y="172" fill="#1d4ed8" font-size="15" font-weight="700">Cadastros</text>
+  <text x="80" y="196" fill="#334155" font-size="12">Equipamentos · Seções · Variáveis</text>
+  <text x="80" y="218" fill="#475569" font-size="11.5">Tags PI/SIP · Tabelas SQL (Validar)</text>
+  <rect x="438" y="146" width="354" height="96" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
+  <text x="454" y="172" fill="#1d4ed8" font-size="15" font-weight="700">Análises</text>
+  <text x="454" y="196" fill="#334155" font-size="12">Visualização (Base Cíclica / Unidade)</text>
+  <text x="454" y="218" fill="#475569" font-size="11.5">Tabelas (pop-up) · CEP · Kanban</text>
+  <rect x="812" y="146" width="354" height="96" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
+  <text x="828" y="172" fill="#1d4ed8" font-size="15" font-weight="700">Dashboards (Rb3Dashboard)</text>
+  <text x="828" y="196" fill="#334155" font-size="12">Grade livre · CEP · Tags PI · Tabelas</text>
+  <text x="828" y="218" fill="#475569" font-size="11.5">Auto-refresh por painel + Manual</text>
+  <rect x="1186" y="146" width="350" height="96" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
+  <text x="1202" y="172" fill="#1d4ed8" font-size="15" font-weight="700">Sistema &amp; Admin</text>
+  <text x="1202" y="196" fill="#334155" font-size="12">Menu Dashboards · Usuários</text>
+  <text x="1202" y="218" fill="#475569" font-size="11.5">Recargas PI/SIP · Saúde do Banco</text>
+  <line x1="785" y1="260" x2="785" y2="302" stroke="#2563eb" stroke-width="2.5" marker-end="url(#arrow-blue)" />
+  <line x1="815" y1="306" x2="815" y2="264" stroke="#2563eb" stroke-width="2.5" marker-end="url(#arrow-blue)" />
+  <rect x="595" y="270" width="410" height="24" rx="6" fill="#dbeafe" />
+  <text x="800" y="286" text-anchor="middle" fill="#1e40af" font-size="12" font-weight="700">HTTPS / REST JSON + GZip (≥ 1 KB) · Cookie JWT + CSRF</text>
+  <rect x="40" y="308" width="1520" height="246" rx="14" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2" />
+  <text x="64" y="334" fill="#065f46" font-size="13" font-weight="700">CAMADA 2 · BACKEND FASTAPI (Python 3.12 · ASGI · Porta 9000 · backend/app/)</text>
+  <rect x="64" y="348" width="474" height="86" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
+  <text x="82" y="373" fill="#047857" font-size="15" font-weight="700">API REST &amp; Serviços de Consulta (/api/*)</text>
+  <text x="82" y="396" fill="#334155" font-size="12.5">time_series · cep · sip (validate/columns/rows) · health</text>
+  <text x="82" y="416" fill="#475569" font-size="12">Gráficos e CEP lêem 100% do TimescaleDB (sem fallback ao PI)</text>
+  <rect x="562" y="348" width="474" height="86" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
+  <text x="580" y="373" fill="#047857" font-size="15" font-weight="700">Segurança, Auth &amp; Escopo por Equipamento</text>
+  <text x="580" y="396" fill="#334155" font-size="12.5">Cookie HttpOnly JWT · CSRF (validate_csrf) · RBAC</text>
+  <text x="580" y="416" fill="#475569" font-size="12">enforce_access + filter_equipment_scope automático no ORM</text>
+  <rect x="1060" y="348" width="476" height="86" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
+  <text x="1078" y="373" fill="#047857" font-size="15" font-weight="700">Caches em Memória (LRU / Single-Flight)</text>
+  <text x="1078" y="396" fill="#334155" font-size="12.5">WebIdCache (24h) · VisualCache (15s recente / 300s histórico)</text>
+  <text x="1078" y="416" fill="#475569" font-size="12">Cache Tabelas SIP: TTL 45s (invalidado ao editar / bypass refresh)</text>
+  <rect x="64" y="448" width="1472" height="90" rx="10" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.5" />
+  <text x="82" y="470" fill="#065f46" font-size="13" font-weight="700">WorkerSupervisor (Eleição de Líder via PostgreSQL Advisory Locks) + Agendador CEP</text>
+  <rect x="82" y="482" width="272" height="44" rx="7" fill="#f0fdf4" stroke="#86efac" />
+  <text x="94" y="501" fill="#064e3b" font-size="12.5" font-weight="700">ingestion (lock 2147483601)</text>
+  <text x="94" y="518" fill="#475569" font-size="12">Borda ao vivo PI (~10s / 1m)</text>
+  <rect x="372" y="482" width="272" height="44" rx="7" fill="#f0fdf4" stroke="#86efac" />
+  <text x="384" y="501" fill="#064e3b" font-size="12.5" font-weight="700">backfill &amp; immediate</text>
+  <text x="384" y="518" fill="#475569" font-size="12">Recargas históricas e lacunas</text>
+  <rect x="662" y="482" width="272" height="44" rx="7" fill="#f0fdf4" stroke="#86efac" />
+  <text x="674" y="501" fill="#064e3b" font-size="12.5" font-weight="700">cagg_refresh (2147483608)</text>
+  <text x="674" y="518" fill="#475569" font-size="12">Refresh em lotes dos agregados</text>
+  <rect x="952" y="482" width="272" height="44" rx="7" fill="#f0fdf4" stroke="#86efac" />
+  <text x="964" y="501" fill="#064e3b" font-size="12.5" font-weight="700">sip · deletion · norm · maint</text>
+  <text x="964" y="518" fill="#475569" font-size="12">Recarga SIP, exclusões, limites</text>
+  <rect x="1242" y="482" width="276" height="44" rx="7" fill="#f0fdf4" stroke="#86efac" />
+  <text x="1254" y="501" fill="#064e3b" font-size="12.5" font-weight="700">cep_panel_scheduler (62151126)</text>
+  <text x="1254" y="518" fill="#475569" font-size="12">Snapshots: 15m · 1h · 23h15 BRT</text>
+  <line x1="420" y1="554" x2="420" y2="604" stroke="#4f46e5" stroke-width="2.5" marker-end="url(#arrow-indigo)" />
+  <line x1="450" y1="608" x2="450" y2="558" stroke="#4f46e5" stroke-width="2.5" marker-end="url(#arrow-indigo)" />
+  <rect x="275" y="568" width="320" height="24" rx="6" fill="#e0e7ff" />
+  <text x="435" y="584" text-anchor="middle" fill="#3730a3" font-size="12" font-weight="700">psycopg3 · UPSERT &amp; Leitura Histórica / Snapshots</text>
+  <line x1="1060" y1="554" x2="1060" y2="604" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrow-amber)" />
+  <rect x="895" y="568" width="324" height="24" rx="6" fill="#fef3c7" />
+  <text x="1057" y="584" text-anchor="middle" fill="#92400e" font-size="12" font-weight="700">PI: Só Workers  |  SIP Tabelas: API Direta READ ONLY</text>
+  <line x1="1420" y1="554" x2="1420" y2="604" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrow-amber)" />
+  <rect x="1310" y="568" width="220" height="24" rx="6" fill="#ffedd5" />
+  <text x="1420" y="584" text-anchor="middle" fill="#9a3412" font-size="12" font-weight="700">sip_reload_worker → SIP</text>
+  <rect x="40" y="610" width="790" height="378" rx="14" fill="#eef2ff" stroke="#a5b4fc" stroke-width="2" />
+  <text x="64" y="636" fill="#312e81" font-size="13" font-weight="700">CAMADA 3 · BANCO HISTÓRICO — TimescaleDB / PostgreSQL 18 (Docker · Porta 6543)</text>
+  <rect x="64" y="652" width="742" height="96" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" />
+  <text x="82" y="677" fill="#4338ca" font-size="15" font-weight="700">Hypertables (Dados Brutos + Compressão Hypercore &gt; 7 dias)</text>
+  <text x="82" y="700" fill="#334155" font-size="12.5">pi_samples_timescale: chunks de 1 dia · chave (tag_id, ts, source_mode) · qualidade PI</text>
+  <text x="82" y="722" fill="#475569" font-size="12">sip_samples_timescale: séries temporais importadas das fontes SIP</text>
+  <rect x="64" y="762" width="742" height="98" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" />
+  <text x="82" y="787" fill="#4338ca" font-size="15" font-weight="700">Continuous Aggregates (Plot — Materialização Incremental)</text>
+  <text x="82" y="810" fill="#334155" font-size="12.5">pi_recorded_plot_10s (≤6h) · _1m (≤2d) · _5m (≤14d) · _hourly (≤31d) · _daily (&gt;31d)</text>
+  <text x="82" y="832" fill="#475569" font-size="12">Seleção dinâmica para ~1.200 pts/tag preservando primeiro/último/mínimo/máximo</text>
+  <rect x="64" y="874" width="742" height="96" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" />
+  <text x="82" y="899" fill="#4338ca" font-size="15" font-weight="700">Catálogo, Cobertura, Jobs &amp; Snapshots</text>
+  <text x="82" y="922" fill="#334155" font-size="12.5">equipments · sections · pi_tags · sip_sources · sip_database_tags · users</text>
+  <text x="82" y="944" fill="#475569" font-size="12">pi_ingestion_state · pi_ingestion_coverage (compactada) · pi_backfill_jobs · cep_panel_snapshots</text>
+  <rect x="854" y="610" width="706" height="378" rx="14" fill="#fff7ed" stroke="#fdba74" stroke-width="2" />
+  <text x="878" y="636" fill="#9a3412" font-size="13" font-weight="700">CAMADA 4 · FONTES EXTERNAS (100% SOMENTE LEITURA · ZERO ESCRITA)</text>
+  <rect x="878" y="652" width="658" height="150" rx="10" fill="#ffffff" stroke="#fed7aa" stroke-width="1.5" />
+  <text x="896" y="679" fill="#c2410c" font-size="15" font-weight="700">PI Web API (OSIsoft / AVEVA)</text>
+  <rect x="1312" y="661" width="206" height="24" rx="6" fill="#ffedd5" />
+  <text x="1415" y="677" text-anchor="middle" fill="#9a3412" font-size="12" font-weight="700">EXCLUSIVO DOS WORKERS</text>
+  <text x="896" y="707" fill="#334155" font-size="12.5">Endpoints GET: /points · /streamsets/{mode} · /streams/{webId}/recorded</text>
+  <text x="896" y="730" fill="#475569" font-size="12">Proteção: Semáforo global + Advisory Lock PostgreSQL + Retry/Backoff exponencial</text>
+  <text x="896" y="753" fill="#475569" font-size="12">Divisão recursiva automática quando RecordedValues satura o limite de pontos</text>
+  <text x="896" y="776" fill="#9a3412" font-size="12" font-weight="700">Consultas online de usuários (gráficos/CEP) NUNCA acessam o PI Web API</text>
+  <rect x="878" y="818" width="658" height="152" rx="10" fill="#ffffff" stroke="#fed7aa" stroke-width="1.5" />
+  <text x="896" y="845" fill="#c2410c" font-size="15" font-weight="700">Banco SIP (Oracle)</text>
+  <rect x="1302" y="827" width="216" height="24" rx="6" fill="#fef3c7" />
+  <text x="1410" y="843" text-anchor="middle" fill="#92400e" font-size="12" font-weight="700">SET TRANSACTION READ ONLY</text>
+  <text x="896" y="873" fill="#334155" font-size="12.5">1) Fontes Temporais (SipSource): recarga sob demanda → sip_samples_timescale</text>
+  <text x="896" y="896" fill="#334155" font-size="12.5">2) Tabelas de Banco (SipDatabaseTag): leitura direta ao vivo (Análises &amp; Dashboards)</text>
+  <text x="896" y="919" fill="#475569" font-size="12">Bloqueio AST via sqlglot (só SELECT/WITH) + sem DML/DDL/locks/DB links/SYS</text>
+  <text x="896" y="942" fill="#9a3412" font-size="12" font-weight="700">Timeout 30s · Teto 5.000 linhas (ROWNUM) · rollback() garantido no finally</text>
+  <rect x="40" y="1004" width="1520" height="36" rx="8" fill="#e2e8f0" />
+  <text x="800" y="1027" text-anchor="middle" fill="#334155" font-size="12" font-weight="600">Operação Linux: systemd --user (pi-analytics-backend :9000 · pi-analytics-frontend :9001)  |  Docker: pi_analytics-timescaledb-1 (:6543)  |  Docs: docs/ARQUITETURA.md</text>
+</svg>`;
+
+    const SVG_SIMPLE = `<svg id="svg-simple" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 720" width="1400" height="720" font-family="DejaVu Sans, Arial, Helvetica, sans-serif">
+  <defs>
+    <marker id="arrow-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" /></marker>
+    <marker id="arrow-orange-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" /></marker>
+  </defs>
+  <rect width="1400" height="720" fill="#f8fafc" />
+  <rect x="40" y="24" width="1320" height="70" rx="12" fill="#0f172a" />
+  <text x="70" y="54" fill="#ffffff" font-size="22" font-weight="700">PI Analytics Data — Arquitetura Simplificada</text>
+  <text x="70" y="78" fill="#cbd5e1" font-size="13">Visão executiva de ponta a ponta: da coleta nos bancos industriais até os gráficos, tabelas e dashboards</text>
+  <rect x="44" y="120" width="296" height="430" rx="14" fill="#fff7ed" stroke="#fb923c" stroke-width="2" />
+  <rect x="44" y="120" width="296" height="46" rx="14" fill="#ea580c" />
+  <rect x="44" y="152" width="296" height="14" fill="#ea580c" />
+  <text x="192" y="149" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">1. Fontes Industriais</text>
+  <rect x="64" y="186" width="256" height="128" rx="10" fill="#ffffff" stroke="#fed7aa" stroke-width="1.5" />
+  <text x="82" y="214" fill="#c2410c" font-size="15" font-weight="700">PI Web API</text>
+  <text x="82" y="238" fill="#334155" font-size="12.5">Tags temporais do processo</text>
+  <text x="82" y="260" fill="#475569" font-size="12">Leitura em segundo plano apenas</text>
+  <text x="82" y="280" fill="#475569" font-size="12">pelos workers automáticos</text>
+  <rect x="64" y="330" width="256" height="138" rx="10" fill="#ffffff" stroke="#fed7aa" stroke-width="1.5" />
+  <text x="82" y="358" fill="#c2410c" font-size="15" font-weight="700">SIP Oracle</text>
+  <text x="82" y="382" fill="#334155" font-size="12.5">Fontes temporais + Tabelas SQL</text>
+  <text x="82" y="404" fill="#475569" font-size="12">Acesso 100% somente leitura</text>
+  <text x="82" y="424" fill="#475569" font-size="12">(timeout 30s · máx 5.000 linhas)</text>
+  <rect x="64" y="492" width="256" height="38" rx="8" fill="#ffedd5" />
+  <text x="192" y="516" text-anchor="middle" fill="#9a3412" font-size="12.5" font-weight="700">Zero escrita na origem</text>
+  <line x1="340" y1="280" x2="380" y2="280" stroke="#475569" stroke-width="3" marker-end="url(#arrow-s)" />
+  <rect x="384" y="120" width="296" height="430" rx="14" fill="#eef2ff" stroke="#818cf8" stroke-width="2" />
+  <rect x="384" y="120" width="296" height="46" rx="14" fill="#4f46e5" />
+  <rect x="384" y="152" width="296" height="14" fill="#4f46e5" />
+  <text x="532" y="149" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">2. Coleta &amp; Banco Histórico</text>
+  <rect x="404" y="186" width="256" height="128" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" />
+  <text x="422" y="214" fill="#4338ca" font-size="15" font-weight="700">Workers Automáticos</text>
+  <text x="422" y="238" fill="#334155" font-size="12.5">Ingestão ao vivo + Recargas</text>
+  <text x="422" y="260" fill="#475569" font-size="12">Preenche lacunas de histórico</text>
+  <text x="422" y="280" fill="#475569" font-size="12">Calcula snapshots CEP (15m)</text>
+  <rect x="404" y="330" width="256" height="138" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" />
+  <text x="422" y="358" fill="#4338ca" font-size="15" font-weight="700">TimescaleDB (PG 18)</text>
+  <text x="422" y="382" fill="#334155" font-size="12.5">Séries comprimidas (&gt;7 dias)</text>
+  <text x="422" y="404" fill="#475569" font-size="12">Agregados rápidos (10s a 1d)</text>
+  <text x="422" y="424" fill="#475569" font-size="12">Catálogo, usuários e cobertura</text>
+  <rect x="404" y="492" width="256" height="38" rx="8" fill="#e0e7ff" />
+  <text x="532" y="516" text-anchor="middle" fill="#3730a3" font-size="12.5" font-weight="700">Gráficos 100% no banco local</text>
+  <line x1="680" y1="280" x2="720" y2="280" stroke="#475569" stroke-width="3" marker-end="url(#arrow-s)" />
+  <rect x="724" y="120" width="296" height="430" rx="14" fill="#ecfdf5" stroke="#34d399" stroke-width="2" />
+  <rect x="724" y="120" width="296" height="46" rx="14" fill="#059669" />
+  <rect x="724" y="152" width="296" height="14" fill="#059669" />
+  <text x="872" y="149" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">3. Servidor &amp; Segurança</text>
+  <rect x="744" y="186" width="256" height="128" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
+  <text x="762" y="214" fill="#047857" font-size="15" font-weight="700">API FastAPI (:9000)</text>
+  <text x="762" y="238" fill="#334155" font-size="12.5">Entrega gráficos, CEP e tabelas</text>
+  <text x="762" y="260" fill="#475569" font-size="12">Valida SQL SIP com sqlglot</text>
+  <text x="762" y="280" fill="#475569" font-size="12">Respostas comprimidas (GZip)</text>
+  <rect x="744" y="330" width="256" height="138" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
+  <text x="762" y="358" fill="#047857" font-size="15" font-weight="700">Acesso &amp; Cache</text>
+  <text x="762" y="382" fill="#334155" font-size="12.5">Login JWT Cookie + CSRF</text>
+  <text x="762" y="404" fill="#475569" font-size="12">Filtro automático por equipamento</text>
+  <text x="762" y="424" fill="#475569" font-size="12">Cache rápido (Tabelas SIP: 45s)</text>
+  <rect x="744" y="492" width="256" height="38" rx="8" fill="#d1fae5" />
+  <text x="872" y="516" text-anchor="middle" fill="#065f46" font-size="12.5" font-weight="700">Isolamento por equipamento</text>
+  <line x1="1020" y1="280" x2="1060" y2="280" stroke="#475569" stroke-width="3" marker-end="url(#arrow-s)" />
+  <rect x="1064" y="120" width="296" height="430" rx="14" fill="#eff6ff" stroke="#60a5fa" stroke-width="2" />
+  <rect x="1064" y="120" width="296" height="46" rx="14" fill="#2563eb" />
+  <rect x="1064" y="152" width="296" height="14" fill="#2563eb" />
+  <text x="1212" y="149" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">4. Telas do Usuário (:9001)</text>
+  <rect x="1084" y="186" width="256" height="128" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
+  <text x="1102" y="214" fill="#1d4ed8" font-size="15" font-weight="700">Análises &amp; Tabelas</text>
+  <text x="1102" y="238" fill="#334155" font-size="12.5">Gráficos ECharts com zoom</text>
+  <text x="1102" y="260" fill="#475569" font-size="12">Tabelas SIP em pop-up + CSV</text>
+  <text x="1102" y="280" fill="#475569" font-size="12">Análise CEP e Kanban</text>
+  <rect x="1084" y="330" width="256" height="138" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
+  <text x="1102" y="358" fill="#1d4ed8" font-size="15" font-weight="700">Dashboards &amp; Admin</text>
+  <text x="1102" y="382" fill="#334155" font-size="12.5">Grade livre: CEP + Tags + Tabelas</text>
+  <text x="1102" y="404" fill="#475569" font-size="12">Auto-refresh salvo por painel</text>
+  <text x="1102" y="424" fill="#475569" font-size="12">Cadastros, Recargas e Saúde DB</text>
+  <rect x="1084" y="492" width="256" height="38" rx="8" fill="#dbeafe" />
+  <text x="1212" y="516" text-anchor="middle" fill="#1e40af" font-size="12.5" font-weight="700">Tempo real + Histórico rápido</text>
+  <path d="M 192 550 L 192 590 L 872 590 L 872 556" fill="none" stroke="#d97706" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#arrow-orange-s)" />
+  <rect x="370" y="576" width="328" height="24" rx="6" fill="#fef3c7" stroke="#fcd34d" />
+  <text x="534" y="592" text-anchor="middle" fill="#92400e" font-size="12" font-weight="700">Tabelas SIP: consulta direta ao vivo (READ ONLY)</text>
+  <rect x="44" y="624" width="1316" height="68" rx="10" fill="#e2e8f0" />
+  <text x="702" y="652" text-anchor="middle" fill="#0f172a" font-size="13.5" font-weight="700">Garantias da Arquitetura</text>
+  <text x="702" y="676" text-anchor="middle" fill="#334155" font-size="12.5">Zero escrita no PI e no SIP Oracle  ·  Gráficos e CEP nunca travam o PI  ·  Tabelas limitadas a 30s e 5.000 linhas  ·  Auto-refresh independente por dashboard</text>
+</svg>`;
+
+    document.getElementById("complete-diagram-container").innerHTML = SVG_COMPLETE;
+    document.getElementById("simple-diagram-container").innerHTML = SVG_SIMPLE;
+
+    window.downloadSvg = function(svgId, filename) {
+      const svgEl = document.getElementById(svgId);
+      const xml = new XMLSerializer().serializeToString(svgEl);
+      const blob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = filename; a.click();
+      URL.revokeObjectURL(url);
+    };
+
+    window.downloadPng = function(svgId, filename, w, h) {
+      const svgEl = document.getElementById(svgId);
+      const xml = new XMLSerializer().serializeToString(svgEl);
+      const blob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = function() {
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        URL.revokeObjectURL(url);
+        const pngUrl = canvas.toDataURL("image/png");
+        const a = document.createElement("a");
+        a.href = pngUrl; a.download = filename; a.click();
+      };
+      img.src = url;
+    };
+
+    const NODES = {
+      "fe-cadastros": { title: "Cadastros (Frontend)", layer: "Frontend · React", summary: "Equipamentos, seções, tipos de variável, tags PI/SIP e Tabelas de Banco.", connections: ["be-auth", "be-api"], files: ["frontend/src/pages/EquipmentsPage.tsx", "frontend/src/pages/SectionsPage.tsx", "frontend/src/pages/PiTagsPage.tsx", "frontend/src/pages/DatabaseTagsPage.tsx"], details: ["Botão Validar SQL executa prévia READ ONLY (ROWNUM <= 5) com erros reais do Oracle.", "Limite padrão configurável (100/500/1.000/5.000 ou Personalizado digitável)."] },
+      "fe-analises": { title: "Análises (Frontend)", layer: "Frontend · React + ECharts", summary: "Séries temporais, Tabelas SIP sob demanda, CEP e Kanban.", connections: ["be-auth", "be-api", "be-cache"], files: ["frontend/src/pages/DataVisualizationPage.tsx", "frontend/src/pages/DatabaseTablesAnalysisPage.tsx", "frontend/src/pages/CepAnalysisPage.tsx", "frontend/src/pages/KanbanPage.tsx"], details: ["Análises -> Tabelas usa pop-up (+ Nova tabela) com seleção de colunas e limite digitável.", "Visualização de Dados suporta zoom abortável e exportação CSV."] },
+      "fe-dashboards": { title: "Dashboards (Rb3Dashboard)", layer: "Frontend · React", summary: "Grade livre com cartões CEP, tags PI, Tabelas SIP e Auto-refresh salvo por painel.", connections: ["be-api", "be-cache", "db-meta"], files: ["frontend/src/pages/Rb3Dashboard.tsx", "frontend/src/components/DashboardTableWidget.tsx", "frontend/src/components/DashboardTagVisualization.tsx", "frontend/src/components/RowLimitSelector.tsx"], details: ["Auto-refresh individual (Desligado, 1m–30m) em localStorage, pausado quando oculto ou em edição.", "Clique em Calcular é consumido uma única vez para não repetir cálculo sozinho."] },
+      "fe-admin": { title: "Sistema & Admin", layer: "Frontend · React", summary: "Dashboards, usuários, recargas históricas PI/SIP e Saúde do Banco.", connections: ["be-auth", "be-api", "be-workers"], files: ["frontend/src/pages/DashboardMenuPage.tsx", "frontend/src/pages/AdminUsersPage.tsx", "frontend/src/pages/HistoricalReloadPage.tsx", "frontend/src/pages/DatabaseHealthPage.tsx"], details: ["Recargas históricas com detecção de lacunas e preservação de nomes de tags inativas.", "Saúde do Banco monitora latência, espaço, locks, lag e jobs TimescaleDB."] },
+      "be-auth": { title: "Segurança & Escopo", layer: "Backend · FastAPI", summary: "Cookie HttpOnly JWT, CSRF, RBAC e isolamento automático por equipamento.", connections: ["fe-cadastros", "fe-analises", "fe-admin", "be-api", "db-meta"], files: ["backend/app/api/auth.py", "backend/app/api/access.py", "backend/app/services/access_policy.py"], details: ["enforce_access valida equipamento em path, query e JSON body.", "filter_equipment_scope injeta filtro SQLAlchemy em queries ORM de operadores."] },
+      "be-api": { title: "API & Serviços", layer: "Backend · FastAPI", summary: "Roteadores REST (/api/*), CEP assíncrono, TimescaleDB e Tabelas SIP.", connections: ["fe-cadastros", "fe-analises", "fe-dashboards", "be-cache", "db-hypertables", "db-cagg", "db-meta", "ext-sip"], files: ["backend/app/api/router.py", "backend/app/api/time_series.py", "backend/app/api/sip.py", "backend/app/api/cep.py"], details: ["Gráficos e CEP lêem 100% do TimescaleDB (sem tocar no PI Web API).", "Tabelas SIP: /validate, /columns e /rows limitadas a 30s e 5.000 linhas."] },
+      "be-cache": { title: "Caches em Memória", layer: "Backend · In-Memory", summary: "WebIdCache (24h), VisualCache e cache TTL 45s de Tabelas SIP.", connections: ["be-api", "fe-analises", "fe-dashboards"], files: ["backend/app/services/cache.py", "backend/app/services/sip_oracle_service.py"], details: ["Cache SIP invalidado ao editar/excluir e ignorado quando refresh=true."] },
+      "be-workers": { title: "Workers & Agendador CEP", layer: "Backend · Async Loops", summary: "9 workers supervisionados com Advisory Locks PG + cep_panel_scheduler.", connections: ["ext-pi", "ext-sip", "db-hypertables", "db-cagg", "db-meta", "fe-admin"], files: ["backend/app/workers/supervisor.py", "backend/app/workers/ingestion_worker.py", "backend/app/workers/backfill_worker.py", "backend/app/services/cep_panel_scheduler.py"], details: ["Snapshots CEP em ciclos de 15m (24h/turno), 1h (7d) e 23h15 BRT (30d)."] },
+      "db-hypertables": { title: "Hypertables (TimescaleDB)", layer: "Banco · TimescaleDB", summary: "pi_samples_timescale (chunks 1 dia, Hypercore >7d) e sip_samples_timescale.", connections: ["be-api", "be-workers", "db-cagg"], files: ["backend/app/models/postgres.py", "backend/app/models/sip_history.py"], details: ["UPSERT idempotente em lotes por (tag_id, ts, source_mode)."] },
+      "db-cagg": { title: "Continuous Aggregates (Plot)", layer: "Banco · TimescaleDB", summary: "Agregados incrementais 10s, 1m, 5m, hourly e daily.", connections: ["db-hypertables", "be-api", "be-workers"], files: ["backend/app/services/cagg_refresh_service.py", "backend/app/services/database_time_series_service.py"], details: ["Refresh em lotes ordenados para evitar saturação de disco/CPU."] },
+      "db-meta": { title: "Catálogo, Cobertura & Snapshots", layer: "Banco · PostgreSQL", summary: "equipments, pi_tags, sip_database_tags, users, pi_ingestion_coverage e cep_panel_snapshots.", connections: ["be-auth", "be-api", "be-workers", "fe-dashboards"], files: ["backend/app/models/sip_history.py", "backend/app/models/cep_panel_snapshot.py", "backend/alembic/versions/20261201_sip_db_tables.py"], details: ["Cobertura compactada em ilhas contíguas para consultas e recargas rápidas."] },
+      "ext-pi": { title: "PI Web API (Somente Leitura)", layer: "Fonte Externa", summary: "Origem de séries PI acessada exclusivamente pelos workers.", connections: ["be-workers"], files: ["backend/app/integrations/pi/webapi_provider.py", "backend/app/services/streamset_client.py"], details: ["Semáforo global + Advisory Lock PG + retry/backoff + divisão de páginas saturadas."] },
+      "ext-sip": { title: "SIP Oracle (READ ONLY)", layer: "Fonte Externa", summary: "Consultado para fontes temporais (SipSource) e tabelas ao vivo (SipDatabaseTag).", connections: ["be-api", "be-workers"], files: ["backend/app/services/sip_oracle_service.py", "backend/app/workers/sip_reload_worker.py"], details: ["sqlglot AST allow-list + SET TRANSACTION READ ONLY + 30s + ROWNUM <= 5000 + rollback()."] }
+    };
+
+    const FLOWS = [
+      { id: "pi", name: "Ingestão PI → TimescaleDB → Gráficos", steps: [
+        { label: "1. Coleta PI", where: "ingestion_worker / backfill_worker", text: "Workers lêem /streamsets e /recorded no PI Web API usando semáforo e advisory lock PostgreSQL." },
+        { label: "2. Gravação & Cobertura", where: "pi_samples_timescale", text: "UPSERT idempotente na hypertable + consolidação dos intervalos em pi_ingestion_coverage." },
+        { label: "3. Continuous Aggregates", where: "cagg_refresh_service", text: "Atualização incremental dos agregados Plot (10s, 1m, 5m, hourly, daily)." },
+        { label: "4. Leitura Online", where: "GET /api/time-series", text: "Visualização de Dados lê 100% do TimescaleDB / VisualCache sem acessar o PI." }
+      ]},
+      { id: "sip", name: "Tabelas de Banco SIP (Somente Leitura)", steps: [
+        { label: "1. Validação SQL", where: "POST /api/sip/database-tags/validate", text: "sqlglot valida AST apenas SELECT/WITH; Oracle roda SET TRANSACTION READ ONLY com WHERE 1=0 e prévia de 5 linhas." },
+        { label: "2. Pop-up / Cartão", where: "Análises → Tabelas / Rb3Dashboard", text: "Usuário escolhe equipamento, seção, tabela, limite (preset ou digitável até 5.000) e colunas." },
+        { label: "3. Escopo & Cache 45s", where: "access.py + LruCache", text: "Valida permissão do equipamento e reaproveita resultado por 45s salvo refresh=true." },
+        { label: "4. Leitura Oracle", where: "SipOracleService.fetch_table_rows", text: "Executa SET TRANSACTION READ ONLY (timeout 30s, ROWNUM <= limit+1) e rollback() no finally." }
+      ]},
+      { id: "dash", name: "Dashboards & Auto-refresh", steps: [
+        { label: "1. Agendador CEP", where: "cep_panel_scheduler", text: "Gera snapshots a cada 15m (24h/turno), 1h (7d) e 23h15 BRT (30d)." },
+        { label: "2. Poll Leve & Calcular Único", where: "Rb3Dashboard (60s)", text: "Consulta snapshots salvos sem recalcular; cliques manuais em Calcular são consumidos apenas uma vez." },
+        { label: "3. Auto-refresh Configurável", where: "localStorage pi-rb3-refresh", text: "Intervalo salvo por painel atualiza tabelas (refresh=true), gráficos PI e snapshots suavemente." }
+      ]},
+      { id: "sec", name: "Segurança & Escopo por Equipamento", steps: [
+        { label: "1. Cookie JWT + CSRF", where: "api/auth.py + deps.py", text: "Autenticação via cookie HttpOnly e proteção CSRF em operações protegidas." },
+        { label: "2. enforce_access", where: "api/access.py", text: "Valida papel e IDs de equipamento/seção/tag/tabela antes da execução." },
+        { label: "3. Filtro ORM Automático", where: "access_policy.py", text: "Injeta filtro equipment_id IN allowed em consultas ORM de operadores." }
+      ]}
+    ];
+
+    const WORKERS = [
+      { name: "ingestion", lock: "2147483601", file: "workers/ingestion_worker.py", cadence: "~10s / 1m RECORDED", desc: "Coleta borda ao vivo do PI e grava pi_samples_timescale." },
+      { name: "backfill", lock: "2147483602", file: "workers/backfill_worker.py", cadence: "Contínuo / Lease 900s", desc: "Processa jobs históricos e lacunas com backoff e heartbeat." },
+      { name: "backfill_immediate", lock: "2147483607", file: "workers/backfill_worker.py", cadence: "Prioritário", desc: "Atende recargas administrativas imediatas." },
+      { name: "cagg_refresh", lock: "2147483608", file: "services/cagg_refresh_service.py", cadence: "Em lotes", desc: "Atualiza Continuous Aggregates (10s a daily)." },
+      { name: "sip_reload", lock: "2147483604", file: "workers/sip_reload_worker.py", cadence: "Por job", desc: "Recarrega fontes temporais SIP para sip_samples_timescale." },
+      { name: "deletion", lock: "2147483606", file: "workers/deletion_worker.py", cadence: "Por job", desc: "Remove assincronamente dados de tags excluídas." },
+      { name: "norm_limit_reload", lock: "2147483605", file: "workers/norm_limit_reload_worker.py", cadence: "Por job", desc: "Recarrega históricos de limites de norma." },
+      { name: "columnstore_maintenance", lock: "2147483603", file: "services/columnstore_maintenance_service.py", cadence: "Opcional", desc: "Manutenção/recompressão controlada de chunks Hypercore." },
+      { name: "cep_panel_scheduler", lock: "62151126", file: "services/cep_panel_scheduler.py", cadence: "15m / 1h / 23h15", desc: "Pré-calcula snapshots CEP dos dashboards." },
+      { name: "_cep_cleanup_loop", lock: "Local (API)", file: "app/main.py", cadence: "A cada 60s", desc: "Limpa operações CEP expiradas." }
+    ];
+
+    const ROUTES = [
+      { section: "Cadastros", path: "/cadastros/equipamentos", comp: "EquipmentsPage", roles: ["superadmin", "admin"], desc: "Equipamentos e condições CEP" },
+      { section: "Cadastros", path: "/cadastros/secoes", comp: "SectionsPage", roles: ["superadmin", "admin"], desc: "Seções e condição operacional CEP" },
+      { section: "Cadastros", path: "/cadastros/tipos-variavel", comp: "VariableTypesPage", roles: ["superadmin", "admin"], desc: "Tipos de variável e unidades" },
+      { section: "Cadastros", path: "/cadastros/tags-pi", comp: "PiTagsPage", roles: ["superadmin", "admin"], desc: "Tags PI Web API e Fontes Temporais SIP" },
+      { section: "Cadastros", path: "/cadastros/tags-banco", comp: "DatabaseTagsPage", roles: ["superadmin", "admin"], desc: "Tabelas de Banco SIP (Validar SQL + prévia)" },
+      { section: "Análises", path: "/analises/visualizacao", comp: "DataVisualizationPage", roles: ["superadmin", "operator"], desc: "Gráficos temporais, zoom dinâmico e CSV" },
+      { section: "Análises", path: "/analises/tabelas", comp: "DatabaseTablesAnalysisPage", roles: ["superadmin", "admin", "operator"], desc: "Consulta SIP em pop-up + colunas e limite digitável" },
+      { section: "Análises", path: "/analises/cep", comp: "CepAnalysisPage", roles: ["superadmin", "operator"], desc: "Análise de conformidade CEP" },
+      { section: "Análises", path: "/analises/kanban", comp: "KanbanPage", roles: ["superadmin", "operator"], desc: "Quadro Kanban" },
+      { section: "Dashboards", path: "/dashboards/:dashboardId", comp: "Rb3Dashboard", roles: ["superadmin", "admin", "operator"], desc: "Painéis com CEP, tags PI, tabelas SIP e Auto-refresh" },
+      { section: "Sistema", path: "/admin/dashboards", comp: "DashboardMenuPage", roles: ["superadmin", "admin"], desc: "Estrutura do menu de dashboards" },
+      { section: "Sistema", path: "/admin/usuarios", comp: "AdminUsersPage", roles: ["superadmin", "admin"], desc: "Usuários e acesso por equipamento" },
+      { section: "Sistema", path: "/admin/recargas-historicas", comp: "HistoricalReloadPage", roles: ["superadmin", "admin"], desc: "Recargas PI (com lacunas) e SIP" },
+      { section: "Sistema", path: "/admin/saude-banco", comp: "DatabaseHealthPage", roles: ["superadmin"], desc: "Diagnóstico completo do TimescaleDB" }
+    ];
+
+    // Theme toggle
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const root = document.documentElement;
+      root.dataset.theme = root.dataset.theme === "dark" ? "" : "dark";
+    });
+
+    // Tabs
+    const tabBtns = document.querySelectorAll("[data-tab]");
+    const tabPanels = document.querySelectorAll(".tab-panel");
+    tabBtns.forEach(btn => {
+      btn.addEventListener("click", () => {
+        tabBtns.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const target = `tab-${btn.dataset.tab}`;
+        tabPanels.forEach(panel => panel.classList.toggle("hidden", panel.id !== target));
+      });
+    });
+
+    // Overview Inspector
+    const nodeBtns = document.querySelectorAll(".arch-node");
+    const inspectorBody = document.getElementById("inspector-body");
+    let selectedNodeId = "be-api";
+    function renderInspector() {
+      const node = NODES[selectedNodeId];
+      const related = new Set([selectedNodeId, ...(node ? node.connections : [])]);
+      nodeBtns.forEach(btn => {
+        const id = btn.dataset.node;
+        btn.classList.toggle("selected", id === selectedNodeId);
+        btn.classList.toggle("connected", id !== selectedNodeId && related.has(id));
+        btn.classList.toggle("dimmed", Boolean(selectedNodeId) && !related.has(id));
+      });
+      if (!node) {
+        inspectorBody.innerHTML = `<p class="muted">Clique em qualquer bloco à esquerda para ver arquivos, limites e conexões.</p>`;
+        return;
+      }
+      inspectorBody.innerHTML = `
+        <div><div class="small mono muted">${node.layer}</div><h3 class="h2" style="margin:4px 0;">${node.title}</h3><p class="muted">${node.summary}</p></div>
+        <div class="subcard"><strong>Regras &amp; Garantias</strong><ul>${node.details.map(d => `<li>${d}</li>`).join("")}</ul></div>
+        <div class="subcard"><strong>Arquivos Principais</strong><div class="stack-col" style="margin-top:6px;gap:4px;">${node.files.map(f => `<code style="display:block;word-break:break-all;">${f}</code>`).join("")}</div></div>
+        <div><strong class="small">Conecta com:</strong><div class="row-wrap" style="margin-top:6px;">${node.connections.map(cid => `<button type="button" data-jump="${cid}" class="btn btn-sm">${NODES[cid]?.title || cid}</button>`).join("")}</div></div>
+      `;
+      inspectorBody.querySelectorAll("[data-jump]").forEach(el => {
+        el.addEventListener("click", () => { selectedNodeId = el.dataset.jump; renderInspector(); });
+      });
+    }
+    nodeBtns.forEach(btn => btn.addEventListener("click", () => { selectedNodeId = btn.dataset.node; renderInspector(); }));
+    document.getElementById("reset-node-selection").addEventListener("click", () => { selectedNodeId = null; renderInspector(); });
+    renderInspector();
+
+    // Flows
+    let activeFlowId = FLOWS[0].id, activeStepIdx = 0;
+    function renderFlows() {
+      const flow = FLOWS.find(f => f.id === activeFlowId) || FLOWS[0];
+      document.getElementById("flow-selector").innerHTML = FLOWS.map(f =>
+        `<button type="button" data-flow="${f.id}" class="btn btn-sm ${f.id === activeFlowId ? "active" : ""}">${f.name}</button>`
+      ).join("");
+      document.getElementById("flow-steps").innerHTML = flow.steps.map((s, idx) =>
+        `<button type="button" data-step="${idx}" class="step-btn ${idx === activeStepIdx ? "active" : ""}"><div style="font-weight:700;font-size:13px;">${s.label}</div><div class="small mono muted">${s.where}</div></button>`
+      ).join("");
+      const cur = flow.steps[activeStepIdx];
+      document.getElementById("flow-detail").innerHTML = `
+        <div class="toolbar" style="margin-bottom:4px;">
+          <span class="small mono muted">Etapa ${activeStepIdx + 1} de ${flow.steps.length}</span>
+          <div class="row-wrap">
+            <button type="button" id="flow-prev" class="btn btn-sm" ${activeStepIdx === 0 ? "disabled" : ""}>Anterior</button>
+            <button type="button" id="flow-next" class="btn btn-sm" ${activeStepIdx === flow.steps.length - 1 ? "disabled" : ""}>Próximo</button>
+          </div>
+        </div>
+        <h3 class="h2">${cur.label}</h3>
+        <div><code>${cur.where}</code></div>
+        <p style="margin:0;">${cur.text}</p>
+      `;
+      document.querySelectorAll("[data-flow]").forEach(b => b.addEventListener("click", () => { activeFlowId = b.dataset.flow; activeStepIdx = 0; renderFlows(); }));
+      document.querySelectorAll("[data-step]").forEach(b => b.addEventListener("click", () => { activeStepIdx = Number(b.dataset.step); renderFlows(); }));
+      document.getElementById("flow-prev").addEventListener("click", () => { if (activeStepIdx > 0) { activeStepIdx--; renderFlows(); } });
+      document.getElementById("flow-next").addEventListener("click", () => { if (activeStepIdx < flow.steps.length - 1) { activeStepIdx++; renderFlows(); } });
+    }
+    renderFlows();
+
+    // Workers
+    const workerFilter = document.getElementById("worker-filter");
+    function renderWorkers() {
+      const q = workerFilter.value.trim().toLowerCase();
+      const list = q ? WORKERS.filter(w => [w.name, w.lock, w.file, w.desc].some(v => v.toLowerCase().includes(q))) : WORKERS;
+      document.getElementById("workers-grid").innerHTML = list.map(w => `
+        <div class="subcard stack-col" style="gap:6px;">
+          <div class="row-wrap" style="justify-content:space-between;">
+            <strong class="mono">${w.name}</strong>
+            <span class="badge mono">Lock: ${w.lock}</span>
+          </div>
+          <div class="muted small">${w.desc}</div>
+          <div class="row-wrap small mono muted" style="justify-content:space-between;"><span>${w.file}</span><span>${w.cadence}</span></div>
+        </div>
+      `).join("");
+    }
+    workerFilter.addEventListener("input", renderWorkers);
+    renderWorkers();
+
+    // Routes
+    let activeRole = "all";
+    const ROLES = [{ id: "all", label: "Todos" }, { id: "superadmin", label: "Superadmin" }, { id: "admin", label: "Administrador" }, { id: "operator", label: "Operador" }];
+    function renderRoutes() {
+      document.getElementById("role-filters").innerHTML = ROLES.map(r =>
+        `<button type="button" data-role="${r.id}" class="btn btn-sm ${r.id === activeRole ? "active" : ""}">${r.label}</button>`
+      ).join("");
+      const list = activeRole === "all" ? ROUTES : ROUTES.filter(r => r.roles.includes(activeRole));
+      document.getElementById("routes-tbody").innerHTML = list.map(r => `
+        <tr>
+          <td><strong>${r.section}</strong></td>
+          <td class="mono small">${r.path}</td>
+          <td class="mono small">${r.comp}</td>
+          <td><div class="row-wrap">${r.roles.map(role => `<span class="badge">${role}</span>`).join("")}</div></td>
+          <td class="muted small">${r.desc}</td>
+        </tr>
+      `).join("");
+      document.querySelectorAll("[data-role]").forEach(b => b.addEventListener("click", () => { activeRole = b.dataset.role; renderRoutes(); }));
+    }
+    renderRoutes();
+  </script>
+</body>
+</html>
