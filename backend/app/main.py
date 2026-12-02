@@ -10,9 +10,11 @@ from app.api import register_error_handlers
 from app.api.router import api_router
 from app.core.config import settings
 from app.core.logging import configure_logging, logger
+from app.database.session import SessionLocal
 from app.integrations.pi.manager import shutdown_pi_provider, startup_pi_provider
 from app.services.cep_query_store import get_cep_query_store
 from app.services.query_registry import get_query_registry
+from app.services.runtime_config_service import apply_runtime_overrides_from_db
 
 
 async def _cep_cleanup_loop() -> None:
@@ -36,6 +38,11 @@ async def _cep_cleanup_loop() -> None:
 async def lifespan(_: FastAPI):
     configure_logging()
     logger.info("Starting %s in %s mode", settings.app_name, settings.app_env)
+    try:
+        with SessionLocal() as db:
+            apply_runtime_overrides_from_db(db)
+    except Exception:
+        logger.warning("runtime_config_override_skipped_on_startup", exc_info=True)
     await startup_pi_provider()
 
     # Start CEP cleanup task

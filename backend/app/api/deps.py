@@ -1,9 +1,12 @@
 """API dependencies."""
 from typing import Generator, Optional
 
+from datetime import datetime, timezone
 import hmac
 from fastapi import Depends, Request
 import jwt
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database.session import SessionLocal
@@ -19,6 +22,7 @@ from app.services.query_registry import QueryRegistry, get_query_registry
 from app.core.config import settings
 from app.core.exceptions import AuthenticationError, AuthorizationError, PasswordChangeRequiredError
 from app.core.security import decode_access_token
+from app.models.admin_ops import UserSession
 from app.models.user import User, UserRole
 
 
@@ -72,9 +76,31 @@ def get_authenticated_user(request: Request) -> User:
     try: claims = decode_access_token(token)
     except (jwt.PyJWTError, ValueError): raise AuthenticationError()
     user_id = claims.get("sub")
+    jti = claims.get("jti")
     with SessionLocal() as session:
         user = session.get(User, user_id)
         if not user or not user.is_active or user.auth_version != claims.get("auth_version"): raise AuthenticationError()
+        if jti:
+            try:
+                session_row = session.scalar(select(UserSession).where(UserSession.jti == jti))
+            except SQLAlchemyError:
+                session_row = None
+                session.rollback()
+            if session_row is not None:
+                if session_row.revoked_at is not None:
+                    raise AuthenticationError("Sessão encerrada.")
+                now = datetime.now(timezone.utc)
+                last_seen = session_row.last_seen_at
+                if last_seen.tzinfo is None:
+                    last_seen = last_seen.replace(tzinfo=timezone.utc)
+                if (now - last_seen).total_seconds() >= 60:
+                    try:
+                        session_row.last_seen_at = now
+                        session.commit()
+                    except SQLAlchemyError:
+                        session.rollback()
+        request.state.session_jti = jti
+        request.state.username = user.username
         session.expunge(user)
         return user
 

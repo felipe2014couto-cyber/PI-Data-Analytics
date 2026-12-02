@@ -26,7 +26,7 @@ const DatabaseTagsPage = lazy(() => import("./pages/DatabaseTagsPage").then(modu
 const DatabaseTablesAnalysisPage = lazy(() => import("./pages/DatabaseTablesAnalysisPage").then(module => ({ default: module.DatabaseTablesAnalysisPage })));
 const CepAnalysisPage = lazy(() => import("./pages/CepAnalysisPage").then(module => ({ default: module.CepAnalysisPage })));
 const KanbanPage = lazy(() => import("./pages/KanbanPage").then(module => ({ default: module.KanbanPage })));
-const AdminUsersPage = lazy(() => import("./pages/AdminUsersPage").then(module => ({ default: module.AdminUsersPage })));
+const AdminHubPage = lazy(() => import("./pages/AdminHubPage").then(module => ({ default: module.AdminHubPage })));
 const HistoricalReloadPage = lazy(() => import("./pages/HistoricalReloadPage").then(module => ({ default: module.HistoricalReloadPage })));
 const DatabaseHealthPage = lazy(() => import("./pages/DatabaseHealthPage").then(module => ({ default: module.DatabaseHealthPage })));
 
@@ -66,7 +66,10 @@ export default function App() {
           <Route path="analises/cep" element={<CepAnalysisPage />} />
           <Route path="analises/kanban" element={<KanbanPage />} />
           </Route>
-          <Route element={<ProtectedRoute admin />}><Route path="admin/usuarios" element={<AdminUsersPage />} /></Route>
+          <Route element={<ProtectedRoute admin />}>
+            <Route path="admin" element={<AdminHubPage />} />
+            <Route path="admin/usuarios" element={<AdminHubPage defaultTab="usuarios" />} />
+          </Route>
           <Route element={<ProtectedRoute admin />}><Route path="admin/recargas-historicas" element={<HistoricalReloadPage />} /></Route>
           <Route element={<ProtectedRoute roles={["superadmin"]} />}><Route path="admin/saude-banco" element={<DatabaseHealthPage />} /></Route>
           <Route path="dashboards/:dashboardId" element={<DashboardEntryPage />} />

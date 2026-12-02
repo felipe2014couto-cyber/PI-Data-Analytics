@@ -44,9 +44,27 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: str, auth_version: int) -> str:
+def create_access_token_with_meta(user_id: str, auth_version: int) -> tuple[str, str, datetime]:
     now = datetime.now(timezone.utc)
-    return jwt.encode({"sub": user_id, "iat": now, "exp": now + timedelta(minutes=settings.auth_jwt_expire_minutes), "jti": secrets.token_urlsafe(18), "auth_version": auth_version}, _secret(), algorithm=JWT_ALGORITHM)
+    expires_at = now + timedelta(minutes=settings.auth_jwt_expire_minutes)
+    jti = secrets.token_urlsafe(18)
+    token = jwt.encode(
+        {
+            "sub": user_id,
+            "iat": now,
+            "exp": expires_at,
+            "jti": jti,
+            "auth_version": auth_version,
+        },
+        _secret(),
+        algorithm=JWT_ALGORITHM,
+    )
+    return token, jti, expires_at
+
+
+def create_access_token(user_id: str, auth_version: int) -> str:
+    token, _, _ = create_access_token_with_meta(user_id, auth_version)
+    return token
 
 
 def decode_access_token(token: str) -> dict:

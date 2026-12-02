@@ -1,5 +1,6 @@
 """Centralized error handlers."""
 import logging
+import traceback
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -13,8 +14,18 @@ from app.core.error_codes import (
 )
 from app.core.exceptions import AppError
 from app.schemas.common import ErrorBody, ErrorResponse
+from app.services.admin_ops_service import record_system_error
 
 logger = logging.getLogger("pi_analytics_data.errors")
+
+
+def _infer_error_source(code: str | None) -> str:
+    upper = (code or "").upper()
+    if upper.startswith("SIP_"):
+        return "sip_oracle"
+    if upper.startswith("PI_"):
+        return "pi_web_api"
+    return "api"
 
 
 def _error_response(code: str, message: str, details: object, status_code: int) -> JSONResponse:
@@ -24,7 +35,18 @@ def _error_response(code: str, message: str, details: object, status_code: int) 
 
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
-    async def app_error_handler(_: Request, exc: AppError) -> JSONResponse:
+    async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+        if exc.status_code >= 500:
+            record_system_error(
+                source=_infer_error_source(exc.code),
+                severity="error",
+                code=exc.code,
+                message=exc.message,
+                details=repr(exc.details) if exc.details is not None else None,
+                request_path=request.url.path,
+                request_method=request.method,
+                actor_username=getattr(request.state, "username", None),
+            )
         return _error_response(
             code=exc.code,
             message=exc.message,
@@ -54,8 +76,18 @@ def register_error_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(Exception)
-    async def unhandled_error_handler(_: Request, exc: Exception) -> JSONResponse:
+    async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled exception: %s", exc)
+        record_system_error(
+            source="api",
+            severity="critical",
+            code=INTERNAL_ERROR,
+            message=str(exc) or exc.__class__.__name__,
+            details=traceback.format_exc(),
+            request_path=request.url.path,
+            request_method=request.method,
+            actor_username=getattr(request.state, "username", None),
+        )
         return _error_response(
             code=INTERNAL_ERROR,
             message="Erro interno do servidor.",

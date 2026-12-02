@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Form } from "react-bootstrap";
+import { Badge, Button, Form } from "react-bootstrap";
 import { Link, useOutletContext, useParams } from "react-router-dom";
 import { PageHeader } from "../components/PageHeader";
 import { useAuth } from "../auth/AuthContext";
@@ -13,7 +13,8 @@ import type { DashboardItem } from "../utils/dashboardMenu";
 
 export interface DashboardMenuContext {
   dashboards: DashboardItem[];
-  saveDashboards: (items: DashboardItem[]) => void;
+  dashboardsLoading?: boolean;
+  saveDashboards: (items: DashboardItem[]) => void | Promise<void>;
 }
 
 function descendants(items: DashboardItem[], id: string): Set<string> {
@@ -68,12 +69,12 @@ export function DashboardMenuPage() {
     setError("");
   }
 
-  function persist(items: DashboardItem[]) {
+  async function persist(items: DashboardItem[]) {
     try {
-      saveDashboards(items);
+      await saveDashboards(items);
       setForm();
-    } catch {
-      setError("Não foi possível salvar a configuração neste navegador.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Não foi possível salvar a configuração dos dashboards.");
     }
   }
 
@@ -83,14 +84,16 @@ export function DashboardMenuPage() {
     return <ul className="list-unstyled ms-3">
       {items.map(item => {
         const hasChildren = dashboards.some(child => child.parentId === item.id);
+        const eq = item.equipmentId ? equipment.find(e => e.id === item.equipmentId) : undefined;
         return <li key={item.id} className="mt-2">
           <div className="d-flex align-items-center flex-wrap gap-2">
             <Link to={`/dashboards/${item.id}`}>{item.name}</Link>
+            {eq ? <Badge bg="light" text="dark" className="border">{eq.code}</Badge> : null}
             <Button size="sm" variant="outline-secondary" onClick={() => setForm(item)}>Editar</Button>
             <Button size="sm" variant="outline-primary" onClick={() => setForm(undefined, item.id)}>Adicionar filho</Button>
             <Button size="sm" variant="outline-danger" disabled={hasChildren}
               title={hasChildren ? "Mova ou remova os filhos primeiro" : undefined}
-              onClick={() => persist(dashboards.filter(entry => entry.id !== item.id))}>Remover</Button>
+              onClick={() => void persist(dashboards.filter(entry => entry.id !== item.id))}>Remover</Button>
           </div>
           {renderItems(item.id)}
         </li>;
@@ -113,7 +116,7 @@ export function DashboardMenuPage() {
           if (selected) await cepApi.enablePanelSchedule(selected);
           const current = dashboards.find(entry => entry.id === editing);
           const item: DashboardItem = { kind: current?.kind, id: editing ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16).padStart(8, "0")).join(""), name: trimmed, parentId: parentId || null, equipmentId: selected };
-          persist(editing ? dashboards.map(entry => entry.id === editing ? item : entry) : [...dashboards, item]);
+          await persist(editing ? dashboards.map(entry => entry.id === editing ? item : entry) : [...dashboards, item]);
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : "Não foi possível ativar o cálculo automático.");
         } finally {
@@ -156,8 +159,9 @@ export function DashboardMenuPage() {
 export function DashboardEntryPage() {
   const { dashboardId } = useParams();
   const { user } = useAuth();
-  const { dashboards } = useOutletContext<DashboardMenuContext>();
+  const { dashboards, dashboardsLoading } = useOutletContext<DashboardMenuContext>();
   const item = dashboards.find(entry => entry.id === dashboardId);
+  if (!item && dashboardsLoading) return <p role="status" className="text-muted p-3">Carregando dashboard…</p>;
   if (!item) return <NotFoundPage />;
   if (item.kind !== "folder" && (item.equipmentId || item.kind === "rb3-process")) {
     const parent = dashboards.find(entry => entry.id === item.parentId);

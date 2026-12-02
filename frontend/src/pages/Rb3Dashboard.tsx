@@ -3,7 +3,7 @@ import { ApiError } from "../api/http";
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { Alert, Button, Form, Modal, ProgressBar } from "react-bootstrap";
-import { cepApi, equipmentsApi, sectionsApi } from "../api";
+import { cepApi, dashboardsApi, equipmentsApi, sectionsApi } from "../api";
 import { DashboardTableFields, DashboardTableView, emptyDashboardTableConfig, isValidDashboardTableConfig } from "../components/DashboardTableWidget";
 import type { DashboardTableConfig } from "../components/DashboardTableWidget";
 import { DashboardTagFields, DashboardTagVisualization, dashboardVisualizations, emptyTagVisualization } from "../components/DashboardTagVisualization";
@@ -181,23 +181,28 @@ function pushNeighbors(items: Placement[], id: string, rectangle: Rectangle, dir
   return items.map(item => positions.has(item.id) ? { ...item, rect: positions.get(item.id) } : item);
 }
 
+function parsePlacements(raw: unknown): Placement[] | null {
+  if (!Array.isArray(raw)) return null;
+  const stored: Placement[] = raw.filter(item => item && typeof item.id === "string" && !item.id.startsWith("shape-"));
+  if (new Set(stored.map(item => item.id)).size === stored.length
+    && stored.every(item => (widgets.some(widget => widget.id === item.id) || item.id.startsWith("indicator-"))
+      && (item.indicatorId === undefined || item.indicatorId === newIndicatorId || item.indicatorId === manualValueId || item.indicatorId === tagDataId || item.indicatorId === tableDataId
+        || isSectionIndicator(item.indicatorId) || widgets.some(widget => widget.id === item.indicatorId))
+      && (item.title === undefined || typeof item.title === "string")
+      && (item.value === undefined || typeof item.value === "string")
+      && (item.unit === undefined || typeof item.unit === "string")
+      && Number.isInteger(item.size) && item.size >= 2 && item.size <= 12
+      && (item.height === undefined || Number.isFinite(item.height) && item.height >= 140)
+      && (!item.rect || [item.rect.x, item.rect.y, item.rect.width, item.rect.height].every(Number.isFinite)
+        && item.rect.x >= 0 && item.rect.y >= 0 && item.rect.width > 0
+        && item.rect.x + item.rect.width <= 100.01 && item.rect.height >= 100))) return stored;
+  return null;
+}
+
 function readLayout(key: string): Placement[] {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
-    if (!Array.isArray(raw)) return layout;
-    const stored: Placement[] = raw.filter(item => item && typeof item.id === "string" && !item.id.startsWith("shape-"));
-    if (new Set(stored.map(item => item.id)).size === stored.length
-      && stored.every(item => (widgets.some(widget => widget.id === item.id) || item.id.startsWith("indicator-"))
-        && (item.indicatorId === undefined || item.indicatorId === newIndicatorId || item.indicatorId === manualValueId || item.indicatorId === tagDataId || item.indicatorId === tableDataId
-          || isSectionIndicator(item.indicatorId) || widgets.some(widget => widget.id === item.indicatorId))
-        && (item.title === undefined || typeof item.title === "string")
-        && (item.value === undefined || typeof item.value === "string")
-        && (item.unit === undefined || typeof item.unit === "string")
-        && Number.isInteger(item.size) && item.size >= 2 && item.size <= 12
-        && (item.height === undefined || Number.isFinite(item.height) && item.height >= 140)
-        && (!item.rect || [item.rect.x, item.rect.y, item.rect.width, item.rect.height].every(Number.isFinite)
-          && item.rect.x >= 0 && item.rect.y >= 0 && item.rect.width > 0
-          && item.rect.x + item.rect.width <= 100.01 && item.rect.height >= 100))) return stored;
+    return parsePlacements(raw) ?? layout;
   } catch {
     // Use the initial layout if storage is unavailable.
   }
@@ -248,7 +253,54 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     } catch {
       // Ignore storage quota errors.
     }
-  }, [refreshStorageKey]);
+    if (editable && typeof dashboardsApi?.saveLayout === "function") {
+      void dashboardsApi.saveLayout(dashboardId, { auto_refresh_seconds: seconds }).catch(() => {});
+    }
+  }, [dashboardId, editable, refreshStorageKey]);
+
+  useEffect(() => {
+    if (typeof dashboardsApi?.getLayout !== "function") return;
+    let disposed = false;
+    void (async () => {
+      try {
+        const remote = await dashboardsApi.getLayout(dashboardId);
+        if (disposed) return;
+        const validRemote = parsePlacements(remote.placements);
+        if (validRemote) {
+          setPlacements(validRemote);
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(validRemote));
+          } catch {
+            // Ignore storage errors.
+          }
+        } else if (editable && typeof dashboardsApi?.saveLayout === "function") {
+          const localRaw = (() => {
+            try {
+              return JSON.parse(localStorage.getItem(storageKey) ?? "null");
+            } catch {
+              return null;
+            }
+          })();
+          const localValid = parsePlacements(localRaw);
+          if (localValid) {
+            void dashboardsApi.saveLayout(dashboardId, {
+              placements: localValid,
+              auto_refresh_seconds: readAutoRefresh(refreshStorageKey),
+            }).catch(() => {});
+          }
+        }
+        if (typeof remote.auto_refresh_seconds === "number"
+          && AUTO_REFRESH_OPTIONS.some(option => option.seconds === remote.auto_refresh_seconds)) {
+          setAutoRefreshSeconds(remote.auto_refresh_seconds);
+        }
+      } catch {
+        // Keep local fallback when server layout is not reachable.
+      }
+    })();
+    return () => {
+      disposed = true;
+    };
+  }, [dashboardId, editable, refreshStorageKey, storageKey]);
 
   const triggerCardsRefresh = useCallback(() => {
     lastRefreshAtRef.current = Date.now();
@@ -710,7 +762,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
     setGridDraft(start.preview);
   }
 
-  function saveGrid() {
+  async function saveGrid() {
     if (!gridDraft) return;
     try {
       const saved = gridDraft.map(item => {
@@ -718,12 +770,18 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         const resolvedId = resolveIndicator(currentId);
         return resolvedId === currentId ? item : { ...item, indicatorId: resolvedId };
       });
+      if (typeof dashboardsApi?.saveLayout === "function") {
+        await dashboardsApi.saveLayout(dashboardId, {
+          placements: saved,
+          auto_refresh_seconds: autoRefreshSeconds,
+        });
+      }
       localStorage.setItem(storageKey, JSON.stringify(saved));
       setPlacements(saved);
       setGridDraft(null);
       setGridError("");
-    } catch {
-      setGridError("Não foi possível salvar a grade neste navegador.");
+    } catch (reason) {
+      setGridError(reason instanceof Error ? reason.message : "Não foi possível salvar a grade.");
     }
   }
 

@@ -22,10 +22,7 @@ class PiDataProviderManager:
 
     def __init__(self) -> None:
         self._provider: Optional[PiDataProvider] = None
-        self._configured_base_url: Optional[str] = None
-        self._configured_data_server: Optional[str] = None
-        self._configured_auth_mode: Optional[str] = None
-        self._configured_username: Optional[str] = None
+        self._configured_signature: Optional[tuple] = None
 
     def _settings_signature(self, s: Settings) -> tuple:
         return (
@@ -33,6 +30,11 @@ class PiDataProviderManager:
             s.pi_data_server_name,
             s.pi_web_api_auth_mode,
             s.pi_web_api_username,
+            s.pi_web_api_password.get_secret_value() if s.pi_web_api_password else None,
+            s.pi_web_api_verify_ssl,
+            s.pi_request_timeout_seconds,
+            s.pi_request_max_retries,
+            s.pi_query_concurrency,
         )
 
     def configure(self, settings: Optional[Settings] = None) -> Optional[PiDataProvider]:
@@ -45,14 +47,8 @@ class PiDataProviderManager:
             return None
 
         signature = self._settings_signature(s)
-        if self._provider is not None and self._configured_base_url is not None:
-            current = (
-                self._configured_base_url,
-                self._configured_data_server,
-                self._configured_auth_mode,
-                self._configured_username,
-            )
-            if current == signature:
+        if self._provider is not None and self._configured_signature is not None:
+            if self._configured_signature == signature:
                 return self._provider
             # Settings changed: rebuild provider.
             self._safe_close(self._provider)
@@ -71,17 +67,11 @@ class PiDataProviderManager:
             concurrency=s.pi_query_concurrency,
         )
         self._provider = provider
-        self._configured_base_url = s.pi_web_api_base_url
-        self._configured_data_server = s.pi_data_server_name
-        self._configured_auth_mode = s.pi_web_api_auth_mode
-        self._configured_username = s.pi_web_api_username
+        self._configured_signature = signature
         return provider
 
     def _reset_signature(self) -> None:
-        self._configured_base_url = None
-        self._configured_data_server = None
-        self._configured_auth_mode = None
-        self._configured_username = None
+        self._configured_signature = None
 
     @staticmethod
     def _safe_close(provider: PiDataProvider) -> None:

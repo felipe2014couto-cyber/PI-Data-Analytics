@@ -20,6 +20,7 @@ export function AdminUsersPage() {
   const [role, setRole] = useState<UserRole>("operator");
   const [grants, setGrants] = useState<number[]>([]);
   const [filter, setFilter] = useState("");
+  const [userSearch, setUserSearch] = useState("");
   const [saving, setSaving] = useState(false);
   const [resetUser, setResetUser] = useState<AuthUser | null>(null);
   const [resetPassword, setResetPassword] = useState("");
@@ -71,17 +72,36 @@ export function AdminUsersPage() {
     finally { setSaving(false); }
   };
   const visible = equipments.filter(item => `${item.code} ${item.name}`.toLocaleLowerCase().includes(filter.toLocaleLowerCase()));
+  const filteredUsers = users.filter((item) => {
+    const query = userSearch.trim().toLocaleLowerCase();
+    if (!query) return true;
+    const roleLabel = ROLE_LABELS[item.role]?.toLocaleLowerCase() ?? "";
+    return item.username.toLocaleLowerCase().includes(query) || roleLabel.includes(query);
+  });
 
   return <>
     <Card className="piad-card">
-      <Card.Header className="d-flex justify-content-between"><span>Gestão de usuários</span><Button size="sm" disabled={!backendReady} onClick={() => edit(null)}>Novo usuário</Button></Card.Header>
+      <Card.Header className="d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <span>Gestão de usuários</span>
+        <div className="d-flex align-items-center gap-2">
+          <Form.Control
+            size="sm"
+            style={{ width: 220 }}
+            value={userSearch}
+            onChange={(event) => setUserSearch(event.target.value)}
+            placeholder="Buscar usuário ou perfil"
+            aria-label="Buscar usuário"
+          />
+          <Button size="sm" disabled={!backendReady} onClick={() => edit(null)}>Novo usuário</Button>
+        </div>
+      </Card.Header>
       <Card.Body>
         {!backendReady && <Alert variant="warning">A atualização de perfis está aguardando a migração do banco e o reinício do serviço.</Alert>}
         {!superadmin && <p className="text-muted">Administradores gerenciam apenas Operadores e seus equipamentos liberados.</p>}
         {error && !showEditor && !resetUser ? <Alert variant="danger">{error}</Alert> : null}
         {success && <Alert variant="success" dismissible onClose={() => setSuccess(null)}>{success}</Alert>}
         <Table responsive><thead><tr><th>Usuário</th><th>Perfil</th><th>Equipamentos liberados</th><th>Estado</th><th>Ações</th></tr></thead><tbody>
-          {users.map(target => <tr key={target.id}>
+          {filteredUsers.map(target => <tr key={target.id}>
             <td>{target.username}</td><td>{ROLE_LABELS[target.role]}</td>
             <td>{target.role === "operator" || target.role === "user" ? (target.equipment_ids?.map(id => equipments.find(item => item.id === id)?.code ?? `#${id}`).join(", ") || "Nenhum equipamento") : "Todos"}</td>
             <td>{target.is_active ? "Ativo" : "Inativo"}</td><td><div className="d-flex gap-1 flex-wrap">

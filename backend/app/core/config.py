@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     database_password: SecretStr | None = Field(default=None)
     frontend_origin: str = Field(default="http://localhost:9001")
     auth_jwt_secret: SecretStr | None = Field(default=None)
+    app_secret_encryption_key: SecretStr | None = Field(default=None)
     auth_jwt_expire_minutes: int = Field(default=60, ge=5, le=1440)
     auth_cookie_secure: bool = Field(default=False)
     auth_cookie_name: str = Field(default="pads_session", min_length=3, max_length=64)

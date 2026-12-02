@@ -52,3 +52,18 @@ __all__ = [
 ]
 
 from app.models.production_unit import ProductionUnitMaterialization, ProductionUnitStoredSegment, ProductionUnitTagStats
+from app.models.admin_ops import (
+    AuditLog,
+    ExternalConnection,
+    SystemErrorLog,
+    SystemSetting,
+    UserSession,
+)
+
+__all__.extend([
+    "ExternalConnection",
+    "SystemSetting",
+    "UserSession",
+    "AuditLog",
+    "SystemErrorLog",
+])

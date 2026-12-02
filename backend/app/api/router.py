@@ -1,10 +1,12 @@
 """Main API router."""
 from fastapi import APIRouter, Depends
 
+from app.api.admin_ops import router as admin_ops_router
 from app.api.admin_users import router as admin_users_router
 from app.api.auth import router as auth_router
 from app.api.cep import router as cep_router
 from app.api.cep_dependencies import router as cep_dependencies_router
+from app.api.dashboards import router as dashboards_router
 from app.api.database_health import router as database_health_router
 from app.api.deps import validate_csrf
 from app.api.access import enforce_access
@@ -27,6 +29,8 @@ api_router.include_router(health_router)
 api_router.include_router(database_health_router)
 api_router.include_router(auth_router)
 api_router.include_router(admin_users_router)
+api_router.include_router(admin_ops_router)
+api_router.include_router(dashboards_router)
 api_router.include_router(historical_reload_router)
 api_router.include_router(sip_reloads_router)
 api_router.include_router(cep_dependencies_router)

@@ -1,4 +1,5 @@
 import { httpClient } from "./http";
+import type { DashboardItem } from "../utils/dashboardMenu";
 import type {
   ClassificationTag,
   Equipment,
@@ -53,6 +54,16 @@ import type {
   DatabaseHealthResponse,
   SectionDependenciesResponse,
   EquipmentDependenciesResponse,
+  ExternalConnection,
+  ExternalConnectionCreate,
+  ExternalConnectionUpdate,
+  ConnectionTestResult,
+  QueryPolicy,
+  AdminSession,
+  AuditLogPage,
+  SystemErrorItem,
+  SystemErrorPage,
+  AdminOpsOverview,
 } from "../types";
 
 export const authApi = {
@@ -499,5 +510,97 @@ export const cepApi = {
 export const databaseHealthApi = {
   getHealth(refresh: boolean = false) {
     return httpClient.get<DatabaseHealthResponse>(`/database/health${refresh ? "?refresh=true" : ""}`);
+  },
+};
+
+export const dashboardsApi = {
+  getMenu() {
+    return httpClient.get<{ items: DashboardItem[]; has_saved_menu: boolean }>("/dashboards/menu");
+  },
+  saveMenu(items: DashboardItem[]) {
+    return httpClient.put<{ items: DashboardItem[]; has_saved_menu: boolean }>("/dashboards/menu", { items });
+  },
+  getLayout(dashboardId: string) {
+    return httpClient.get<{
+      placements: unknown[] | null;
+      auto_refresh_seconds: number | null;
+      updated_at?: string | null;
+      updated_by?: string | null;
+    }>(`/dashboards/${encodeURIComponent(dashboardId)}/layout`);
+  },
+  saveLayout(
+    dashboardId: string,
+    payload: { placements?: unknown[] | null; auto_refresh_seconds?: number | null },
+  ) {
+    return httpClient.put<{
+      placements: unknown[] | null;
+      auto_refresh_seconds: number | null;
+      updated_at?: string | null;
+      updated_by?: string | null;
+    }>(`/dashboards/${encodeURIComponent(dashboardId)}/layout`, payload);
+  },
+};
+
+export const adminOpsApi = {
+  overview() {
+    return httpClient.get<AdminOpsOverview>("/admin/ops/overview");
+  },
+  listConnections() {
+    return httpClient.get<ExternalConnection[]>("/admin/ops/connections");
+  },
+  createConnection(payload: ExternalConnectionCreate) {
+    return httpClient.post<ExternalConnection>("/admin/ops/connections", payload);
+  },
+  updateConnection(id: number, payload: ExternalConnectionUpdate) {
+    return httpClient.put<ExternalConnection>(`/admin/ops/connections/${id}`, payload);
+  },
+  deleteConnection(id: number) {
+    return httpClient.delete<void>(`/admin/ops/connections/${id}`);
+  },
+  testConnection(id: number, payload?: { config?: Record<string, unknown>; secret?: string | null }) {
+    return httpClient.post<ConnectionTestResult>(`/admin/ops/connections/${id}/test`, payload ?? {});
+  },
+  getPolicy() {
+    return httpClient.get<QueryPolicy>("/admin/ops/policy");
+  },
+  updatePolicy(payload: Omit<QueryPolicy, "updated_at" | "updated_by">) {
+    return httpClient.put<QueryPolicy>("/admin/ops/policy", payload);
+  },
+  listSessions(params?: { include_revoked?: boolean; search?: string; limit?: number }) {
+    return httpClient.get<AdminSession[]>("/admin/ops/sessions", params);
+  },
+  revokeSession(id: number) {
+    return httpClient.post<AdminSession>(`/admin/ops/sessions/${id}/revoke`);
+  },
+  revokeUserSessions(userId: string) {
+    return httpClient.post<{ revoked: number }>(`/admin/ops/sessions/revoke-user/${userId}`);
+  },
+  listAudit(params?: {
+    action?: string;
+    resource_type?: string;
+    actor_username?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) {
+    return httpClient.get<AuditLogPage>("/admin/ops/audit", params);
+  },
+  listErrors(params?: {
+    resolved?: "open" | "resolved" | "all";
+    source?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) {
+    return httpClient.get<SystemErrorPage>("/admin/ops/errors", params);
+  },
+  resolveError(id: number) {
+    return httpClient.post<SystemErrorItem>(`/admin/ops/errors/${id}/resolve`);
+  },
+  resolveAllErrors() {
+    return httpClient.post<{ resolved: number }>("/admin/ops/errors/resolve-all");
+  },
+  clearResolvedErrors() {
+    return httpClient.delete<{ deleted: number }>("/admin/ops/errors/resolved");
   },
 };

@@ -1,4 +1,4 @@
-import { FormEvent, Suspense, useState } from "react";
+import { FormEvent, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useMatch } from "react-router-dom";
 import { Button, Form, Modal } from "react-bootstrap";
 
@@ -7,7 +7,7 @@ import { useAuth } from "../auth/AuthContext";
 import { canManage, canAnalyze } from "../auth/permissions";
 import type { UserRole } from "../types";
 import { migrateRb3Menu, type DashboardItem } from "../utils/dashboardMenu";
-import { authApi } from "../api";
+import { authApi, dashboardsApi } from "../api";
 
 interface NavItem {
   to: string;
@@ -109,7 +109,11 @@ function Sidebar({ open, onClose, role, dashboards }: { open: boolean; onClose: 
               <span className="app-sidebar__link-label">Configurar Dashboards</span>
               <i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" />
             </NavLink>
-            <NavLink to="/admin/usuarios" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-people" aria-hidden="true" /><span className="app-sidebar__link-label">Usuários</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>
+            {role === "superadmin" ? (
+              <NavLink to="/admin" end className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-sliders" aria-hidden="true" /><span className="app-sidebar__link-label">Administração</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>
+            ) : (
+              <NavLink to="/admin/usuarios" end className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-people" aria-hidden="true" /><span className="app-sidebar__link-label">Usuários</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>
+            )}
             <NavLink to="/admin/recargas-historicas" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-cloud-download" aria-hidden="true" /><span className="app-sidebar__link-label">Recargas históricas</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>
             {role === "superadmin" && <NavLink to="/admin/saude-banco" className={({ isActive }) => `app-sidebar__link ${isActive ? "active" : ""}`} onClick={onClose}><i className="bi bi-database-check" aria-hidden="true" /><span className="app-sidebar__link-label">Saúde do Banco</span><i className="bi bi-chevron-right app-sidebar__chevron" aria-hidden="true" /></NavLink>}
           </> : null}
@@ -143,21 +147,109 @@ function Topbar({ onToggleSidebar, pageTitle, username, onLogout, onPassword }: 
   );
 }
 
+function readLocalDashboards(): DashboardItem[] {
+  try {
+    const stored = JSON.parse(localStorage.getItem("pi-dashboard-menu") ?? "[]");
+    return Array.isArray(stored) ? migrateRb3Menu(stored) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function MainLayout() {
   const { user, logout } = useAuth();
-  const [dashboards, setDashboards] = useState<DashboardItem[]>(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem("pi-dashboard-menu") ?? "[]");
-      return Array.isArray(stored) ? migrateRb3Menu(stored) : [];
-    } catch {
-      return [];
+  const [dashboards, setDashboards] = useState<DashboardItem[]>(() =>
+    canManage(user?.role) || typeof dashboardsApi?.getMenu !== "function" ? readLocalDashboards() : [],
+  );
+  const [dashboardsLoading, setDashboardsLoading] = useState<boolean>(
+    () => typeof dashboardsApi?.getMenu === "function",
+  );
+  const lastMenuFetchRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setDashboards([]);
+      setDashboardsLoading(false);
+      return;
     }
-  });
-  const saveDashboards = (items: DashboardItem[]) => {
+    if (typeof dashboardsApi?.getMenu !== "function") {
+      setDashboards(readLocalDashboards());
+      setDashboardsLoading(false);
+      return;
+    }
+
+    let disposed = false;
+
+    const refreshDashboards = async (initial: boolean) => {
+      if (initial) {
+        setDashboardsLoading(true);
+      }
+      lastMenuFetchRef.current = Date.now();
+      try {
+        const res = await dashboardsApi.getMenu();
+        if (disposed) return;
+        let items = migrateRb3Menu(res.items ?? []);
+        if (initial && !res.has_saved_menu && canManage(user.role)) {
+          const local = readLocalDashboards();
+          if (local.length > 0 && typeof dashboardsApi?.saveMenu === "function") {
+            try {
+              const saved = await dashboardsApi.saveMenu(local);
+              if (!disposed) {
+                items = migrateRb3Menu(saved.items ?? local);
+              }
+            } catch {
+              items = local;
+            }
+          }
+        }
+        if (!disposed) {
+          setDashboards(items);
+        }
+      } catch {
+        if (initial && !disposed) {
+          setDashboards(canManage(user.role) ? readLocalDashboards() : []);
+        }
+      } finally {
+        if (initial && !disposed) {
+          setDashboardsLoading(false);
+        }
+      }
+    };
+
+    void refreshDashboards(true);
+
+    const handleReturnFocus = () => {
+      if (document.hidden) return;
+      if (Date.now() - lastMenuFetchRef.current < 5000) return;
+      void refreshDashboards(false);
+    };
+
+    window.addEventListener("focus", handleReturnFocus);
+    document.addEventListener("visibilitychange", handleReturnFocus);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", handleReturnFocus);
+      document.removeEventListener("visibilitychange", handleReturnFocus);
+    };
+  }, [user?.id, user?.role]);
+
+  const saveDashboards = useCallback(async (items: DashboardItem[]) => {
     const menu = migrateRb3Menu(items);
+    if (typeof dashboardsApi?.saveMenu === "function") {
+      const saved = await dashboardsApi.saveMenu(menu);
+      const next = migrateRb3Menu(saved.items ?? menu);
+      setDashboards(next);
+      try {
+        localStorage.setItem("pi-dashboard-menu", JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors.
+      }
+      return;
+    }
     localStorage.setItem("pi-dashboard-menu", JSON.stringify(menu));
     setDashboards(menu);
-  };
+  }, []);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false); const [currentPassword, setCurrentPassword] = useState(""); const [newPassword, setNewPassword] = useState(""); const [passwordError, setPasswordError] = useState<string | null>(null);
   const pageTitle = "PI Analytics Data";
@@ -169,7 +261,7 @@ export function MainLayout() {
         <Topbar onToggleSidebar={() => setSidebarOpen((open) => !open)} pageTitle={pageTitle} username={user?.username ?? ""} onLogout={() => void logout()} onPassword={() => setShowPassword(true)} />
         <main className="app-content">
           <Suspense fallback={<p role="status" className="text-muted p-3">Carregando página…</p>}>
-            <Outlet context={{ dashboards, saveDashboards }} />
+            <Outlet context={{ dashboards, dashboardsLoading, saveDashboards }} />
           </Suspense>
         </main>
         <footer className="app-footer d-flex justify-content-between flex-wrap gap-2">

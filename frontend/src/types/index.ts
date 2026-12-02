@@ -1375,3 +1375,162 @@ export interface EquipmentDependenciesResponse {
   sip_sources: DeleteDependencyItem[];
   sip_database_tags: DeleteDependencyItem[];
 }
+
+export type ExternalConnectionType =
+  | "pi_web_api"
+  | "oracle"
+  | "postgres"
+  | "sqlserver"
+  | "mysql"
+  | "rest_api";
+
+export interface ExternalConnection {
+  id: number;
+  slug: string;
+  name: string;
+  connection_type: ExternalConnectionType | string;
+  is_system_default: boolean;
+  is_active: boolean;
+  description: string | null;
+  config: Record<string, unknown>;
+  has_secret: boolean;
+  secret_updated_at: string | null;
+  last_test_status: string | null;
+  last_test_message: string | null;
+  last_tested_at: string | null;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export interface ExternalConnectionCreate {
+  slug: string;
+  name: string;
+  connection_type: ExternalConnectionType;
+  description?: string | null;
+  config: Record<string, unknown>;
+  secret?: string | null;
+  is_active?: boolean;
+}
+
+export interface ExternalConnectionUpdate {
+  name?: string;
+  description?: string | null;
+  config?: Record<string, unknown>;
+  secret?: string | null;
+  clear_secret?: boolean;
+  is_active?: boolean;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  status: string;
+  message: string;
+  duration_ms: number;
+  tested_at: string;
+}
+
+export interface QueryPolicy {
+  pi_query_max_period_days: number;
+  pi_query_visual_max_points_per_tag: number;
+  timescaledb_query_cache_ttl_seconds: number;
+  sip_oracle_timeout_seconds: number;
+  sip_oracle_max_rows: number;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
+export interface AdminSession {
+  id: number;
+  user_id: string;
+  username: string;
+  role: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  is_active: boolean;
+  is_current: boolean;
+}
+
+export interface AuditLogItem {
+  id: number;
+  created_at: string;
+  actor_user_id: string | null;
+  actor_username: string;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  summary: string;
+  ip_address: string | null;
+  metadata_json: Record<string, unknown> | null;
+}
+
+export interface AuditLogPage {
+  items: AuditLogItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface SystemErrorItem {
+  id: number;
+  created_at: string;
+  source: string;
+  severity: string;
+  code: string | null;
+  message: string;
+  details: string | null;
+  request_path: string | null;
+  request_method: string | null;
+  actor_username: string | null;
+  resolved: boolean;
+  resolved_at: string | null;
+  resolved_by: string | null;
+}
+
+export interface SystemErrorPage {
+  items: SystemErrorItem[];
+  total: number;
+  unresolved_count: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AdminOpsOverview {
+  unresolved_errors_count: number;
+  active_sessions_count: number;
+  services: {
+    database?: {
+      status?: string;
+      pool?: { size?: number; checked_in?: number; checked_out?: number; overflow?: number };
+    };
+    pi_web_api?: {
+      configured?: boolean;
+      base_url?: string | null;
+      data_server?: string | null;
+      verify_ssl?: boolean;
+      last_test_status?: string | null;
+      last_test_message?: string | null;
+      last_tested_at?: string | null;
+    };
+    sip_oracle?: {
+      configured?: boolean;
+      host?: string | null;
+      port?: number | null;
+      service_name?: string | null;
+      last_test_status?: string | null;
+      last_test_message?: string | null;
+      last_tested_at?: string | null;
+    };
+    workers?: {
+      ingestion?: string;
+      backfill?: string;
+      ingestion_failures?: number;
+      backfill_failures?: number;
+    };
+  };
+  query_policy: QueryPolicy;
+}

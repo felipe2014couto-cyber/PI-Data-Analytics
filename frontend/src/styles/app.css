@@ -516,3 +516,62 @@ body {
   padding-left: 6px;
   border-left: 1px solid rgba(142, 184, 235, 0.35);
 }
+
+.admin-hub-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.admin-hub-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  background-color: #ffffff;
+  border: 1px solid var(--piad-border);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.admin-hub-tab {
+  border: 0;
+  border-right: 1px solid var(--piad-border);
+  background: transparent;
+  color: #495057;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.admin-hub-tab:last-child {
+  border-right: 0;
+}
+
+.admin-hub-tab:hover {
+  background-color: #f8f9fa;
+  color: var(--piad-navy);
+}
+
+.admin-hub-tab.active {
+  background-color: #495057;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.admin-hub-tab__badge {
+  background-color: #dc3545;
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 0.1rem 0.42rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.1;
+}
