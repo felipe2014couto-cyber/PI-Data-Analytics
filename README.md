@@ -1,7 +1,7 @@
 # PI Analytics Data
 
 > **Documentação de Arquitetura:**
-> - Documento completo no GitHub: [docs/ARQUITETURA.md](docs/ARQUITETURA.md)
+> - Documento completo no Git: [docs/ARQUITETURA.md](docs/ARQUITETURA.md)
 > - Diagramas visuais: [Simplificado (PNG)](docs/arquitetura-simplificada.png) · [Técnico Completo (PNG)](docs/arquitetura-completa.png)
 > - Explorador interativo HTML: [docs/arquitetura-interativa.html](docs/arquitetura-interativa.html)
 
