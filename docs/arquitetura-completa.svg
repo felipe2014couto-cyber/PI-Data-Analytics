@@ -20,13 +20,13 @@
   <!-- Title Header -->
   <rect x="40" y="20" width="1520" height="68" rx="12" fill="#0f172a" />
   <text x="68" y="49" fill="#ffffff" font-size="22" font-weight="700">PI Analytics Data — Arquitetura Técnica Atual</text>
-  <text x="68" y="73" fill="#cbd5e1" font-size="13">React 18 + Vite (:9001)  ·  FastAPI (:9000)  ·  TimescaleDB / PG 18 (:6543)  ·  PI Web API &amp; SIP Oracle (Somente Leitura)</text>
+  <text x="68" y="73" fill="#cbd5e1" font-size="13">React 18 + Vite  ·  FastAPI  ·  TimescaleDB / PG 18  ·  PI Web API &amp; SIP Oracle (Somente Leitura)</text>
   <rect x="1310" y="34" width="224" height="38" rx="8" fill="#1e293b" stroke="#334155" />
   <text x="1422" y="58" text-anchor="middle" fill="#93c5fd" font-size="12" font-weight="700">Alembic: 20261201_sip_db_tables</text>
 
   <!-- LAYER 1: FRONTEND -->
   <rect x="40" y="104" width="1520" height="156" rx="14" fill="#eff6ff" stroke="#93c5fd" stroke-width="2" />
-  <text x="64" y="130" fill="#1e3a8a" font-size="13" font-weight="700">CAMADA 1 · FRONTEND (React 18 + TypeScript + Vite + Apache ECharts · Porta 9001 · frontend/src/)</text>
+  <text x="64" y="130" fill="#1e3a8a" font-size="13" font-weight="700">CAMADA 1 · FRONTEND (React 18 + TypeScript + Vite + Apache ECharts · frontend/src/)</text>
 
   <rect x="64" y="146" width="354" height="96" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
   <text x="80" y="172" fill="#1d4ed8" font-size="15" font-weight="700">Cadastros</text>
@@ -56,7 +56,7 @@
 
   <!-- LAYER 2: BACKEND -->
   <rect x="40" y="308" width="1520" height="246" rx="14" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2" />
-  <text x="64" y="334" fill="#065f46" font-size="13" font-weight="700">CAMADA 2 · BACKEND FASTAPI (Python 3.12 · ASGI · Porta 9000 · backend/app/)</text>
+  <text x="64" y="334" fill="#065f46" font-size="13" font-weight="700">CAMADA 2 · BACKEND FASTAPI (Python 3.12 · ASGI · backend/app/)</text>
 
   <rect x="64" y="348" width="474" height="86" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
   <text x="82" y="373" fill="#047857" font-size="15" font-weight="700">API REST &amp; Serviços de Consulta (/api/*)</text>
@@ -113,7 +113,7 @@
 
   <!-- LAYER 3: TIMESCALEDB -->
   <rect x="40" y="610" width="790" height="378" rx="14" fill="#eef2ff" stroke="#a5b4fc" stroke-width="2" />
-  <text x="64" y="636" fill="#312e81" font-size="13" font-weight="700">CAMADA 3 · BANCO HISTÓRICO — TimescaleDB / PostgreSQL 18 (Docker · Porta 6543)</text>
+  <text x="64" y="636" fill="#312e81" font-size="13" font-weight="700">CAMADA 3 · BANCO HISTÓRICO — TimescaleDB / PostgreSQL 18 (Docker)</text>
 
   <rect x="64" y="652" width="742" height="96" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" />
   <text x="82" y="677" fill="#4338ca" font-size="15" font-weight="700">Hypertables (Dados Brutos + Compressão Hypercore &gt; 7 dias)</text>
@@ -155,6 +155,6 @@
   <!-- Footer -->
   <rect x="40" y="1004" width="1520" height="36" rx="8" fill="#e2e8f0" />
   <text x="800" y="1027" text-anchor="middle" fill="#334155" font-size="12" font-weight="600">
-    Operação Linux: systemd --user (pi-analytics-backend :9000 · pi-analytics-frontend :9001)  |  Docker: pi_analytics-timescaledb-1 (:6543)  |  Docs: docs/ARQUITETURA.md
+    Operação Linux: systemd --user (pi-analytics-backend · pi-analytics-worker · pi-analytics-ingestion · pi-analytics-frontend)  |  Docker: pi_analytics-timescaledb-1  |  Docs: docs/ARQUITETURA.md
   </text>
 </svg>

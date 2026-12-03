@@ -22,7 +22,7 @@ Documentação técnica oficial da arquitetura atual do **PI Analytics Data** (f
 ```mermaid
 flowchart TB
   subgraph Users["Usuários (Navegador)"]
-    UI["Frontend React + Vite + ECharts<br/>(porta 9001)"]
+    UI["Frontend React + Vite + ECharts"]
   end
 
   subgraph FrontendMods["Módulos do Frontend (frontend/src/pages)"]
@@ -32,7 +32,7 @@ flowchart TB
     ADM["Sistema / Admin<br/>Dashboards · Usuários · Recargas Históricas · Saúde do Banco"]
   end
 
-  subgraph Backend["Backend FastAPI (backend/app/main.py — porta 9000)"]
+  subgraph Backend["Backend FastAPI (backend/app/main.py)"]
     API["API REST (/api/*)<br/>Auth JWT Cookie · CSRF · RBAC + Escopo por Equipamento"]
     CACHE["Caches em Memória<br/>WebIdCache · VisualCache · Tabelas SIP (TTL 45s)"]
     SUP["WorkerSupervisor (Advisory Locks PG)"]
@@ -44,7 +44,7 @@ flowchart TB
     W_CEP["cep_panel_scheduler + cleanup<br/>Snapshots CEP 15m/1h/23h15"]
   end
 
-  subgraph DB["TimescaleDB / PostgreSQL 18 (Docker — porta 6543)"]
+  subgraph DB["TimescaleDB / PostgreSQL 18 (Docker)"]
     HYP[("Hypertables<br/>pi_samples_timescale (Hypercore >7d)<br/>sip_samples_timescale")]
     CAGG[("Continuous Aggregates (Plot)<br/>10s · 1m · 5m · hourly · daily")]
     META[("Catálogo, Controle e Snapshots<br/>equipments · pi_tags · sip_sources · sip_database_tags<br/>coverage · jobs · users · cep_panel_snapshots")]

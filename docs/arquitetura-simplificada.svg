@@ -71,7 +71,7 @@
   <text x="872" y="149" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">3. Servidor &amp; Segurança</text>
 
   <rect x="744" y="186" width="256" height="128" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
-  <text x="762" y="214" fill="#047857" font-size="15" font-weight="700">API FastAPI (:9000)</text>
+  <text x="762" y="214" fill="#047857" font-size="15" font-weight="700">API FastAPI</text>
   <text x="762" y="238" fill="#334155" font-size="12.5">Entrega gráficos, CEP e tabelas</text>
   <text x="762" y="260" fill="#475569" font-size="12">Valida SQL SIP com sqlglot</text>
   <text x="762" y="280" fill="#475569" font-size="12">Respostas comprimidas (GZip)</text>
@@ -92,7 +92,7 @@
   <rect x="1064" y="120" width="296" height="430" rx="14" fill="#eff6ff" stroke="#60a5fa" stroke-width="2" />
   <rect x="1064" y="120" width="296" height="46" rx="14" fill="#2563eb" />
   <rect x="1064" y="152" width="296" height="14" fill="#2563eb" />
-  <text x="1212" y="149" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">4. Telas do Usuário (:9001)</text>
+  <text x="1212" y="149" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">4. Telas do Usuário</text>
 
   <rect x="1084" y="186" width="256" height="128" rx="10" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" />
   <text x="1102" y="214" fill="#1d4ed8" font-size="15" font-weight="700">Análises &amp; Tabelas</text>
