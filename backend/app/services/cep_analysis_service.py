@@ -18,7 +18,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from datetime import UTC, datetime
+import re
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Awaitable, Callable
 
@@ -43,7 +44,10 @@ from app.schemas.cep_analysis import (
 )
 from app.services.cep_calculator import (
     CepStatus,
+    CepTimeSpan,
     calculate_compliance,
+    calculate_compliance_fast_summary,
+    calculate_time_weighted_compliance,
     summarize_specification_metrics,
 )
 from app.services.cep_pi_adapter import pi_value_to_cep_sample
@@ -53,8 +57,38 @@ from app.services.query_registry import QueryRegistry
 logger = logging.getLogger("pi_analytics_data.service.cep_analysis")
 
 
+def _is_speed_materialized(var: MaterializedVariable, reading_tag_name: str | None) -> bool:
+    return bool(
+        re.search(r"VELOCIDADE|^VEL$", var.name, re.I)
+        or re.search(r"(^|_)VEL(OCIDADE)?(_|$)", var.code, re.I)
+        or re.search(r"_VEL_PROC_", reading_tag_name or "", re.I)
+    )
+
+
 class CepAnalysisService:
     """Orchestrates CEP analysis."""
+
+    _DEFAULT_INVALID_UM_EXACT = frozenset({
+        "bad", "error", "err", "invalid", "n/a", "null", "none", "stale", "offline", "off line",
+    })
+    _DEFAULT_INVALID_UM_FRAGMENTS = (
+        "timeout",
+        "configure",
+        "scanoff",
+        "scan off",
+        "pt created",
+        "calc failed",
+        "calc over",
+        "comm fail",
+        "not connect",
+        "no data",
+        "bad input",
+        "bad quality",
+        "unit down",
+        "shutdown",
+        "out of serv",
+        "equip fail",
+    )
 
     def __init__(self, provider: PiDataProvider) -> None:
         self._provider = provider
@@ -130,6 +164,7 @@ class CepAnalysisService:
             variable_results = []
             non_conforming_points: dict[int, list[CepNonConformingPoint]] = {}
             calculated_points_by_var: dict[int, list[CepCalculatedPoint]] = {}
+            time_spans_by_var: dict[int, list[CepTimeSpan]] = {}
             tag_names = {tag.id: tag.pi_tag_name for tag in unique_tags}
             tag_types = {tag.id: tag.data_type for tag in unique_tags}
             collect_metrics = finish_metrics = None
@@ -140,6 +175,10 @@ class CepAnalysisService:
                     self._dashboard_metrics_collector, materialized_data, recorded_data,
                 )
             operating_cache: dict[tuple[int, str, str, bool], list[tuple[datetime, bool]]] = {}
+            um_cache: dict[tuple[int, tuple[str, ...]], list[tuple[datetime, bool]]] = {}
+            exclusion_breaks_by_var: dict[int, list[datetime]] = {}
+            req_start = materialized_data.request.start_time
+            req_end = materialized_data.request.end_time
             for var in materialized_data.variables:
                 operating_transitions = None
                 if var.operating_tag_id is not None and var.operating_operator and var.operating_value is not None:
@@ -157,27 +196,69 @@ class CepAnalysisService:
                         operating_cache[op_key] = operating_transitions
                 else:
                     operating_numeric = False
-                result, occurrences, calc_points = await asyncio.to_thread(
-                    self._calculate_variable_compliance,
-                    var, recorded_data, tag_variable_map,
-                    tag_names=tag_names,
-                    start_time=materialized_data.request.start_time,
-                    end_time=materialized_data.request.end_time,
-                    operating_numeric=operating_numeric,
-                    operating_transitions=operating_transitions,
-                )
+                um_transitions = None
+                if var.um_tag_id is not None:
+                    um_key = (var.um_tag_id, var.um_exclusions)
+                    um_transitions = um_cache.get(um_key)
+                    if um_transitions is None:
+                        um_transitions = await asyncio.to_thread(
+                            self._compile_um_transitions,
+                            recorded_data.get(str(var.um_tag_id), []),
+                            var.um_exclusions,
+                        )
+                        um_cache[um_key] = um_transitions
+                break_ts = {
+                    ts
+                    for transitions in (operating_transitions, um_transitions)
+                    if transitions
+                    for ts, allowed in transitions
+                    if not allowed and req_start < ts < req_end
+                }
+                if break_ts:
+                    exclusion_breaks_by_var[var.id] = sorted(break_ts)
+                var_spans: list[CepTimeSpan] = []
+                if panel_snapshot:
+                    is_speed_var = _is_speed_materialized(var, tag_names.get(var.reading_tag_id))
+                    result, occurrences, calc_points = await asyncio.to_thread(
+                        self._calculate_variable_compliance,
+                        var, recorded_data, tag_variable_map,
+                        tag_names=tag_names,
+                        start_time=materialized_data.request.start_time,
+                        end_time=materialized_data.request.end_time,
+                        operating_numeric=operating_numeric,
+                        operating_transitions=operating_transitions,
+                        um_transitions=um_transitions,
+                        out_time_spans=var_spans,
+                        include_points=is_speed_var,
+                    )
+                else:
+                    result, occurrences, calc_points = await asyncio.to_thread(
+                        self._calculate_variable_compliance,
+                        var, recorded_data, tag_variable_map,
+                        tag_names=tag_names,
+                        start_time=materialized_data.request.start_time,
+                        end_time=materialized_data.request.end_time,
+                        operating_numeric=operating_numeric,
+                        operating_transitions=operating_transitions,
+                        um_transitions=um_transitions,
+                        out_time_spans=var_spans,
+                    )
                 variable_results.append(result)
                 if collect_metrics is not None:
-                    await asyncio.to_thread(collect_metrics, var, calc_points)
+                    await asyncio.to_thread(collect_metrics, var, calc_points, var_spans)
+                else:
+                    time_spans_by_var[var.id] = var_spans
                 if not panel_snapshot or is_speed(result):
                     non_conforming_points[var.id] = occurrences
                     calculated_points_by_var[var.id] = calc_points
-                del calc_points, occurrences
-                await store.set_progress(
+                del calc_points, occurrences, var_spans
+                prog_ok = await store.set_progress(
                     query_id,
                     len(variable_results),
                     completed_work_units=1 + tag_count + len(variable_results),
                 )
+                if not prog_ok:
+                    return
                 # Let the status endpoint/polling observe this completed unit
                 # before the next variable starts.
                 await asyncio.sleep(0)
@@ -209,7 +290,11 @@ class CepAnalysisService:
                     analysis_result.dashboard_metrics = await asyncio.to_thread(finish_metrics)
                 else:
                     analysis_result.dashboard_metrics = await asyncio.to_thread(
-                        self._dashboard_metrics, materialized_data, recorded_data, calculated_points_by_var,
+                        self._dashboard_metrics,
+                        materialized_data,
+                        recorded_data,
+                        calculated_points_by_var,
+                        time_spans_by_var,
                     )
                 if materialized_data.request.analysis_base == "unit":
                     self._apply_unit_summary(analysis_result)
@@ -245,6 +330,9 @@ class CepAnalysisService:
                     [variable], materialized_data.unique_tags, recorded_data,
                     non_conforming_points,
                     {variable.id: calculated_points_by_var.pop(variable.id)},
+                    start_time=materialized_data.request.start_time,
+                    end_time=materialized_data.request.end_time,
+                    exclusion_breaks=exclusion_breaks_by_var,
                 )
                 variable_series.update(built)
                 await store.set_progress(query_id, len(variable_results), completed_work_units=work + index)
@@ -344,86 +432,37 @@ class CepAnalysisService:
         limit_tag_ids: set[int] | None = None,
         on_progress: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[dict[str, list[PiValue]], list[CepDiagnostic]]:
-        """Fetch RECORDED events. Limits and targets include Outside seed boundary."""
+        """Fetch RECORDED events with Outside seed boundary for all tags."""
         if not web_ids:
             return {}, []
-
-        limit_tag_ids = limit_tag_ids or set()
-        reading_web_ids = [web_id for tag_id, web_id in web_ids.items() if tag_id not in limit_tag_ids]
-        limit_web_ids = [web_id for tag_id, web_id in web_ids.items() if tag_id in limit_tag_ids]
 
         tag_ids_by_web_id: dict[str, list[int]] = {}
         for tag_id, web_id in web_ids.items():
             tag_ids_by_web_id.setdefault(web_id, []).append(tag_id)
         mapped: dict[str, list[PiValue]] = {str(tag_id): [] for tag_id in web_ids}
 
-        # Progress-aware calls read one tag at a time, rather than hiding all
-        # acquisition work inside a batch before reporting the first update.
-        if on_progress:
-            for web_id in dict.fromkeys(reading_web_ids):
-                try:
-                    response = await self._provider.get_recorded_values(web_id, start_time, end_time)
-                    for tag_id in tag_ids_by_web_id.get(web_id, []):
-                        if tag_id not in limit_tag_ids:
-                            mapped[str(tag_id)] = response.values
-                except PiIntegrationError:
-                    logger.warning("RECORDED acquisition failed for %s", web_id, exc_info=True)
-                await on_progress()
-        # Retain the batch contract for callers without progress tracking.
-        elif reading_web_ids:
+        for unique_web_id in dict.fromkeys(web_ids.values()):
             try:
-                responses = await self._provider.get_recorded_values_batch(
-                    web_ids=list(set(reading_web_ids)),
-                    start_time=start_time,
-                    end_time=end_time,
-                )
-                for response in responses:
-                    for tag_id in tag_ids_by_web_id.get(response.web_id, []):
-                        if tag_id not in limit_tag_ids:
-                            mapped[str(tag_id)] = response.values
-            except PiIntegrationError as exc:
-                logger.warning("RECORDED batch fetch failed: %s", exc)
-                return {}, [
-                    CepDiagnostic(
-                        tag_id=tag_id,
-                        tag_name="",
-                        variable_ids=[],
-                        error_code="PI_RECORDED_FAILED",
-                        message="Falha ao adquirir eventos RECORDED no PI Web API.",
-                    )
-                    for tag_id in web_ids
-                ]
-
-        # 2. Fetch limit and target tags with Outside boundary (acquires active seed before start_time)
-        if limit_web_ids:
-            for l_web_id in set(limit_web_ids):
                 try:
                     resp = await self._provider.get_recorded_values_boundary(
-                        web_id=l_web_id,
+                        web_id=unique_web_id,
                         start_time=start_time,
                         end_time=end_time,
                         boundary_type="Outside",
                     )
-                    for tag_id in tag_ids_by_web_id.get(l_web_id, []):
-                        if tag_id in limit_tag_ids:
-                            mapped[str(tag_id)] = resp.values
                 except (NotImplementedError, AttributeError):
-                    try:
-                        resp = await self._provider.get_recorded_values(
-                            web_id=l_web_id,
-                            start_time=start_time,
-                            end_time=end_time,
-                        )
-                        for tag_id in tag_ids_by_web_id.get(l_web_id, []):
-                            if tag_id in limit_tag_ids:
-                                mapped[str(tag_id)] = resp.values
-                    except Exception as exc:
-                        logger.warning("Fallback limit fetch failed for %s: %s", l_web_id, exc)
-                except Exception as exc:
-                    logger.warning("Limit boundary fetch failed for %s: %s", l_web_id, exc)
+                    resp = await self._provider.get_recorded_values(
+                        web_id=unique_web_id,
+                        start_time=start_time,
+                        end_time=end_time,
+                    )
+                for tag_id in tag_ids_by_web_id.get(unique_web_id, []):
+                    mapped[str(tag_id)] = resp.values
+            except PiIntegrationError as exc:
+                logger.warning("Boundary fetch failed for %s: %s", unique_web_id, exc)
 
-                if on_progress:
-                    await on_progress()
+            if on_progress:
+                await on_progress()
 
         diagnostics: list[CepDiagnostic] = []
         for tag_id_text, values in mapped.items():
@@ -510,20 +549,57 @@ class CepAnalysisService:
         return transitions
 
     @classmethod
-    def _operating_readings(
-        cls, readings: list[PiValue], states: list[PiValue],
-        operation: str, expected: str, numeric: bool,
-        transitions: list[tuple[datetime, bool]] | None = None,
+    def _valid_um_value(cls, event: PiValue, exclusions: tuple[str, ...] = ()) -> str | None:
+        """Return the active UM string if real and not excluded; None for PI system states or exclusions."""
+        if (
+            not event.good
+            or event.questionable
+            or event.substituted
+            or cls._is_machine_stopped(event)
+            or not isinstance(event.value, str)
+        ):
+            return None
+        value = event.value.strip()
+        if not value or value == "-999":
+            return None
+        lowered = value.casefold()
+        if (
+            lowered in cls._DEFAULT_INVALID_UM_EXACT
+            or lowered.startswith("bad ")
+            or any(fragment in lowered for fragment in cls._DEFAULT_INVALID_UM_FRAGMENTS)
+            or any(fragment in lowered for fragment in exclusions)
+        ):
+            return None
+        return value
+
+    @classmethod
+    def _compile_um_transitions(
+        cls, states: list[PiValue], exclusions: tuple[str, ...] = (),
+    ) -> list[tuple[datetime, bool]]:
+        """Compile boolean (allowed) transitions from UM events against system invalid states and exclusions."""
+        if not states:
+            return []
+        ordered_states = sorted(states, key=lambda point: point.timestamp)
+        transitions: list[tuple[datetime, bool]] = []
+        prev_allowed: bool | None = None
+        for state in ordered_states:
+            allowed = cls._valid_um_value(state, exclusions) is not None
+            if allowed != prev_allowed:
+                transitions.append((state.timestamp, allowed))
+                prev_allowed = allowed
+        return transitions
+
+    @staticmethod
+    def _filter_readings_by_transitions(
+        readings: list[PiValue],
+        compiled: list[tuple[datetime, bool]],
+        *,
+        initial_state: bool,
     ) -> list[PiValue]:
         if not readings:
             return []
-        compiled = (
-            transitions
-            if transitions is not None
-            else cls._compile_operating_transitions(states, operation, expected, numeric)
-        )
         if not compiled:
-            return []
+            return readings if initial_state else []
 
         is_sorted = True
         prev_ts = readings[0].timestamp
@@ -536,17 +612,32 @@ class CepAnalysisService:
 
         n_trans = len(compiled)
         idx = 0
-        is_operating = False
+        state_flag = initial_state
         eligible: list[PiValue] = []
         append = eligible.append
         for reading in ordered_readings:
             r_ts = reading.timestamp
             while idx < n_trans and compiled[idx][0] <= r_ts:
-                is_operating = compiled[idx][1]
+                state_flag = compiled[idx][1]
                 idx += 1
-            if is_operating:
+            if state_flag:
                 append(reading)
         return eligible
+
+    @classmethod
+    def _operating_readings(
+        cls, readings: list[PiValue], states: list[PiValue],
+        operation: str, expected: str, numeric: bool,
+        transitions: list[tuple[datetime, bool]] | None = None,
+    ) -> list[PiValue]:
+        if not readings:
+            return []
+        compiled = (
+            transitions
+            if transitions is not None
+            else cls._compile_operating_transitions(states, operation, expected, numeric)
+        )
+        return cls._filter_readings_by_transitions(readings, compiled, initial_state=False)
 
     @staticmethod
     def _is_machine_stopped(point: PiValue) -> bool:
@@ -702,20 +793,52 @@ class CepAnalysisService:
         end_time: datetime | None = None,
         operating_numeric: bool = False,
         operating_transitions: list[tuple[datetime, bool]] | None = None,
+        um_transitions: list[tuple[datetime, bool]] | None = None,
+        out_time_spans: list[CepTimeSpan] | None = None,
+        include_points: bool = True,
     ) -> tuple[CepVariableResult, list[CepNonConformingPoint], list[CepCalculatedPoint]]:
         """Calculate compliance for a single variable."""
         tag_names = tag_names or {}
-        reading_values = recorded_data.get(str(var.reading_tag_id), [])
+        raw_reading_values = recorded_data.get(str(var.reading_tag_id), [])
+        operating_tag_id = getattr(var, "operating_tag_id", None)
+        operating_operator = getattr(var, "operating_operator", None)
+        operating_value = getattr(var, "operating_value", None)
+        um_tag_id = getattr(var, "um_tag_id", None)
+        um_exclusions = getattr(var, "um_exclusions", ())
+
+        compiled_operating: list[tuple[datetime, bool]] | None = None
+        if operating_tag_id is not None and operating_operator and operating_value is not None:
+            compiled_operating = (
+                operating_transitions
+                if operating_transitions is not None
+                else self._compile_operating_transitions(
+                    recorded_data.get(str(operating_tag_id), []),
+                    operating_operator,
+                    operating_value,
+                    operating_numeric,
+                )
+            )
+        compiled_um: list[tuple[datetime, bool]] | None = None
+        if um_tag_id is not None:
+            compiled_um = (
+                um_transitions
+                if um_transitions is not None
+                else self._compile_um_transitions(recorded_data.get(str(um_tag_id), []), um_exclusions)
+            )
+
+        reading_values = raw_reading_values
         if end_time is not None:
             reading_values = [
                 point for point in reading_values
                 if (start_time is None or start_time <= point.timestamp) and point.timestamp < end_time and not self._is_machine_stopped(point)
             ]
-        if var.operating_tag_id is not None and var.operating_operator and var.operating_value is not None:
-            reading_values = self._operating_readings(
-                reading_values, recorded_data.get(str(var.operating_tag_id), []),
-                var.operating_operator, var.operating_value, operating_numeric,
-                transitions=operating_transitions,
+        if compiled_operating is not None:
+            reading_values = self._filter_readings_by_transitions(
+                reading_values, compiled_operating, initial_state=False,
+            )
+        if compiled_um is not None:
+            reading_values = self._filter_readings_by_transitions(
+                reading_values, compiled_um, initial_state=True,
             )
         lower_values = recorded_data.get(str(var.lower_limit_tag_id), []) if var.lower_limit_tag_id else []
         upper_values = recorded_data.get(str(var.upper_limit_tag_id), []) if var.upper_limit_tag_id else []
@@ -738,10 +861,32 @@ class CepAnalysisService:
         upper_samples = [pi_value_to_cep_sample(v) for v in upper_values]
         target_samples = [pi_value_to_cep_sample(v) for v in target_values] if target_values else None
 
+        use_time_weighted = start_time is not None and end_time is not None and end_time > start_time
+        fast_reasons: dict[str, int] | None = None
+        fast_spec_metrics: dict | None = None
         try:
-            _points, summary = calculate_compliance(
-                reading_samples, lower_samples, upper_samples, target_samples
-            )
+            if include_points:
+                _points, summary = calculate_compliance(
+                    reading_samples, lower_samples, upper_samples, target_samples
+                )
+            else:
+                _points = []
+                summary, fast_spec_metrics, fast_reasons = calculate_compliance_fast_summary(
+                    reading_samples, lower_samples, upper_samples
+                )
+            if use_time_weighted:
+                raw_reading_samples = [pi_value_to_cep_sample(v) for v in raw_reading_values]
+                tw_spans, tw_summary = calculate_time_weighted_compliance(
+                    raw_reading_samples,
+                    lower_samples,
+                    upper_samples,
+                    start_time,
+                    end_time,
+                    operating_transitions=compiled_operating,
+                    um_transitions=compiled_um,
+                )
+            else:
+                tw_spans, tw_summary = [], None
         except Exception as exc:
             logger.warning("Compliance calculation failed for variable %s: %s", var.id, exc)
             return CepVariableResult(
@@ -766,44 +911,84 @@ class CepAnalysisService:
                 status="error",
             ), [], []
 
+        if out_time_spans is not None and tw_spans:
+            out_time_spans.extend(tw_spans)
+
+        def map_no_data_reason(reason: str) -> str:
+            if reason == "lower limit unavailable" and has_configured_limits and lower_limit_samples_count == 0 and not lower_seed_found:
+                return "limite cadastrado mas sem amostras locais (limite inferior)"
+            if reason == "upper limit unavailable" and has_configured_limits and upper_limit_samples_count == 0 and not upper_seed_found:
+                return "limite cadastrado mas sem amostras locais (limite superior)"
+            if reason == "lower limit unavailable" and not var.lower_limit_tag_id:
+                return "limite inferior não cadastrado"
+            if reason == "upper limit unavailable" and not var.upper_limit_tag_id:
+                return "limite superior não cadastrado"
+            return reason
+
         total_classifiable = summary.total_classifiable
         no_data_count = summary.no_data
 
         no_data_reasons: dict[str, int] = {}
         if no_data_count > 0:
-            from collections import Counter
+            if fast_reasons is not None:
+                for reason, count in fast_reasons.items():
+                    mapped_reason = map_no_data_reason(reason)
+                    no_data_reasons[mapped_reason] = no_data_reasons.get(mapped_reason, 0) + count
+            else:
+                from collections import Counter
 
-            sem_dados = CepStatus.SEM_DADOS
-            raw_reasons = Counter(
-                p.sem_dados_reason for p in _points
-                if p.status is sem_dados and p.sem_dados_reason
-            )
-            for reason, count in raw_reasons.items():
-                if reason == "lower limit unavailable" and has_configured_limits and lower_limit_samples_count == 0 and not lower_seed_found:
-                    mapped_reason = "limite cadastrado mas sem amostras locais (limite inferior)"
-                elif reason == "upper limit unavailable" and has_configured_limits and upper_limit_samples_count == 0 and not upper_seed_found:
-                    mapped_reason = "limite cadastrado mas sem amostras locais (limite superior)"
-                elif reason == "lower limit unavailable" and not var.lower_limit_tag_id:
-                    mapped_reason = "limite inferior não cadastrado"
-                elif reason == "upper limit unavailable" and not var.upper_limit_tag_id:
-                    mapped_reason = "limite superior não cadastrado"
-                else:
-                    mapped_reason = reason
-                no_data_reasons[mapped_reason] = no_data_reasons.get(mapped_reason, 0) + count
+                sem_dados = CepStatus.SEM_DADOS
+                raw_reasons = Counter(
+                    p.sem_dados_reason for p in _points
+                    if p.status is sem_dados and p.sem_dados_reason
+                )
+                for reason, count in raw_reasons.items():
+                    mapped_reason = map_no_data_reason(reason)
+                    no_data_reasons[mapped_reason] = no_data_reasons.get(mapped_reason, 0) + count
+        elif tw_summary is not None and tw_summary.no_data_reasons_seconds:
+            for reason, secs in tw_summary.no_data_reasons_seconds.items():
+                mapped_reason = map_no_data_reason(reason)
+                no_data_reasons[mapped_reason] = no_data_reasons.get(mapped_reason, 0) + max(1, round(secs))
 
-        if total_classifiable == 0 and no_data_count == 0:
-            status = "no_data"
-            conformity_pct = None
-            if reading_samples_count == 0:
-                no_data_reasons["sem amostras locais da tag de processo"] = 0
-            elif not has_configured_limits:
-                no_data_reasons["limites não cadastrados"] = 0
-        elif total_classifiable == 0:
-            status = "no_data"
-            conformity_pct = None
+        spec_metrics = fast_spec_metrics if fast_spec_metrics is not None else summarize_specification_metrics(_points)
+        if tw_summary is not None:
+            conformant_seconds = tw_summary.conformant_seconds
+            non_conformant_seconds = tw_summary.non_conformant_below_seconds + tw_summary.non_conformant_above_seconds
+            evaluated_seconds = tw_summary.evaluated_seconds
+            unevaluated_seconds = tw_summary.unevaluated_seconds
+            if evaluated_seconds == 0.0 and unevaluated_seconds == 0.0:
+                status = "no_data"
+                conformity_pct = None
+                if reading_samples_count == 0 and not raw_reading_values:
+                    no_data_reasons["sem amostras locais da tag de processo"] = 0
+                elif not has_configured_limits:
+                    no_data_reasons["limites não cadastrados"] = 0
+            elif evaluated_seconds == 0.0:
+                status = "no_data"
+                conformity_pct = None
+            else:
+                status = "processed"
+                conformity_pct = tw_summary.conformity_pct
+            spec_metrics["ooc_pct"] = tw_summary.ooc_pct
+            spec_metrics["mean_error"] = tw_summary.mean_error
         else:
-            status = "processed"
-            conformity_pct = summary.conformity_pct
+            conformant_seconds = 0.0
+            non_conformant_seconds = 0.0
+            evaluated_seconds = 0.0
+            unevaluated_seconds = 0.0
+            if total_classifiable == 0 and no_data_count == 0:
+                status = "no_data"
+                conformity_pct = None
+                if reading_samples_count == 0:
+                    no_data_reasons["sem amostras locais da tag de processo"] = 0
+                elif not has_configured_limits:
+                    no_data_reasons["limites não cadastrados"] = 0
+            elif total_classifiable == 0:
+                status = "no_data"
+                conformity_pct = None
+            else:
+                status = "processed"
+                conformity_pct = summary.conformity_pct
 
         non_conformant = summary.non_conformant_below + summary.non_conformant_above
         if non_conformant > 0:
@@ -826,7 +1011,11 @@ class CepAnalysisService:
         total_points = summary.total_classifiable + summary.no_data
         evaluated_points = summary.total_classifiable
         unevaluated_points = summary.no_data
-        coverage_pct = (evaluated_points / total_points * 100.0) if total_points > 0 else None
+        if tw_summary is not None:
+            total_sec = evaluated_seconds + unevaluated_seconds
+            coverage_pct = (evaluated_seconds / total_sec * 100.0) if total_sec > 0.0 else None
+        else:
+            coverage_pct = (evaluated_points / total_points * 100.0) if total_points > 0 else None
 
         return CepVariableResult(
             variable_id=var.id,
@@ -847,7 +1036,7 @@ class CepAnalysisService:
             lower_seed_found=lower_seed_found,
             upper_seed_found=upper_seed_found,
             has_configured_limits=has_configured_limits,
-            specification_metrics=summarize_specification_metrics(_points),
+            specification_metrics=spec_metrics,
             conformity_pct=conformity_pct,
             total_points=total_points,
             conformant=summary.conformant,
@@ -856,23 +1045,28 @@ class CepAnalysisService:
             evaluated_points=evaluated_points,
             unevaluated_points=unevaluated_points,
             evaluation_coverage_pct=coverage_pct,
+            conformant_seconds=conformant_seconds,
+            non_conformant_seconds=non_conformant_seconds,
+            evaluated_seconds=evaluated_seconds,
+            unevaluated_seconds=unevaluated_seconds,
             no_data_reasons=no_data_reasons,
             status=status,
         ), occurrences, _points
 
     @classmethod
-    def _dashboard_metrics(cls, materialized, recorded_data, calculated_points):
+    def _dashboard_metrics(cls, materialized, recorded_data, calculated_points, time_spans_by_var=None):
         collect, finish = cls._dashboard_metrics_collector(materialized, recorded_data)
+        spans_map = time_spans_by_var or {}
         for var in materialized.variables:
-            collect(var, calculated_points.get(var.id, []))
+            collect(var, calculated_points.get(var.id, []), spans_map.get(var.id))
         return finish()
 
     @classmethod
     def _dashboard_metrics_collector(cls, materialized, recorded_data):
         timezone = ZoneInfo("America/Sao_Paulo")
         utc_tz = UTC
-        shifts = {"TM": [0, 0], "TT": [0, 0], "TN": [0, 0]}
-        units: dict[str, list[int]] = {}
+        shifts: dict[str, list[float]] = {"TM": [0.0, 0.0], "TT": [0.0, 0.0], "TN": [0.0, 0.0]}
+        units: dict[str, list[float]] = {}
         base_unit_by_variable = {}
 
         req_start = materialized.request.start_time
@@ -893,26 +1087,42 @@ class CepAnalysisService:
                 else:
                     hour = timestamp.astimezone(timezone).hour
                 return "TM" if 7 <= hour < 15 else "TT" if 15 <= hour < 23 else "TN"
+
+            def next_shift_boundary(timestamp):
+                ts_utc = timestamp if timestamp.tzinfo is utc_tz else timestamp.astimezone(utc_tz)
+                local_h = (ts_utc.hour + fixed_offset_hours) % 24
+                delta_h = (15 - local_h) if 7 <= local_h < 15 else (23 - local_h) if 15 <= local_h < 23 else ((7 - local_h) % 24)
+                return ts_utc.replace(minute=0, second=0, microsecond=0) + timedelta(hours=delta_h)
         else:
             def shift_at(timestamp):
                 hour = timestamp.astimezone(timezone).hour
                 return "TM" if 7 <= hour < 15 else "TT" if 15 <= hour < 23 else "TN"
 
+            def next_shift_boundary(timestamp):
+                local = timestamp.astimezone(timezone)
+                date_local = local.date()
+                candidates = [
+                    datetime.combine(date_local, datetime.min.time(), tzinfo=timezone).replace(hour=h)
+                    for h in (7, 15, 23)
+                ] + [
+                    datetime.combine(date_local + timedelta(days=1), datetime.min.time(), tzinfo=timezone).replace(hour=7),
+                ]
+                for cand in candidates:
+                    cand_utc = cand.astimezone(utc_tz)
+                    if cand_utc > timestamp:
+                        return cand_utc
+                return timestamp + timedelta(hours=8)
+
         exclusions_by_tag = {var.um_tag_id: var.um_exclusions for var in materialized.variables}
 
         def unit_at_event(event, tag_id):
-            if (not event.good or event.questionable or event.substituted
-                    or cls._is_machine_stopped(event) or not isinstance(event.value, str)):
-                return None
-            value = event.value.strip()
-            if not value or value == "-999" or any(
-                fragment in value.casefold() for fragment in exclusions_by_tag.get(tag_id, ())
-            ):
-                return None
-            return value
+            return cls._valid_um_value(event, exclusions_by_tag.get(tag_id, ()))
 
         unit_events = {
-            tag_id: [(event.timestamp, unit_at_event(event, tag_id)) for event in events]
+            tag_id: [
+                (event.timestamp, unit_at_event(event, tag_id))
+                for event in sorted(events, key=lambda point: point.timestamp)
+            ]
             for tag_id, events in (
                 (tag_id, recorded_data.get(str(tag_id), []))
                 for tag_id in {var.um_tag_id for var in materialized.variables if var.um_tag_id is not None}
@@ -924,14 +1134,58 @@ class CepAnalysisService:
         tt_counts = shifts["TT"]
         tn_counts = shifts["TN"]
 
-        def collect(var, points):
-            variable_units: dict[str, list[int]] = {}
+        def collect(var, points, time_spans: list[CepTimeSpan] | None = None):
+            variable_units: dict[str, list[float]] = {}
             events_list = unit_events.get(var.um_tag_id, [])
             n_events = len(events_list)
             ev_idx = 0
             unit = None
             has_unit_events = n_events > 0
-            if fixed_offset_hours is not None:
+            if time_spans is not None:
+                for span in time_spans:
+                    is_conf = span.is_conformant
+                    cur_s = span.start_time
+                    span_end = span.end_time
+                    while cur_s < span_end:
+                        nxt_s = next_shift_boundary(cur_s)
+                        if span_end < nxt_s:
+                            nxt_s = span_end
+                        dt_s = (nxt_s - cur_s).total_seconds()
+                        if dt_s > 0.0:
+                            s_counts = shifts[shift_at(cur_s)]
+                            if is_conf:
+                                s_counts[0] += dt_s
+                            s_counts[1] += dt_s
+                        cur_s = nxt_s
+                    if has_unit_events:
+                        cur_u = span.start_time
+                        while cur_u < span_end:
+                            while ev_idx < n_events and events_list[ev_idx][0] <= cur_u:
+                                unit = events_list[ev_idx][1]
+                                ev_idx += 1
+                            nxt_u = (
+                                events_list[ev_idx][0]
+                                if ev_idx < n_events and events_list[ev_idx][0] < span_end
+                                else span_end
+                            )
+                            dt_u = (nxt_u - cur_u).total_seconds()
+                            if dt_u > 0.0 and unit is not None:
+                                u_counts = units.get(unit)
+                                if u_counts is None:
+                                    u_counts = [0.0, 0.0]
+                                    units[unit] = u_counts
+                                if is_conf:
+                                    u_counts[0] += dt_u
+                                u_counts[1] += dt_u
+                                vu_counts = variable_units.get(unit)
+                                if vu_counts is None:
+                                    vu_counts = [0.0, 0.0]
+                                    variable_units[unit] = vu_counts
+                                if is_conf:
+                                    vu_counts[0] += dt_u
+                                vu_counts[1] += dt_u
+                            cur_u = nxt_u
+            elif fixed_offset_hours is not None:
                 for point in points:
                     p_status = point.status
                     if p_status is sem_dados:
@@ -949,13 +1203,13 @@ class CepAnalysisService:
                         if unit is not None:
                             u_counts = units.get(unit)
                             if u_counts is None:
-                                u_counts = [0, 0]
+                                u_counts = [0.0, 0.0]
                                 units[unit] = u_counts
                             u_counts[0] += is_conf
                             u_counts[1] += 1
                             vu_counts = variable_units.get(unit)
                             if vu_counts is None:
-                                vu_counts = [0, 0]
+                                vu_counts = [0.0, 0.0]
                                 variable_units[unit] = vu_counts
                             vu_counts[0] += is_conf
                             vu_counts[1] += 1
@@ -975,11 +1229,11 @@ class CepAnalysisService:
                             ev_idx += 1
                         if unit is not None:
                             for groups in (units, variable_units):
-                                counts = groups.setdefault(unit, [0, 0])
+                                counts = groups.setdefault(unit, [0.0, 0.0])
                                 counts[0] += is_conf
                                 counts[1] += 1
             base_unit_by_variable[str(var.id)] = {
-                "conformity_sum": sum(conforming / total for conforming, total in variable_units.values()),
+                "conformity_sum": sum(conforming / total for conforming, total in variable_units.values() if total > 0),
                 "evaluated": len(variable_units),
             }
 
@@ -1044,26 +1298,114 @@ class CepAnalysisService:
         recorded_data: dict[str, list[PiValue]],
         non_conforming_points: dict[int, list[CepNonConformingPoint]],
         calculated_points: dict[int, list[CepCalculatedPoint]] | None = None,
+        *,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        exclusion_breaks: dict[int, list[datetime]] | None = None,
     ) -> dict[int, CepVariableSeries]:
-        """Build chart data using effective limits calculated at each RECORDED reading timestamp."""
+        """Build chart data with limits shown only for timestamps that enter CEP calculation."""
         tag_names = {tag.id: tag.pi_tag_name for tag in tags}
         series_by_variable: dict[int, CepVariableSeries] = {}
+        sem_dados = CepStatus.SEM_DADOS
         for var in variables:
             calc_points = (calculated_points or {}).get(var.id, [])
-            points = []
-            lower_values = []
-            upper_values = []
-            for cp in calc_points:
-                points.append(CepVariableSeriesPoint(
+            calc_by_ts = {cp.timestamp: cp for cp in calc_points}
+            points_by_ts: dict[datetime, CepVariableSeriesPoint] = {}
+            lower_values: list[float] = []
+            upper_values: list[float] = []
+
+            def add_calc_point(cp: CepCalculatedPoint) -> CepVariableSeriesPoint:
+                if cp.status is not sem_dados:
+                    if cp.lower_effective is not None:
+                        lower_values.append(cp.lower_effective)
+                    if cp.upper_effective is not None:
+                        upper_values.append(cp.upper_effective)
+                    return CepVariableSeriesPoint(
+                        timestamp=cp.timestamp,
+                        value=cp.reading_effective,
+                        lower_limit=cp.lower_effective,
+                        upper_limit=cp.upper_effective,
+                    )
+                return CepVariableSeriesPoint(
                     timestamp=cp.timestamp,
                     value=cp.reading_effective,
-                    lower_limit=cp.lower_effective,
-                    upper_limit=cp.upper_effective,
-                ))
-                if cp.lower_effective is not None:
-                    lower_values.append(cp.lower_effective)
-                if cp.upper_effective is not None:
-                    upper_values.append(cp.upper_effective)
+                    lower_limit=None,
+                    upper_limit=None,
+                )
+
+            if start_time is not None and end_time is not None:
+                raw_reading = sorted(
+                    (
+                        point for point in recorded_data.get(str(var.reading_tag_id), [])
+                        if start_time <= point.timestamp < end_time
+                    ),
+                    key=lambda point: point.timestamp,
+                )
+                for raw_point in raw_reading:
+                    ts = raw_point.timestamp
+                    cp = calc_by_ts.get(ts)
+                    if cp is not None:
+                        points_by_ts[ts] = add_calc_point(cp)
+                    else:
+                        raw_val = raw_point.value
+                        if (
+                            self._is_machine_stopped(raw_point)
+                            or not raw_point.good
+                            or raw_point.questionable
+                            or isinstance(raw_val, bool)
+                            or not isinstance(raw_val, (int, float))
+                            or not math.isfinite(raw_val)
+                        ):
+                            display_val = None
+                        else:
+                            display_val = float(raw_val)
+                        points_by_ts[ts] = CepVariableSeriesPoint(
+                            timestamp=ts,
+                            value=display_val,
+                            lower_limit=None,
+                            upper_limit=None,
+                        )
+                for cp in calc_points:
+                    if cp.timestamp not in points_by_ts:
+                        points_by_ts[cp.timestamp] = add_calc_point(cp)
+            else:
+                for cp in calc_points:
+                    points_by_ts[cp.timestamp] = add_calc_point(cp)
+
+            ordered_points = [points_by_ts[ts] for ts in sorted(points_by_ts)]
+            if start_time is not None and end_time is not None and exclusion_breaks:
+                var_breaks = [
+                    t_off for t_off in exclusion_breaks.get(var.id, [])
+                    if start_time < t_off < end_time and t_off not in points_by_ts
+                ]
+                if var_breaks and ordered_points:
+                    merged: list[CepVariableSeriesPoint] = []
+                    p_idx = 0
+                    b_idx = 0
+                    n_pts = len(ordered_points)
+                    n_brk = len(var_breaks)
+                    last_emitted: CepVariableSeriesPoint | None = None
+                    while p_idx < n_pts or b_idx < n_brk:
+                        if b_idx >= n_brk or (p_idx < n_pts and ordered_points[p_idx].timestamp <= var_breaks[b_idx]):
+                            pt = ordered_points[p_idx]
+                            merged.append(pt)
+                            last_emitted = pt
+                            p_idx += 1
+                        else:
+                            t_off = var_breaks[b_idx]
+                            b_idx += 1
+                            if last_emitted is not None and (
+                                last_emitted.lower_limit is not None or last_emitted.upper_limit is not None
+                            ):
+                                sentinel = CepVariableSeriesPoint(
+                                    timestamp=t_off,
+                                    value=None,
+                                    lower_limit=None,
+                                    upper_limit=None,
+                                )
+                                merged.append(sentinel)
+                                last_emitted = sentinel
+                    ordered_points = merged
 
             series_by_variable[var.id] = CepVariableSeries(
                 variable_id=var.id,
@@ -1071,7 +1413,7 @@ class CepAnalysisService:
                 analysis_tag=tag_names.get(var.reading_tag_id, ""),
                 lower_limit=lower_values[0] if lower_values and all(value == lower_values[0] for value in lower_values) else None,
                 upper_limit=upper_values[0] if upper_values and all(value == upper_values[0] for value in upper_values) else None,
-                points=points,
+                points=ordered_points,
                 non_conforming_points=non_conforming_points.get(var.id, []),
             )
         return series_by_variable
@@ -1093,21 +1435,39 @@ class CepAnalysisService:
         """Build the final analysis result."""
         # Summary
         total = len(variable_results)
-        conformant = sum(1 for v in variable_results if v.status == "processed" and v.non_conformant == 0)
-        non_conformant = sum(1 for v in variable_results if v.status == "processed" and v.non_conformant > 0)
+        conformant = sum(
+            1 for v in variable_results
+            if v.status == "processed" and (v.non_conformant_seconds == 0.0 if v.evaluated_seconds > 0.0 else v.non_conformant == 0)
+        )
+        non_conformant = sum(
+            1 for v in variable_results
+            if v.status == "processed" and (v.non_conformant_seconds > 0.0 if v.evaluated_seconds > 0.0 else v.non_conformant > 0)
+        )
         no_data = sum(1 for v in variable_results if v.status == "no_data")
         failed = sum(1 for v in variable_results if v.status == "error")
 
-        # overall_pct
-        eligible_conformant = sum(v.conformant for v in variable_results if v.status == "processed")
-        eligible_total = sum(v.conformant + v.non_conformant for v in variable_results if v.status == "processed")
-        overall_pct = (eligible_conformant / eligible_total * 100) if eligible_total > 0 else None
+        # overall_pct (time-weighted when evaluated_seconds > 0, fallback to event counts)
+        processed_vars = [v for v in variable_results if v.status == "processed"]
+        eligible_conformant_sec = sum(v.conformant_seconds for v in processed_vars)
+        eligible_total_sec = sum(v.evaluated_seconds for v in processed_vars)
+        if eligible_total_sec > 0.0:
+            overall_pct = eligible_conformant_sec / eligible_total_sec * 100.0
+        else:
+            eligible_conformant = sum(v.conformant for v in processed_vars)
+            eligible_total = sum(v.conformant + v.non_conformant for v in processed_vars)
+            overall_pct = (eligible_conformant / eligible_total * 100) if eligible_total > 0 else None
 
         # evaluation coverage
         total_eval = sum(v.evaluated_points for v in variable_results)
         total_uneval = sum(v.unevaluated_points for v in variable_results)
-        total_pts = total_eval + total_uneval
-        summary_cov_pct = (total_eval / total_pts * 100.0) if total_pts > 0 else None
+        total_eval_sec = sum(v.evaluated_seconds for v in variable_results)
+        total_uneval_sec = sum(v.unevaluated_seconds for v in variable_results)
+        total_sec = total_eval_sec + total_uneval_sec
+        if total_sec > 0.0:
+            summary_cov_pct = total_eval_sec / total_sec * 100.0
+        else:
+            total_pts = total_eval + total_uneval
+            summary_cov_pct = (total_eval / total_pts * 100.0) if total_pts > 0 else None
 
         # analysis_status
         has_useful = any(v.status == "processed" for v in variable_results)
@@ -1130,6 +1490,8 @@ class CepAnalysisService:
             evaluated_points=total_eval,
             unevaluated_points=total_uneval,
             evaluation_coverage_pct=summary_cov_pct,
+            evaluated_seconds=total_eval_sec,
+            unevaluated_seconds=total_uneval_sec,
             period_start=materialized_data.request.start_time,
             period_end=materialized_data.request.end_time,
         )

@@ -255,7 +255,7 @@ def _load_and_materialize(
         operating_value = equipment.cep_operating_value if operating_tag_id else None
 
         um_tag = None
-        section = db.get(Section, cv.section_id) if equipment_summary or request.analysis_base == "unit" else None
+        section = db.get(Section, cv.section_id) if cv.section_id is not None else None
         if section and section.active and section.um_tag_id:
             candidate = db.get(PiTag, section.um_tag_id)
             if (candidate and candidate.active and candidate.equipment_id == cv.equipment_id

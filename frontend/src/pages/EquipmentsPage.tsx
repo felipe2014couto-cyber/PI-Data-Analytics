@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Modal, Form, Button, Table } from "react-bootstrap";
+import { Modal, Form, Button, Table, OverlayTrigger, Tooltip } from "react-bootstrap";
 
 import { equipmentsApi, piTagsApi } from "../api";
 import type { Equipment, EquipmentCreate, EquipmentDependenciesResponse, EquipmentUpdate, PiTag } from "../types";
@@ -399,10 +399,22 @@ export function EquipmentsPage() {
               />
             </Form.Group>
             <Form.Group className="mb-3" controlId="equipment-um-exclusions">
-              <Form.Label>Excluir UMs que contêm</Form.Label>
+              <Form.Label className="d-inline-flex align-items-center gap-1">
+                <span>Excluir UMs que contêm</span>
+                <OverlayTrigger
+                  placement="top"
+                  overlay={
+                    <Tooltip id="tooltip-um-exclusions-defaults">
+                      Valores inválidos de sistema do PI (ex.: Bad, I/O Timeout, Timeout, Configure, Scan Off, Pt Created, Calc Failed, Comm Fail, No Data) já são ignorados por padrão e não entram nos cálculos.
+                    </Tooltip>
+                  }
+                >
+                  <i className="bi bi-info-circle text-secondary" style={{ cursor: "pointer" }} aria-label="Estados inválidos ignorados por padrão" />
+                </OverlayTrigger>
+              </Form.Label>
               <Form.Control value={form.cep_um_exclusions} maxLength={500} placeholder="Ex.: BOB, TIRA"
                 onChange={event => setForm(prev => ({ ...prev, cep_um_exclusions: event.target.value }))} />
-              <Form.Text>Separe os trechos por vírgulas. Vale para conformidade por UM e produção por turno.</Form.Text>
+              <Form.Text>Separe os trechos por vírgulas. Vale para CEP, conformidade por UM e produção por turno.</Form.Text>
             </Form.Group>
             <Form.Group className="mb-3" controlId="equipment-description">
               <Form.Label>Descricao</Form.Label>

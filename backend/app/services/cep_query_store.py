@@ -12,7 +12,7 @@ from enum import Enum
 from sqlalchemy import delete, select, update
 
 from app.core.config import settings
-from app.database.session import SessionLocal
+from app.database.session import SessionLocal, is_database_readonly, is_readonly_db_error
 from app.models.cep_query_operation import CepQueryOperation
 from app.schemas.cep_analysis import (
     CepAnalysisMetadata,
@@ -79,8 +79,16 @@ class CepQueryStore:
         self.session_factory = session_factory
         self._lock = asyncio.Lock()
         self._entries: dict[str, CepQueryEntry] = {}
+        self._ephemeral_ids: set[str] = set()
         self._series_cache: OrderedDict[tuple[str, int, datetime | None], CepVariableSeries] = OrderedDict()
         self.plot_cache = CepPlotCache()
+
+    def _use_db(self, query_id: str | None = None) -> bool:
+        return (
+            self.session_factory is not None
+            and not is_database_readonly()
+            and (query_id is None or query_id not in self._ephemeral_ids)
+        )
 
     @staticmethod
     def _now() -> datetime:
@@ -144,21 +152,31 @@ class CepQueryStore:
         async with self._lock:
             total_work = max(0, total_work_units if total_work_units is not None else total_variables)
             now = self._now()
-            if self.session_factory:
+            persisted = False
+            if self._use_db():
                 with self.session_factory() as session:
-                    session.add(CepQueryOperation(
-                        query_id=query_id,
-                        status="pending",
-                        request_payload={**request.model_dump(mode="json"), "_owner_user_id": owner_user_id, "_equipment_ids": equipment_ids or []},
-                        completed_variables=0,
-                        total_variables=max(0, total_variables),
-                        completed_work_units=0,
-                        total_work_units=total_work,
-                        progress_percent=0,
-                        created_at=now,
-                        updated_at=now,
-                    ))
-                    session.commit()
+                    try:
+                        session.add(CepQueryOperation(
+                            query_id=query_id,
+                            status="pending",
+                            request_payload={**request.model_dump(mode="json"), "_owner_user_id": owner_user_id, "_equipment_ids": equipment_ids or []},
+                            completed_variables=0,
+                            total_variables=max(0, total_variables),
+                            completed_work_units=0,
+                            total_work_units=total_work,
+                            progress_percent=0,
+                            created_at=now,
+                            updated_at=now,
+                        ))
+                        session.commit()
+                        persisted = True
+                    except Exception as exc:
+                        if is_readonly_db_error(exc):
+                            session.rollback()
+                        else:
+                            raise
+            if not persisted:
+                self._ephemeral_ids.add(query_id)
             entry = CepQueryEntry(
                 query_id=query_id,
                 query_status="pending",
@@ -175,7 +193,7 @@ class CepQueryStore:
     async def set_running(self, query_id: str) -> bool:
         async with self._lock:
             now = self._now()
-            if self.session_factory:
+            if self._use_db(query_id):
                 with self.session_factory() as session:
                     changed = session.execute(
                         update(CepQueryOperation)
@@ -209,18 +227,20 @@ class CepQueryStore:
             if entry.total_work_units:
                 max_progress = 100 if completed_work_units is None else 99
                 entry.progress_percent = max(entry.progress_percent, min(max_progress, round(entry.completed_work_units * 100 / entry.total_work_units)))
-            if self.session_factory:
+            if self._use_db(query_id):
                 with self.session_factory() as session:
-                    session.execute(
+                    changed = session.execute(
                         update(CepQueryOperation)
                         .where(CepQueryOperation.query_id == query_id, CepQueryOperation.status.in_(("pending", "running")))
                         .values(completed_variables=entry.completed_variables, completed_work_units=entry.completed_work_units, progress_percent=entry.progress_percent, updated_at=self._now())
                     )
                     session.commit()
+                    if changed.rowcount == 0:
+                        return False
             return True
 
     def _get_entry(self, query_id: str) -> CepQueryEntry | None:
-        if not self.session_factory:
+        if not self._use_db(query_id):
             return self._entries.get(query_id)
         with self.session_factory() as session:
             cached = self._entries.get(query_id)
@@ -248,7 +268,7 @@ class CepQueryStore:
         never cross the database connection on this path.
         """
         async with self._lock:
-            if not self.session_factory:
+            if not self._use_db(query_id):
                 entry = self._entries.get(query_id)
                 if entry is None or entry.query_status not in ("completed", "failed") or entry.request is None:
                     return None
@@ -298,9 +318,9 @@ class CepQueryStore:
         # while preparing the potentially large persistent payload.
         encoded_series = await asyncio.to_thread(
             lambda: {str(key): encode_series(value) for key, value in (variable_series or {}).items()}
-        ) if self.session_factory else None
+        ) if self._use_db(query_id) else None
         async with self._lock:
-            if self.session_factory:
+            if self._use_db(query_id):
                 now = self._now()
                 with self.session_factory() as session:
                     row = session.execute(select(CepQueryOperation).where(CepQueryOperation.query_id == query_id).with_for_update()).scalar_one_or_none()
@@ -342,7 +362,7 @@ class CepQueryStore:
     async def set_cancelled(self, query_id: str) -> CancelResult:
         async with self._lock:
             now = self._now()
-            if self.session_factory:
+            if self._use_db(query_id):
                 with self.session_factory() as session:
                     row = session.execute(select(CepQueryOperation).where(CepQueryOperation.query_id == query_id).with_for_update()).scalar_one_or_none()
                     if row is None:
@@ -386,7 +406,7 @@ class CepQueryStore:
             if time.monotonic() - entry.created_at <= settings.pi_cep_operation_timeout_seconds:
                 return None
             result = self._build_timeout_result(entry)
-            if self.session_factory:
+            if self._use_db(query_id):
                 now = self._now()
                 with self.session_factory() as session:
                     changed = session.execute(update(CepQueryOperation).where(CepQueryOperation.query_id == query_id, CepQueryOperation.status.in_(("pending", "running"))).values(status="failed", result_payload=result.model_dump(mode="json"), terminal_at=now, expires_at=now + timedelta(seconds=settings.pi_cep_result_ttl_seconds), updated_at=now))
@@ -405,52 +425,68 @@ class CepQueryStore:
             if entry.query_status in ("completed", "failed", "cancelled"):
                 expired = (entry.terminal_at is not None and time.monotonic() - entry.terminal_at > settings.pi_cep_result_ttl_seconds) or (entry.expires_at is not None and entry.expires_at <= self._now())
                 if expired:
-                    if self.session_factory:
+                    if self._use_db(query_id):
                         with self.session_factory() as session:
                             session.execute(delete(CepQueryOperation).where(CepQueryOperation.query_id == query_id)); session.commit()
+                    self._ephemeral_ids.discard(query_id)
                     self._entries.pop(query_id, None)
                     return None
             return entry
 
     async def remove_unaccepted(self, query_id: str) -> None:
         async with self._lock:
-            if self.session_factory:
+            if self._use_db(query_id):
                 with self.session_factory() as session:
                     session.execute(delete(CepQueryOperation).where(CepQueryOperation.query_id == query_id)); session.commit()
+            self._ephemeral_ids.discard(query_id)
             self._entries.pop(query_id, None)
 
     async def recover_interrupted(self) -> int:
-        if not self.session_factory: return 0
+        if not self._use_db(): return 0
         async with self._lock:
             now = self._now(); count = 0
-            with self.session_factory() as session:
-                rows = session.execute(select(CepQueryOperation).where(CepQueryOperation.status.in_(("pending", "running"))).with_for_update()).scalars().all()
-                for row in rows:
-                    entry = self._entry_from_row(row); result = self._build_timeout_result(entry, "CEP_INTERRUPTED_BY_RESTART")
-                    row.status = "failed"; row.result_payload = result.model_dump(mode="json"); row.terminal_at = now; row.expires_at = now + timedelta(seconds=settings.pi_cep_result_ttl_seconds); row.updated_at = now; count += 1
-                    entry.query_status = "failed"; entry.result = result; entry.terminal_at = time.monotonic(); entry.expires_at = row.expires_at
-                session.commit()
+            try:
+                with self.session_factory() as session:
+                    rows = session.execute(select(CepQueryOperation).where(CepQueryOperation.status.in_(("pending", "running"))).with_for_update()).scalars().all()
+                    for row in rows:
+                        entry = self._entry_from_row(row); result = self._build_timeout_result(entry, "CEP_INTERRUPTED_BY_RESTART")
+                        row.status = "failed"; row.result_payload = result.model_dump(mode="json"); row.terminal_at = now; row.expires_at = now + timedelta(seconds=settings.pi_cep_result_ttl_seconds); row.updated_at = now; count += 1
+                        entry.query_status = "failed"; entry.result = result; entry.terminal_at = time.monotonic(); entry.expires_at = row.expires_at
+                    session.commit()
+            except Exception as exc:
+                if is_readonly_db_error(exc):
+                    return 0
+                raise
             if count: logger.warning("CEP recovery marked %d interrupted operation(s) as failed", count)
             return count
 
     async def cleanup_expired(self) -> CleanupResult:
         async with self._lock:
-            if not self.session_factory:
+            if not self._use_db():
                 now = time.monotonic(); expired=[]; timed_out=[]
                 for entry in list(self._entries.values()):
                     if entry.query_status in ("completed", "failed", "cancelled") and entry.terminal_at is not None and now-entry.terminal_at > settings.pi_cep_result_ttl_seconds: expired.append(entry.query_id)
                     elif entry.query_status in ("pending", "running") and now-entry.created_at > settings.pi_cep_operation_timeout_seconds: entry.query_status="failed"; entry.terminal_at=now; entry.result=self._build_timeout_result(entry); timed_out.append(entry.query_id)
-                for qid in expired: self._entries.pop(qid, None)
+                for qid in expired:
+                    self._ephemeral_ids.discard(qid)
+                    self._entries.pop(qid, None)
                 return CleanupResult(expired, timed_out)
             now = self._now(); expired=[]; timed_out=[]
-            with self.session_factory() as session:
-                expired = [row[0] for row in session.execute(select(CepQueryOperation.query_id).where(CepQueryOperation.status.in_(("completed", "failed", "cancelled")), CepQueryOperation.expires_at <= now)).all()]
-                if expired: session.execute(delete(CepQueryOperation).where(CepQueryOperation.query_id.in_(expired)))
-                rows = session.execute(select(CepQueryOperation).where(CepQueryOperation.status.in_(("pending", "running")), CepQueryOperation.created_at <= now - timedelta(seconds=settings.pi_cep_operation_timeout_seconds)).with_for_update()).scalars().all()
-                for row in rows:
-                    entry=self._entry_from_row(row); result=self._build_timeout_result(entry); row.status="failed"; row.result_payload=result.model_dump(mode="json"); row.terminal_at=now; row.expires_at=now+timedelta(seconds=settings.pi_cep_result_ttl_seconds); row.updated_at=now; entry.query_status="failed"; entry.result=result; entry.terminal_at=time.monotonic(); entry.expires_at=row.expires_at; timed_out.append(row.query_id)
-                session.commit()
-            for qid in expired: self._entries.pop(qid, None)
+            try:
+                with self.session_factory() as session:
+                    expired = [row[0] for row in session.execute(select(CepQueryOperation.query_id).where(CepQueryOperation.status.in_(("completed", "failed", "cancelled")), CepQueryOperation.expires_at <= now)).all()]
+                    if expired: session.execute(delete(CepQueryOperation).where(CepQueryOperation.query_id.in_(expired)))
+                    rows = session.execute(select(CepQueryOperation).where(CepQueryOperation.status.in_(("pending", "running")), CepQueryOperation.created_at <= now - timedelta(seconds=settings.pi_cep_operation_timeout_seconds)).with_for_update()).scalars().all()
+                    for row in rows:
+                        entry=self._entry_from_row(row); result=self._build_timeout_result(entry); row.status="failed"; row.result_payload=result.model_dump(mode="json"); row.terminal_at=now; row.expires_at=now+timedelta(seconds=settings.pi_cep_result_ttl_seconds); row.updated_at=now; entry.query_status="failed"; entry.result=result; entry.terminal_at=time.monotonic(); entry.expires_at=row.expires_at; timed_out.append(row.query_id)
+                    session.commit()
+            except Exception as exc:
+                if is_readonly_db_error(exc):
+                    return CleanupResult([], [])
+                raise
+            for qid in expired:
+                self._ephemeral_ids.discard(qid)
+                self._entries.pop(qid, None)
             return CleanupResult(expired, timed_out)
 
 

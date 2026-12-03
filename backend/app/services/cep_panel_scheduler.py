@@ -33,6 +33,13 @@ LOCK_ID = 62151126
 async def calculate_snapshot(
     equipment_id: int, hours: int, end: datetime, start: datetime | None = None,
 ) -> dict | None:
+    if start is None and hours >= 48:
+        from app.services.cep_daily_rollup_service import calculate_incremental_snapshot
+
+        return await calculate_incremental_snapshot(
+            equipment_id, hours, end, session_factory=SessionLocal,
+        )
+
     from app.api.cep import prepare_analysis
 
     request = CepAnalysisRequest(
@@ -264,6 +271,13 @@ async def _refresh_due(slot, queued=None):
             # Only schedule once per reference. The next reference rechecks coverage.
             queued.update(windows)
             logger.info("CEP snapshot coverage recovery queued: slot=%s jobs=%d", slot, count)
+
+    try:
+        from app.services.cep_daily_rollup_service import prune_expired_daily_rollups
+
+        await asyncio.to_thread(prune_expired_daily_rollups, session_factory=SessionLocal)
+    except Exception:
+        logger.exception("CEP daily rollup retention prune failed")
 
 
 async def run_cep_panel_scheduler():

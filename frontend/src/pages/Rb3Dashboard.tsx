@@ -146,6 +146,26 @@ function shiftRange(code: ShiftCode, now = new Date()) {
 }
 const normalize = (value: string) => value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/_/g, " ").toUpperCase();
 const evaluated = (variable: CepVariableResult) => variable.conformant + variable.non_conformant;
+const hasTimeMetrics = (variable: CepVariableResult) =>
+  typeof variable.evaluated_seconds === "number" && variable.evaluated_seconds > 0;
+const isVariableEvaluated = (variable: CepVariableResult) => hasTimeMetrics(variable) || evaluated(variable) > 0;
+const variableOocPct = (variable: CepVariableResult): number => {
+  if (variable.specification_metrics?.ooc_pct != null) return variable.specification_metrics.ooc_pct;
+  if (variable.conformity_pct != null) return Math.max(0, 100 - variable.conformity_pct);
+  if (hasTimeMetrics(variable)) return 100 * (variable.non_conformant_seconds ?? 0) / variable.evaluated_seconds!;
+  const pts = evaluated(variable);
+  return pts > 0 ? 100 * variable.non_conformant / pts : 0;
+};
+function formatDuration(seconds: number): string {
+  const rounded = Math.max(0, Math.round(seconds));
+  if (rounded === 0) return "0s";
+  const hours = Math.floor(rounded / 3600);
+  const minutes = Math.floor((rounded % 3600) / 60);
+  const secs = rounded % 60;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  if (minutes > 0) return secs > 0 ? `${minutes}m ${secs}s` : `${minutes}m`;
+  return `${secs}s`;
+}
 const isSpeed = (variable: CepVariableResult) => /VELOCIDADE|^VEL$/i.test(variable.name) || /(^|_)VEL(OCIDADE)?(_|$)/i.test(variable.code)
   || /_VEL_PROC_/i.test(variable.reading_tag_name ?? "");
 
@@ -560,12 +580,15 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   }, [detail, snapshot]);
 
   const variables = snapshot?.result.variables ?? emptyVariables;
-  const ranked = useMemo(() => variables.filter(item => evaluated(item) > 0)
-    .sort((a, b) => b.non_conformant / evaluated(b) - a.non_conformant / evaluated(a)), [variables]);
+  const ranked = useMemo(() => variables.filter(isVariableEvaluated)
+    .sort((a, b) => variableOocPct(b) - variableOocPct(a)), [variables]);
   const countsFor = (item: CepVariableResult, base?: CepBase) => {
     if (base === "unit") {
       const counts = snapshot?.result.dashboard_metrics?.base_unit_by_variable?.[item.variable_id];
       return { conformant: counts?.conformity_sum ?? 0, total: counts?.evaluated ?? 0 };
+    }
+    if (hasTimeMetrics(item)) {
+      return { conformant: item.conformant_seconds ?? 0, total: item.evaluated_seconds! };
     }
     return { conformant: item.conformant, total: evaluated(item) };
   };
@@ -580,6 +603,8 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
   const indicatorRankingEvaluated = indicatorRankingRows.reduce((sum, row) => sum + row.total, 0);
   const indicatorRankingConformant = indicatorRankingRows.reduce((sum, row) => sum + row.conformant, 0);
   const unitRanking = indicatorRanking?.base === "unit";
+  const usesTimeRanking = !unitRanking && indicatorRankingRows.some(({ item }) => hasTimeMetrics(item));
+  const indicatorRankingEvents = indicatorRankingRows.reduce((sum, { item }) => sum + evaluated(item), 0);
   const sectionNames = useMemo(() => new Map(catalogSections.map(section => [section.id, section.name])), [catalogSections]);
   const legacySections = new Map(widgets.flatMap(widget => {
     if (!widget.section) return [];
@@ -821,6 +846,8 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
       : widget.id === "speed" ? variables.filter(isSpeed)
       : variables.filter(item => sectionIndicatorId(item.section_id) === widget.id);
     const total = rows.reduce((sum, row) => sum + countsFor(row, settings?.base).total, 0);
+    const totalEvents = rows.reduce((sum, row) => sum + evaluated(row), 0);
+    const usesTimeKpi = settings?.base !== "unit" && rows.some(hasTimeMetrics);
     const value = total ? 100 * rows.reduce((sum, row) => sum + countsFor(row, settings?.base).conformant, 0) / total : null;
     const goal = settings?.goal ? Number(settings.goal) : widget.target;
     const light = settings?.light;
@@ -837,7 +864,7 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
       <strong>{value === null ? "Sem dados" : `${percent.format(value)}%`}</strong>
       {settings?.base === "unit" && snapshot && !snapshot.result.dashboard_metrics?.base_unit_by_variable
         && <span>Aguardando um novo cálculo para a Base Unidade.</span>}
-      <span>{number.format(total)} {settings?.base === "unit" ? "avaliações por UM e variável" : "avaliações"}</span>
+      <span>{number.format(usesTimeKpi ? totalEvents : total)} {settings?.base === "unit" ? "avaliações por UM e variável" : usesTimeKpi ? "eventos" : "avaliações"}</span>
       {goal !== undefined && <span>Meta {percent.format(goal)}%{value === null ? "" : value >= goal ? " · Atingida" : " · Abaixo"}</span>}
     </div>;
   }
@@ -1055,7 +1082,8 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
         {detailError ? <Alert variant="warning">{detailError}</Alert> : visibleDetailPlot && snapshot && detail
           ? <Suspense fallback={<p role="status">Carregando gráfico…</p>}>
               <DetailChart key={detail.variable_id} series={visibleDetailPlot} start={snapshot.result.summary.period_start}
-                end={snapshot.result.summary.period_end} />
+                end={snapshot.result.summary.period_end}
+                umTagId={catalogSections.find(s => s.id === detail.section_id)?.um_tag_id ?? null} />
             </Suspense>
           : <p>Carregando detalhe...</p>}
       </Modal.Body>
@@ -1079,20 +1107,31 @@ export function Rb3Dashboard({ dashboardId, editable, equipmentId, name }: { das
             <div className="d-flex flex-wrap gap-4 mb-3">
               <span><strong>OOC do indicador:</strong> {percent.format(100 * (indicatorRankingEvaluated - indicatorRankingConformant) / indicatorRankingEvaluated)}%</span>
               <span><strong>Variáveis avaliadas:</strong> {number.format(indicatorRankingRows.length)}</span>
-              <span><strong>{unitRanking ? "Avaliações por UM e variável:" : "Leituras avaliadas:"}</strong> {number.format(indicatorRankingEvaluated)}</span>
+              <span><strong>{unitRanking ? "Avaliações por UM e variável:" : usesTimeRanking ? "Eventos avaliados:" : "Leituras avaliadas:"}</strong> {number.format(usesTimeRanking ? indicatorRankingEvents : indicatorRankingEvaluated)}</span>
             </div>
             <div className="table-responsive rb3-indicator-ranking">
               <table className="table table-sm table-hover align-middle mb-0">
-                <thead><tr><th>Posição</th><th>Variável</th><th>Seção</th><th>{unitRanking ? "UMs avaliadas" : "Avaliadas"}</th>{!unitRanking && <><th>Conformes</th><th>Não conformes</th></>}<th>OOC</th></tr></thead>
+                <thead><tr><th>Posição</th><th>Variável</th><th>Seção</th>{unitRanking ? <th>UMs avaliadas</th> : usesTimeRanking ? <><th>Tempo avaliado</th><th>Tempo conforme</th><th>Tempo não conforme</th><th>Eventos</th></> : <><th>Avaliadas</th><th>Conformes</th><th>Não conformes</th></>}<th>OOC</th></tr></thead>
                 <tbody>{indicatorRankingRows.map(({ item, total, conformant }, index) => {
                   const ooc = 100 * (total - conformant) / total;
                   return <tr key={item.variable_id}>
                     <td>{index + 1}</td>
                     <td><Button variant="link" size="sm" className="p-0 text-start" onClick={() => setDetail(item)}>{item.name}</Button></td>
                     <td>{sectionNames.get(item.section_id) ?? "—"}</td>
-                    <td>{number.format(total)}</td>
-                    {!unitRanking && <><td>{number.format(item.conformant)}</td>
-                      <td>{number.format(item.non_conformant)}</td></>}
+                    {unitRanking
+                      ? <td>{number.format(total)}</td>
+                      : usesTimeRanking
+                        ? <>
+                          <td>{formatDuration(total)}</td>
+                          <td>{formatDuration(conformant)}</td>
+                          <td>{formatDuration(item.non_conformant_seconds ?? Math.max(0, total - conformant))}</td>
+                          <td>{number.format(evaluated(item))}</td>
+                        </>
+                        : <>
+                          <td>{number.format(total)}</td>
+                          <td>{number.format(item.conformant)}</td>
+                          <td>{number.format(item.non_conformant)}</td>
+                        </>}
                     <td><div className="d-flex align-items-center gap-2">
                       <span className="text-nowrap">{percent.format(ooc)}%</span>
                       <ProgressBar className="rb3-conformity-progress" now={ooc} variant="danger"
@@ -1114,8 +1153,10 @@ function rankingValue(item: CepVariableResult, column: RankingColumn, resolvedSe
   const metrics = item.specification_metrics;
   switch (column) {
     case "evaluated": return String(evaluated(item));
-    case "conformity": return percent.format(100 * item.conformant / evaluated(item));
-    case "ooc": return percent.format(metrics?.ooc_pct ?? 100 * item.non_conformant / evaluated(item));
+    case "conformity": return item.conformity_pct != null
+      ? percent.format(item.conformity_pct)
+      : percent.format(100 * item.conformant / evaluated(item));
+    case "ooc": return percent.format(variableOocPct(item));
     case "meanError": return metrics?.mean_error == null ? "" : percent.format(metrics.mean_error);
     case "cp":
     case "cpk": {
@@ -1224,7 +1265,7 @@ const RankingCard = memo(function RankingCard({ ranked, sectionNames, height, se
       <table className="table table-sm align-middle mb-0">
         <thead><tr><th>Seção</th><th>Variável</th>{columns.map(column => <th key={column.id}>{column.label}</th>)}</tr></thead>
         <tbody>{ranked.map(item => {
-          const ooc = item.specification_metrics?.ooc_pct ?? 100 * item.non_conformant / evaluated(item);
+          const ooc = variableOocPct(item);
           return <tr key={item.variable_id}>
             <td>{sectionNames.get(item.section_id) ?? "—"}</td>
             <td><Button variant="link" size="sm" className="p-0 text-start" onClick={() => onDetail(item)}>{item.name}</Button></td>

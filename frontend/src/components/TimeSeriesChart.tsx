@@ -404,6 +404,13 @@ function buildTooltip(
           }
         }
 
+        if (
+          seriesId.startsWith("limit:") &&
+          (rawVal === null || rawVal === undefined || (typeof rawVal === "number" && !Number.isFinite(rawVal)))
+        ) {
+          continue;
+        }
+
         let quality: number | null = null;
         if (sampleTs !== null) {
           const q = qualityBySeries.get(seriesId)?.get(sampleTs);
@@ -1247,12 +1254,12 @@ function buildSeriesOption(
     name: series.displayName,
     type: "line" as const,
     yAxisIndex: series.yAxisIndex,
-    showSymbol: false,
+    showSymbol: series.showSymbol ?? false,
     symbol: "circle",
-    symbolSize: 6,
+    symbolSize: series.showSymbol ? 5 : 6,
     // The backend already reduced PI Plot buckets to significant ordered
     // vertices. A second LTTB pass can discard the very extrema we preserved.
-    sampling: series.unitAggregation || series.comparisonType || series.isPlotSeries ? undefined : ("lttb" as const),
+    sampling: series.showSymbol || series.unitAggregation || series.comparisonType || series.isPlotSeries ? undefined : ("lttb" as const),
     connectNulls: false,
     ...(series.step === true ? { step: "end" as const } : {}),
     lineStyle: { color: series.color, width: 2, type: (series.contextId === "B" ? "dashed" : "solid") as "dashed" | "solid" },
@@ -1285,7 +1292,7 @@ function buildLimitSeriesOption(series: ChartSeries) {
     symbol: "none",
     sampling: undefined,
     connectNulls: false,
-    lineStyle: { color: series.color, width: 2, type: "dashed" as const, opacity: 0.85 },
+    lineStyle: { color: series.color, width: 2, type: "solid" as const, opacity: 0.85 },
     itemStyle: { color: series.color },
     emphasis: { focus: "none" as const },
     z: 5,
@@ -1424,6 +1431,69 @@ function getSeriesValueAtTimestamp(
   const chosen = dist1 <= dist2 ? p1 : p2;
   const v = typeof chosen[1] === "number" ? chosen[1] : null;
   return { value: v };
+}
+
+function getStepSeriesValueAtTimestamp(
+  points: Array<[number, unknown]>,
+  timestampMs: number,
+): { value: number | null } {
+  if (!points || points.length === 0 || timestampMs < points[0][0]) return { value: null };
+  let low = 0;
+  let high = points.length - 1;
+  let idx = 0;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (points[mid][0] <= timestampMs) {
+      idx = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const v = points[idx][1];
+  return { value: typeof v === "number" ? v : null };
+}
+
+function getLimitValueAtTimestamp(
+  points: Array<[number, unknown]>,
+  timestampMs: number,
+): { value: number | null } {
+  if (!points || points.length === 0) return { value: null };
+  if (timestampMs <= points[0][0]) {
+    return { value: typeof points[0][1] === "number" ? points[0][1] : null };
+  }
+  if (timestampMs >= points[points.length - 1][0]) {
+    const last = points[points.length - 1][1];
+    return { value: typeof last === "number" ? last : null };
+  }
+
+  let low = 0;
+  let high = points.length - 1;
+  let idx = 0;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (points[mid][0] <= timestampMs) {
+      idx = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  const p1 = points[idx];
+  const p2 = idx + 1 < points.length ? points[idx + 1] : null;
+  if (p1[0] === timestampMs) {
+    return { value: typeof p1[1] === "number" ? p1[1] : null };
+  }
+  if (typeof p1[1] !== "number" || (p2 && typeof p2[1] !== "number")) {
+    return { value: null };
+  }
+  if (!p2) {
+    return { value: p1[1] };
+  }
+  const dist1 = Math.abs(timestampMs - p1[0]);
+  const dist2 = Math.abs(p2[0] - timestampMs);
+  return { value: (dist1 <= dist2 ? p1[1] : p2[1]) as number };
 }
 
 export function TimeSeriesChart(props: TimeSeriesChartProps) {
@@ -2421,7 +2491,9 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
             const isCategoricalBand = s.dataType === "STRING" ||
               (s.dataType === "DIGITAL" && chart.series.some((item) => item.dataType === "STRING"));
             const lookupPoints = isCategoricalBand ? s.statePoints : s.points;
-            let { value } = getSeriesValueAtTimestamp(lookupPoints, markerTs);
+            let { value } = isCategoricalBand
+              ? getStepSeriesValueAtTimestamp(lookupPoints, markerTs)
+              : getSeriesValueAtTimestamp(lookupPoints, markerTs);
             if (s.unitAggregation) {
               value = findProductionUnitSegment(s.unitAggregation.segments, markerTs)?.value ?? null;
             } else if (!isCategoricalBand && s.dataType === "REAL" && s.step !== null && s.step !== undefined) {
@@ -2501,17 +2573,16 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
             };
           });
 
-          const limitData = (props.limitSeries ?? []).map((limit) => {
-            const { value } = getSeriesValueAtTimestamp(limit.points, markerTs);
-            const valueText = value !== null && Number.isFinite(value)
-              ? `${formatNumericValue(value)}${limit.unit ? ` ${limit.unit}` : ""}${value <= -999 ? " (Sem limite ativo / Parada)" : ""}`
-              : "(sem dado)";
-            return {
+          const limitData = (props.limitSeries ?? []).flatMap((limit) => {
+            const { value } = getLimitValueAtTimestamp(limit.points, markerTs);
+            if (value === null || !Number.isFinite(value)) return [];
+            const valueText = `${formatNumericValue(value)}${limit.unit ? ` ${limit.unit}` : ""}${value <= -999 ? " (Sem limite ativo / Parada)" : ""}`;
+            return [{
               id: limit.seriesInstanceId ?? `limit:${limit.tagId}`,
               displayName: limit.displayName,
               color: limit.color,
               valueText,
-            };
+            }];
           });
 
           const unitContext = chart.series.find(s => s.unitAggregation)?.unitAggregation;

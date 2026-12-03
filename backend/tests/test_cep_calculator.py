@@ -20,6 +20,7 @@ from app.services.cep_calculator import (
     _sort_samples,
     classify_point,
     calculate_compliance,
+    calculate_time_weighted_compliance,
     detect_out_of_limit_periods,
 )
 
@@ -879,4 +880,113 @@ class TestAsOfTemporalMatching:
         assert summary.total_classifiable == 0
         assert summary.no_data == 2
         assert summary.conformity_pct is None
+
+
+class TestTimeWeightedCompliance:
+    """Tests for time-weighted CEP compliance."""
+
+    def test_single_long_non_conformant_outweighs_many_short_conformant_events(self):
+        """5 conformant events over 5 minutes vs 1 non-conformant event holding 55 minutes."""
+        start = _ts(10, 0)
+        end = _ts(11, 0)
+        readings = [
+            CepSample(_ts(10, 0), 15.0, _good()),
+            CepSample(_ts(10, 1), 15.5, _good()),
+            CepSample(_ts(10, 2), 14.5, _good()),
+            CepSample(_ts(10, 3), 15.2, _good()),
+            CepSample(_ts(10, 4), 14.8, _good()),
+            CepSample(_ts(10, 5), 25.0, _good()),
+        ]
+        lower = [CepSample(_ts(9, 50), 10.0, _good())]
+        upper = [CepSample(_ts(9, 50), 20.0, _good())]
+
+        spans, summary = calculate_time_weighted_compliance(
+            readings, lower, upper, start, end,
+        )
+        assert summary.conformant_seconds == pytest.approx(300.0)
+        assert summary.non_conformant_above_seconds == pytest.approx(3300.0)
+        assert summary.non_conformant_below_seconds == pytest.approx(0.0)
+        assert summary.evaluated_seconds == pytest.approx(3600.0)
+        assert summary.unevaluated_seconds == pytest.approx(0.0)
+        assert summary.conformity_pct == pytest.approx(300.0 / 3600.0 * 100.0)
+        assert summary.ooc_pct == pytest.approx(3300.0 / 3600.0 * 100.0)
+        assert len(spans) == 2
+        assert spans[0].start_time == _ts(10, 0) and spans[0].end_time == _ts(10, 5) and spans[0].is_conformant is True
+        assert spans[1].start_time == _ts(10, 5) and spans[1].end_time == _ts(11, 0) and spans[1].is_conformant is False
+
+    def test_outside_reading_seed_evaluates_full_window_with_no_in_window_events(self):
+        start = _ts(10, 0)
+        end = _ts(11, 0)
+        readings = [CepSample(_ts(9, 30), 15.0, _good())]
+        lower = [CepSample(_ts(9, 30), 10.0, _good())]
+        upper = [CepSample(_ts(9, 30), 20.0, _good())]
+
+        spans, summary = calculate_time_weighted_compliance(readings, lower, upper, start, end)
+        assert summary.conformant_seconds == pytest.approx(3600.0)
+        assert summary.evaluated_seconds == pytest.approx(3600.0)
+        assert summary.conformity_pct == pytest.approx(100.0)
+        assert len(spans) == 1
+        assert spans[0].start_time == start and spans[0].end_time == end
+
+    def test_limit_change_mid_interval_splits_span(self):
+        start = _ts(10, 0)
+        end = _ts(11, 0)
+        readings = [CepSample(_ts(10, 0), 18.0, _good())]
+        lower = [CepSample(_ts(9, 50), 10.0, _good())]
+        upper = [
+            CepSample(_ts(9, 50), 20.0, _good()),
+            CepSample(_ts(10, 15), 16.0, _good()),  # 18.0 becomes non-conformant for last 45m
+        ]
+
+        spans, summary = calculate_time_weighted_compliance(readings, lower, upper, start, end)
+        assert summary.conformant_seconds == pytest.approx(900.0)
+        assert summary.non_conformant_above_seconds == pytest.approx(2700.0)
+        assert summary.conformity_pct == pytest.approx(25.0)
+        assert len(spans) == 2
+
+    def test_operating_um_and_machine_stop_exclusions(self):
+        start = _ts(10, 0)
+        end = _ts(11, 0)
+        readings = [
+            CepSample(_ts(10, 0), 15.0, _good()),   # conformant until 10:15 (10:10-10:15 op False -> excluded; 10:15-10:30 conformant)
+            CepSample(_ts(10, 30), -999.0, _good()),  # machine stopped 10:30-10:40 -> breaks carry-forward
+            CepSample(_ts(10, 40), 25.0, _good()),  # 10:40-10:50 non-conformant; 10:50-11:00 UM BOB excluded
+        ]
+        lower = [CepSample(_ts(9, 50), 10.0, _good())]
+        upper = [CepSample(_ts(9, 50), 20.0, _good())]
+        op_trans = [(_ts(10, 0), True), (_ts(10, 10), False), (_ts(10, 15), True)]
+        um_trans = [(_ts(10, 0), True), (_ts(10, 50), False)]
+
+        spans, summary = calculate_time_weighted_compliance(
+            readings, lower, upper, start, end,
+            operating_transitions=op_trans,
+            um_transitions=um_trans,
+        )
+        # Conformant: 10:00-10:10 (600s) + 10:15-10:30 (900s) = 1500s
+        # Non-conformant: 10:40-10:50 (600s)
+        assert summary.conformant_seconds == pytest.approx(1500.0)
+        assert summary.non_conformant_above_seconds == pytest.approx(600.0)
+        assert summary.evaluated_seconds == pytest.approx(2100.0)
+        assert summary.unevaluated_seconds == pytest.approx(0.0)
+        assert len(spans) == 3
+
+    def test_coalesces_contiguous_same_status_spans(self):
+        start = _ts(10, 0)
+        end = _ts(11, 0)
+        readings = [
+            CepSample(_ts(10, 0), 15.0, _good()),
+            CepSample(_ts(10, 10), 16.0, _good()),
+            CepSample(_ts(10, 20), 17.0, _good()),
+            CepSample(_ts(10, 30), 25.0, _good()),
+            CepSample(_ts(10, 45), 14.0, _good()),
+        ]
+        lower = [CepSample(_ts(9, 50), 10.0, _good())]
+        upper = [CepSample(_ts(9, 50), 20.0, _good())]
+
+        spans, _ = calculate_time_weighted_compliance(readings, lower, upper, start, end)
+        assert len(spans) == 3
+        assert (spans[0].start_time, spans[0].end_time, spans[0].is_conformant) == (_ts(10, 0), _ts(10, 30), True)
+        assert (spans[1].start_time, spans[1].end_time, spans[1].is_conformant) == (_ts(10, 30), _ts(10, 45), False)
+        assert (spans[2].start_time, spans[2].end_time, spans[2].is_conformant) == (_ts(10, 45), _ts(11, 0), True)
+
 

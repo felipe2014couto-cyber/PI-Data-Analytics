@@ -8,9 +8,11 @@ from __future__ import annotations
 import bisect
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +115,29 @@ class OutOfLimitPeriod:
     start_time: datetime
     end_time: datetime
     status: CepStatus  # FORA_DO_LIMITE_INFERIOR or FORA_DO_LIMITE_SUPERIOR
+
+
+@dataclass(slots=True)
+class CepTimeSpan:
+    """Contiguous evaluated interval with its compliance classification."""
+    start_time: datetime
+    end_time: datetime
+    is_conformant: bool
+
+
+@dataclass
+class CepTimeWeightedSummary:
+    """Time-weighted conformity summary measured in elapsed seconds."""
+    conformant_seconds: float
+    non_conformant_below_seconds: float
+    non_conformant_above_seconds: float
+    no_data_seconds: float
+    evaluated_seconds: float
+    unevaluated_seconds: float
+    conformity_pct: Optional[float]
+    ooc_pct: Optional[float]
+    mean_error: Optional[float]
+    no_data_reasons_seconds: Dict[str, float]
 
 
 # ---------------------------------------------------------------------------
@@ -591,3 +616,492 @@ def summarize_specification_metrics(points: List[CepCalculatedPoint]) -> dict:
         "mean_error": error_sum / evaluated if evaluated and math.isfinite(error_sum) else None,
         "capability_segments": segments,
     }
+
+
+# ---------------------------------------------------------------------------
+# NumPy vectorized helpers
+# ---------------------------------------------------------------------------
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_EPOCH_NAIVE = datetime(1970, 1, 1)
+_ONE_US = timedelta(microseconds=1)
+_REASON_LABELS: Tuple[str, ...] = (
+    "",
+    "Good=False",
+    "Questionable=True",
+    "value is None",
+    "value is not numeric finite",
+    "value is -999",
+)
+
+
+def _ts_to_us(ts: datetime, epoch: datetime) -> int:
+    return (ts - epoch) // _ONE_US
+
+
+def _us_to_dt(us: int, epoch: datetime, out_tz) -> datetime:
+    dt = epoch + timedelta(microseconds=int(us))
+    if out_tz is not None and out_tz is not timezone.utc:
+        return dt.astimezone(out_tz)
+    return dt
+
+
+def _samples_to_arrays(
+    samples: List[CepSample],
+    epoch: datetime,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Convert sorted, validated CepSamples into contiguous NumPy arrays.
+
+    Returns (ts_us, eff_val, is_valid, machine_stopped, reason_code).
+    """
+    n = len(samples)
+    if n == 0:
+        empty_i64 = np.empty(0, dtype=np.int64)
+        empty_f64 = np.empty(0, dtype=np.float64)
+        empty_b = np.empty(0, dtype=np.bool_)
+        empty_i8 = np.empty(0, dtype=np.int8)
+        return empty_i64, empty_f64, empty_b, empty_b, empty_i8
+
+    ts_list: List[int] = [0] * n
+    eff_list: List[float] = [math.nan] * n
+    valid_list: List[bool] = [False] * n
+    stopped_list: List[bool] = [False] * n
+    reason_list: List[int] = [0] * n
+
+    isfinite = math.isfinite
+    one_us = _ONE_US
+    for idx, s in enumerate(samples):
+        ts_list[idx] = (s.timestamp - epoch) // one_us
+        q = s.quality
+        val = s.value
+        val_type = type(val)
+        is_num = (val_type is float or val_type is int)
+        if is_num and val == -999.0:
+            stopped_list[idx] = True
+
+        if q.good is False:
+            reason_list[idx] = 1
+        elif q.questionable is True:
+            reason_list[idx] = 2
+        elif val is None:
+            reason_list[idx] = 3
+        elif val_type is float:
+            if not isfinite(val):
+                reason_list[idx] = 4
+            elif val == -999.0:
+                reason_list[idx] = 5
+            else:
+                eff_list[idx] = val
+                valid_list[idx] = True
+        elif val_type is int:
+            fval = float(val)
+            if fval == -999.0:
+                reason_list[idx] = 5
+            else:
+                eff_list[idx] = fval
+                valid_list[idx] = True
+        else:
+            reason_list[idx] = 4
+
+    return (
+        np.array(ts_list, dtype=np.int64),
+        np.array(eff_list, dtype=np.float64),
+        np.array(valid_list, dtype=np.bool_),
+        np.array(stopped_list, dtype=np.bool_),
+        np.array(reason_list, dtype=np.int8),
+    )
+
+
+def _transitions_to_arrays(
+    transitions: Optional[List[Tuple[datetime, bool]]],
+    epoch: datetime,
+) -> Tuple[np.ndarray, np.ndarray]:
+    if not transitions:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_)
+    one_us = _ONE_US
+    ts_arr = np.array([(ts - epoch) // one_us for ts, _ in transitions], dtype=np.int64)
+    val_arr = np.array([bool(state) for _, state in transitions], dtype=np.bool_)
+    return ts_arr, val_arr
+
+
+def calculate_compliance_fast_summary(
+    reading_samples: List[CepSample],
+    lower_samples: List[CepSample],
+    upper_samples: List[CepSample],
+) -> Tuple[CepConformitySummary, dict, Dict[str, int]]:
+    """Vectorized NumPy compliance + specification metrics without per-point objects."""
+    _check_cross_series_tz(reading_samples, lower_samples, upper_samples, None)
+
+    reading_sorted = _validate_and_sort_samples(reading_samples, "leitura")
+    lower_sorted = _validate_and_sort_samples(lower_samples, "limite_inferior")
+    upper_sorted = _validate_and_sort_samples(upper_samples, "limite_superior")
+
+    n_r = len(reading_sorted)
+    if n_r == 0:
+        return (
+            CepConformitySummary(
+                total_classifiable=0,
+                conformant=0,
+                non_conformant_below=0,
+                non_conformant_above=0,
+                no_data=0,
+                total_imputed=0,
+                conformity_pct=None,
+            ),
+            {"ooc_pct": None, "mean_error": None, "capability_segments": []},
+            {},
+        )
+
+    epoch = _EPOCH_UTC if reading_sorted[0].timestamp.tzinfo is not None else _EPOCH_NAIVE
+    r_ts, r_eff, r_valid, _, r_reason = _samples_to_arrays(reading_sorted, epoch)
+    lo_ts, lo_eff, lo_valid_src, _, lo_reason_src = _samples_to_arrays(lower_sorted, epoch)
+    up_ts, up_eff, up_valid_src, _, up_reason_src = _samples_to_arrays(upper_sorted, epoch)
+
+    if lo_ts.size > 0:
+        lo_idx = np.searchsorted(lo_ts, r_ts, side="right") - 1
+        lo_present = lo_idx >= 0
+        lo_safe = np.maximum(lo_idx, 0)
+        lo_val = np.where(lo_present, lo_eff[lo_safe], math.nan)
+        lo_valid = lo_present & lo_valid_src[lo_safe]
+        lo_reason = np.where(lo_present, lo_reason_src[lo_safe], 0)
+    else:
+        lo_val = np.full(n_r, math.nan, dtype=np.float64)
+        lo_valid = np.zeros(n_r, dtype=np.bool_)
+        lo_reason = np.zeros(n_r, dtype=np.int8)
+
+    if up_ts.size > 0:
+        up_idx = np.searchsorted(up_ts, r_ts, side="right") - 1
+        up_present = up_idx >= 0
+        up_safe = np.maximum(up_idx, 0)
+        up_val = np.where(up_present, up_eff[up_safe], math.nan)
+        up_valid = up_present & up_valid_src[up_safe]
+        up_reason = np.where(up_present, up_reason_src[up_safe], 0)
+    else:
+        up_val = np.full(n_r, math.nan, dtype=np.float64)
+        up_valid = np.zeros(n_r, dtype=np.bool_)
+        up_reason = np.zeros(n_r, dtype=np.int8)
+
+    inverted = lo_valid & up_valid & (lo_val > up_val)
+    valid_all = r_valid & lo_valid & up_valid & (~inverted)
+    below_mask = valid_all & (r_eff < lo_val)
+    above_mask = valid_all & (r_eff > up_val)
+    conf_mask = valid_all & (~below_mask) & (~above_mask)
+    no_data_mask = ~valid_all
+
+    conformant = int(np.count_nonzero(conf_mask))
+    below = int(np.count_nonzero(below_mask))
+    above = int(np.count_nonzero(above_mask))
+    no_data = int(np.count_nonzero(no_data_mask))
+    total_classifiable = conformant + below + above
+    pct = (conformant / total_classifiable * 100.0) if total_classifiable else None
+
+    no_data_reason_counts: Dict[str, int] = {}
+    if no_data > 0:
+        nd_idx = np.flatnonzero(no_data_mask)
+        nd_r_valid = r_valid[nd_idx]
+        nd_r_reason = r_reason[nd_idx]
+        nd_lo_valid = lo_valid[nd_idx]
+        nd_lo_reason = lo_reason[nd_idx]
+        nd_up_valid = up_valid[nd_idx]
+        nd_up_reason = up_reason[nd_idx]
+        reasons_labels = _REASON_LABELS
+        for k in range(nd_idx.size):
+            if not nd_r_valid[k]:
+                rc = int(nd_r_reason[k])
+                reason = reasons_labels[rc] if rc else "reading unavailable"
+            elif not nd_lo_valid[k]:
+                lc = int(nd_lo_reason[k])
+                reason = reasons_labels[lc] if lc else "lower limit unavailable"
+            elif not nd_up_valid[k]:
+                uc = int(nd_up_reason[k])
+                reason = reasons_labels[uc] if uc else "upper limit unavailable"
+            else:
+                reason = "lower limit > upper limit"
+            no_data_reason_counts[reason] = no_data_reason_counts.get(reason, 0) + 1
+
+    # Specification metrics (exact match with summarize_specification_metrics)
+    if total_classifiable == 0:
+        spec_metrics = {"ooc_pct": None, "mean_error": None, "capability_segments": []}
+    else:
+        eval_idx = np.flatnonzero(valid_all)
+        ev_r = r_eff[eval_idx]
+        ev_lo = lo_val[eval_idx]
+        ev_up = up_val[eval_idx]
+        outside = below + above
+        error_sum = float(np.sum(ev_r - (ev_lo * 0.5 + ev_up * 0.5)))
+
+        # Track any point where limits are unavailable or changed across points
+        lim_unavail = (~lo_valid) | (~up_valid)
+        lim_change = np.zeros(n_r, dtype=np.bool_)
+        if n_r > 1:
+            lim_change[1:] = (
+                lim_unavail[1:]
+                | (lo_val[1:] != lo_val[:-1])
+                | (up_val[1:] != up_val[:-1])
+            )
+        lim_change_cumsum = np.cumsum(lim_change, dtype=np.int64)
+
+        segments = []
+        if eval_idx.size >= 30:
+            if eval_idx.size > 1:
+                seg_break = (
+                    (ev_lo[1:] != ev_lo[:-1])
+                    | (ev_up[1:] != ev_up[:-1])
+                    | (lim_change_cumsum[eval_idx[1:]] != lim_change_cumsum[eval_idx[:-1]])
+                )
+                break_pos = np.flatnonzero(seg_break) + 1
+                starts = np.concatenate((np.array([0], dtype=np.int64), break_pos))
+                ends = np.concatenate((break_pos, np.array([eval_idx.size], dtype=np.int64)))
+            else:
+                starts = np.array([0], dtype=np.int64)
+                ends = np.array([1], dtype=np.int64)
+
+            for s_pos, e_pos in zip(starts.tolist(), ends.tolist()):
+                count = e_pos - s_pos
+                if count < 30:
+                    continue
+                lower_seg = float(ev_lo[s_pos])
+                upper_seg = float(ev_up[s_pos])
+                if lower_seg >= upper_seg:
+                    continue
+                seg_vals = ev_r[s_pos:e_pos]
+                if float(np.ptp(seg_vals)) == 0.0:
+                    continue
+                mean_seg = float(np.mean(seg_vals))
+                diffs = seg_vals - mean_seg
+                m2 = float(np.dot(diffs, diffs))
+                if m2 <= 0.0:
+                    continue
+                sigma = math.sqrt(m2 / (count - 1))
+                cp = (upper_seg - lower_seg) / (6.0 * sigma)
+                cpk = min(upper_seg - mean_seg, mean_seg - lower_seg) / (3.0 * sigma)
+                if math.isfinite(cp) and math.isfinite(cpk):
+                    segments.append({
+                        "start": reading_sorted[int(eval_idx[s_pos])].timestamp,
+                        "end": reading_sorted[int(eval_idx[e_pos - 1])].timestamp,
+                        "lower": lower_seg,
+                        "upper": upper_seg,
+                        "samples": count,
+                        "cp": cp,
+                        "cpk": cpk,
+                    })
+
+        spec_metrics = {
+            "ooc_pct": 100 * outside / total_classifiable,
+            "mean_error": error_sum / total_classifiable if math.isfinite(error_sum) else None,
+            "capability_segments": segments,
+        }
+
+    return (
+        CepConformitySummary(
+            total_classifiable=total_classifiable,
+            conformant=conformant,
+            non_conformant_below=below,
+            non_conformant_above=above,
+            no_data=no_data,
+            total_imputed=0,
+            conformity_pct=pct,
+        ),
+        spec_metrics,
+        no_data_reason_counts,
+    )
+
+
+def calculate_time_weighted_compliance(
+    reading_samples: List[CepSample],
+    lower_samples: List[CepSample],
+    upper_samples: List[CepSample],
+    start_time: datetime,
+    end_time: datetime,
+    operating_transitions: Optional[List[Tuple[datetime, bool]]] = None,
+    um_transitions: Optional[List[Tuple[datetime, bool]]] = None,
+) -> Tuple[List[CepTimeSpan], CepTimeWeightedSummary]:
+    """Calculate time-weighted CEP compliance using step/LOCF holds over [start_time, end_time)."""
+    if end_time <= start_time:
+        return [], CepTimeWeightedSummary(
+            conformant_seconds=0.0,
+            non_conformant_below_seconds=0.0,
+            non_conformant_above_seconds=0.0,
+            no_data_seconds=0.0,
+            evaluated_seconds=0.0,
+            unevaluated_seconds=0.0,
+            conformity_pct=None,
+            ooc_pct=None,
+            mean_error=None,
+            no_data_reasons_seconds={},
+        )
+
+    _check_cross_series_tz(reading_samples, lower_samples, upper_samples, None)
+
+    reading_sorted = _validate_and_sort_samples(reading_samples, "leitura")
+    lower_sorted = _validate_and_sort_samples(lower_samples, "limite_inferior")
+    upper_sorted = _validate_and_sort_samples(upper_samples, "limite_superior")
+
+    out_tz = start_time.tzinfo
+    epoch = _EPOCH_UTC if out_tz is not None else _EPOCH_NAIVE
+    one_us = _ONE_US
+    start_us = (start_time - epoch) // one_us
+    end_us = (end_time - epoch) // one_us
+
+    r_ts, r_eff, r_valid_src, r_stopped_src, r_reason_src = _samples_to_arrays(reading_sorted, epoch)
+    lo_ts, lo_eff, lo_valid_src, _, lo_reason_src = _samples_to_arrays(lower_sorted, epoch)
+    up_ts, up_eff, up_valid_src, _, up_reason_src = _samples_to_arrays(upper_sorted, epoch)
+    op_ts, op_val_src = _transitions_to_arrays(operating_transitions, epoch)
+    um_ts, um_val_src = _transitions_to_arrays(um_transitions, epoch)
+
+    # Unified timeline over (start_us, end_us) plus boundary endpoints
+    chunks = [np.array([start_us, end_us], dtype=np.int64)]
+    for arr_ts in (r_ts, lo_ts, up_ts, op_ts, um_ts):
+        if arr_ts.size > 0:
+            left = int(np.searchsorted(arr_ts, start_us, side="right"))
+            right = int(np.searchsorted(arr_ts, end_us, side="left"))
+            if right > left:
+                chunks.append(arr_ts[left:right])
+
+    grid_ts = np.unique(np.concatenate(chunks))
+    grid_starts = grid_ts[:-1]
+    grid_ends = grid_ts[1:]
+    n_iv = grid_starts.size
+    dt = (grid_ends - grid_starts).astype(np.float64) * 1e-6
+
+    # As-of join on grid_starts for each stream
+    if op_ts.size > 0:
+        op_idx = np.searchsorted(op_ts, grid_starts, side="right") - 1
+        op_cur = np.where(op_idx >= 0, op_val_src[np.maximum(op_idx, 0)], False)
+    else:
+        op_default = operating_transitions is None
+        op_cur = np.full(n_iv, op_default, dtype=np.bool_)
+
+    if um_ts.size > 0:
+        um_idx = np.searchsorted(um_ts, grid_starts, side="right") - 1
+        um_cur = np.where(um_idx >= 0, um_val_src[np.maximum(um_idx, 0)], True)
+    else:
+        um_cur = np.ones(n_iv, dtype=np.bool_)
+
+    if r_ts.size > 0:
+        r_idx = np.searchsorted(r_ts, grid_starts, side="right") - 1
+        has_r = r_idx >= 0
+        r_safe = np.maximum(r_idx, 0)
+        r_val = np.where(has_r, r_eff[r_safe], math.nan)
+        r_valid = has_r & r_valid_src[r_safe]
+        r_stopped = has_r & r_stopped_src[r_safe]
+        r_reason = np.where(has_r, r_reason_src[r_safe], 0)
+    else:
+        has_r = np.zeros(n_iv, dtype=np.bool_)
+        r_val = np.full(n_iv, math.nan, dtype=np.float64)
+        r_valid = np.zeros(n_iv, dtype=np.bool_)
+        r_stopped = np.zeros(n_iv, dtype=np.bool_)
+        r_reason = np.zeros(n_iv, dtype=np.int8)
+
+    if lo_ts.size > 0:
+        lo_idx = np.searchsorted(lo_ts, grid_starts, side="right") - 1
+        lo_has = lo_idx >= 0
+        lo_safe = np.maximum(lo_idx, 0)
+        lo_val = np.where(lo_has, lo_eff[lo_safe], math.nan)
+        lo_valid = lo_has & lo_valid_src[lo_safe]
+        lo_reason = np.where(lo_has, lo_reason_src[lo_safe], 0)
+    else:
+        lo_val = np.full(n_iv, math.nan, dtype=np.float64)
+        lo_valid = np.zeros(n_iv, dtype=np.bool_)
+        lo_reason = np.zeros(n_iv, dtype=np.int8)
+
+    if up_ts.size > 0:
+        up_idx = np.searchsorted(up_ts, grid_starts, side="right") - 1
+        up_has = up_idx >= 0
+        up_safe = np.maximum(up_idx, 0)
+        up_val = np.where(up_has, up_eff[up_safe], math.nan)
+        up_valid = up_has & up_valid_src[up_safe]
+        up_reason = np.where(up_has, up_reason_src[up_safe], 0)
+    else:
+        up_val = np.full(n_iv, math.nan, dtype=np.float64)
+        up_valid = np.zeros(n_iv, dtype=np.bool_)
+        up_reason = np.zeros(n_iv, dtype=np.int8)
+
+    active = (dt > 0.0) & op_cur & um_cur & has_r & (~r_stopped)
+    inverted = lo_valid & up_valid & (lo_val > up_val)
+    valid_all = active & r_valid & lo_valid & up_valid & (~inverted)
+    below_mask = valid_all & (r_val < lo_val)
+    above_mask = valid_all & (r_val > up_val)
+    conf_mask = valid_all & (~below_mask) & (~above_mask)
+    no_data_mask = active & (~valid_all)
+
+    conformant_seconds = float(np.sum(dt[conf_mask])) if np.any(conf_mask) else 0.0
+    below_seconds = float(np.sum(dt[below_mask])) if np.any(below_mask) else 0.0
+    above_seconds = float(np.sum(dt[above_mask])) if np.any(above_mask) else 0.0
+    no_data_seconds = float(np.sum(dt[no_data_mask])) if np.any(no_data_mask) else 0.0
+
+    if np.any(valid_all):
+        mid = lo_val[valid_all] * 0.5 + up_val[valid_all] * 0.5
+        weighted_error_sum = float(np.sum(dt[valid_all] * (r_val[valid_all] - mid)))
+    else:
+        weighted_error_sum = 0.0
+
+    no_data_reasons_seconds: Dict[str, float] = {}
+    if np.any(no_data_mask):
+        nd_idx = np.flatnonzero(no_data_mask)
+        nd_dt = dt[nd_idx]
+        nd_r_valid = r_valid[nd_idx]
+        nd_r_reason = r_reason[nd_idx]
+        nd_lo_valid = lo_valid[nd_idx]
+        nd_lo_reason = lo_reason[nd_idx]
+        nd_up_valid = up_valid[nd_idx]
+        nd_up_reason = up_reason[nd_idx]
+        reasons_labels = _REASON_LABELS
+        for k in range(nd_idx.size):
+            if not nd_r_valid[k]:
+                rc = int(nd_r_reason[k])
+                reason = reasons_labels[rc] if rc else "reading unavailable"
+            elif not nd_lo_valid[k]:
+                lc = int(nd_lo_reason[k])
+                reason = reasons_labels[lc] if lc else "lower limit unavailable"
+            elif not nd_up_valid[k]:
+                uc = int(nd_up_reason[k])
+                reason = reasons_labels[uc] if uc else "upper limit unavailable"
+            else:
+                reason = "lower limit > upper limit"
+            no_data_reasons_seconds[reason] = no_data_reasons_seconds.get(reason, 0.0) + float(nd_dt[k])
+
+    # Coalesce contiguous evaluated intervals into CepTimeSpan objects
+    spans: List[CepTimeSpan] = []
+    if n_iv > 0 and np.any(valid_all):
+        # State: -1 = unevaluated/no_data, 0 = non-conformant, 1 = conformant
+        state = np.full(n_iv, -1, dtype=np.int8)
+        state[below_mask | above_mask] = 0
+        state[conf_mask] = 1
+        change_idx = np.flatnonzero(state[1:] != state[:-1]) + 1
+        run_starts = np.concatenate((np.array([0], dtype=np.int64), change_idx))
+        run_ends = np.concatenate((change_idx - 1, np.array([n_iv - 1], dtype=np.int64)))
+        run_states = state[run_starts]
+        keep = np.flatnonzero(run_states >= 0)
+        spans_append = spans.append
+        for k in keep.tolist():
+            st_code = int(run_states[k])
+            s_us = int(grid_starts[run_starts[k]])
+            e_us = int(grid_ends[run_ends[k]])
+            spans_append(CepTimeSpan(
+                start_time=_us_to_dt(s_us, epoch, out_tz),
+                end_time=_us_to_dt(e_us, epoch, out_tz),
+                is_conformant=(st_code == 1),
+            ))
+
+    non_conformant_seconds = below_seconds + above_seconds
+    evaluated_seconds = conformant_seconds + non_conformant_seconds
+    conformity_pct = (conformant_seconds / evaluated_seconds * 100.0) if evaluated_seconds > 0.0 else None
+    ooc_pct = (non_conformant_seconds / evaluated_seconds * 100.0) if evaluated_seconds > 0.0 else None
+    mean_error = (
+        weighted_error_sum / evaluated_seconds
+        if evaluated_seconds > 0.0 and math.isfinite(weighted_error_sum)
+        else None
+    )
+    return spans, CepTimeWeightedSummary(
+        conformant_seconds=conformant_seconds,
+        non_conformant_below_seconds=below_seconds,
+        non_conformant_above_seconds=above_seconds,
+        no_data_seconds=no_data_seconds,
+        evaluated_seconds=evaluated_seconds,
+        unevaluated_seconds=no_data_seconds,
+        conformity_pct=conformity_pct,
+        ooc_pct=ooc_pct,
+        mean_error=mean_error,
+        no_data_reasons_seconds=no_data_reasons_seconds,
+    )

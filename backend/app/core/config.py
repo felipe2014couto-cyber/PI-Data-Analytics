@@ -22,7 +22,16 @@ class Settings(BaseSettings):
     # Production connects to the dedicated TimescaleDB service. Tests and
     # local migration fixtures may override this explicitly with SQLite.
     database_url: str = Field(default="postgresql+psycopg://pi_app@localhost:6543/pi_analytics")
+    database_standby_url: str | None = Field(default=None)
     database_password: SecretStr | None = Field(default=None)
+    database_connect_timeout_seconds: int = Field(default=3, ge=1, le=30)
+    database_primary_retry_seconds: int = Field(default=15, ge=2, le=300)
+    database_pool_size: int = Field(default=10, ge=1, le=50)
+    database_max_overflow: int = Field(default=20, ge=0, le=100)
+    cep_panel_scheduler_enabled: bool = Field(default=True)
+    cep_daily_rollup_retention_days: int = Field(default=45, ge=7, le=3650)
+    cep_cleanup_loop_enabled: bool = Field(default=True)
+    cep_recover_interrupted_on_startup: bool = Field(default=True)
     frontend_origin: str = Field(default="http://localhost:9001")
     auth_jwt_secret: SecretStr | None = Field(default=None)
     app_secret_encryption_key: SecretStr | None = Field(default=None)

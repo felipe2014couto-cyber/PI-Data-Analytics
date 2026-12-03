@@ -59,6 +59,7 @@ export interface ChartSeries {
   stateValues: string[];
   stateQualitySeries: Array<[number, ChartQuality]>;
   isPlotSeries?: boolean;
+  showSymbol?: boolean;
 }
 
 export interface ChartBuildResult {

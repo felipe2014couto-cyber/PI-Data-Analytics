@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_db_session, require_superadmin
 from app.core.config import settings
+from app.database.session import get_database_mode
 from app.models.postgres import PiBackfillJob, PiIngestionState
 from app.models.user import User
 from app.schemas.pi import PiHealth
@@ -21,6 +22,7 @@ def health_check() -> dict:
     return {
         "status": "ok",
         "application": settings.app_name,
+        "database_mode": get_database_mode(),
     }
 
 

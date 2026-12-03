@@ -9,10 +9,10 @@ services:
       PI_APP_USER: ${PI_APP_USER:-pi_app}
       PI_APP_PASSWORD: ${PI_APP_PASSWORD:?PI_APP_PASSWORD must be set outside the repository}
     volumes:
-      - timescale_data:/var/lib/postgresql
+      - timescale_data:/home/postgres/pgdata
       - ./ops/timescaledb/init:/docker-entrypoint-initdb.d:ro
     ports:
-      - "127.0.0.1:${TIMESCALEDB_BIND_PORT:-6543}:5432"
+      - "${TIMESCALEDB_BIND_HOST:-127.0.0.1}:${TIMESCALEDB_BIND_PORT:-6543}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d $${POSTGRES_DB}"]
       interval: 10s

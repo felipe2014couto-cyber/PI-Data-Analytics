@@ -13,6 +13,7 @@ from app.core.error_codes import (
     VALIDATION_ERROR,
 )
 from app.core.exceptions import AppError
+from app.database.session import is_readonly_db_error
 from app.schemas.common import ErrorBody, ErrorResponse
 from app.services.admin_ops_service import record_system_error
 
@@ -77,6 +78,13 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        if is_readonly_db_error(exc):
+            return _error_response(
+                code="DATABASE_READ_ONLY_STANDBY",
+                message="Banco principal indisponivel. Sistema operando em modo somente leitura (standby).",
+                details=None,
+                status_code=503,
+            )
         logger.exception("Unhandled exception: %s", exc)
         record_system_error(
             source="api",

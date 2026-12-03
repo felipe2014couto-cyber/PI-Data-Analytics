@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import NotFoundError
 from app.core.secrets import sanitize_dict, sanitize_error_text
-from app.database.session import SessionLocal
+from app.database.session import SessionLocal, is_database_readonly, is_readonly_db_error
 from app.models.admin_ops import AuditLog, SystemErrorLog, UserSession
 from app.models.user import User
 
@@ -52,7 +52,7 @@ def register_user_session(
     expires_at: datetime,
     request: Request | None = None,
 ) -> UserSession | None:
-    if not _has_table(db, "user_sessions"):
+    if is_database_readonly() or not _has_table(db, "user_sessions"):
         return None
     now = _now_utc()
     user_agent = request.headers.get("user-agent", "").strip()[:256] if request else None
@@ -66,21 +66,33 @@ def register_user_session(
         last_seen_at=now,
         expires_at=_as_utc(expires_at),
     )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
+    try:
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row
+    except Exception as exc:
+        if is_readonly_db_error(exc):
+            db.rollback()
+            return None
+        raise
 
 
 def revoke_session_by_jti(db: Session, jti: str | None, actor_username: str | None = None) -> None:
-    if not jti or not _has_table(db, "user_sessions"):
+    if not jti or is_database_readonly() or not _has_table(db, "user_sessions"):
         return
     row = db.scalar(select(UserSession).where(UserSession.jti == jti))
     if row is None or row.revoked_at is not None:
         return
     row.revoked_at = _now_utc()
     row.revoked_by = actor_username or row.username
-    db.commit()
+    try:
+        db.commit()
+    except Exception as exc:
+        if is_readonly_db_error(exc):
+            db.rollback()
+            return
+        raise
 
 
 def revoke_session_by_id(db: Session, session_id: int, actor_username: str) -> UserSession:

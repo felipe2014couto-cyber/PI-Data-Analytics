@@ -117,6 +117,8 @@ class CepAnalysisSummary(BaseModel):
     evaluated_points: int = 0
     unevaluated_points: int = 0
     evaluation_coverage_pct: float | None = None
+    evaluated_seconds: float = 0.0
+    unevaluated_seconds: float = 0.0
     period_start: datetime
     period_end: datetime
 
@@ -167,6 +169,10 @@ class CepVariableResult(BaseModel):
     evaluated_points: int = 0
     unevaluated_points: int = 0
     evaluation_coverage_pct: float | None = None
+    conformant_seconds: float = 0.0
+    non_conformant_seconds: float = 0.0
+    evaluated_seconds: float = 0.0
+    unevaluated_seconds: float = 0.0
     no_data_reasons: dict[str, int] = Field(default_factory=dict)
     status: Literal["processed", "no_data", "error"]
 

@@ -458,6 +458,14 @@ async def test_cancellation_during_execution():
             await asyncio.sleep(1.0)  # Slow enough to be cancelled
             return await super().get_recorded_values(web_id, start_time, end_time, max_count)
 
+        async def get_recorded_values_boundary(
+            self, web_id, start_time, end_time, *, boundary_type, max_count=None,
+        ):
+            await asyncio.sleep(1.0)  # Slow enough to be cancelled
+            return await super().get_recorded_values_boundary(
+                web_id, start_time, end_time, boundary_type=boundary_type, max_count=max_count,
+            )
+
     provider = SlowProvider(
         recorded={
             "W10": [make_value("2026-01-01T00:05:00Z", 50.0)],
@@ -795,12 +803,15 @@ async def test_as_of_boundary_seed_and_evaluation_coverage():
     assert res.summary.evaluated_points == 2
     assert res.summary.unevaluated_points == 0
     assert res.summary.evaluation_coverage_pct == 100.0
-    assert res.summary.overall_pct == 50.0  # 1 conformant (50.0), 1 non-conformant (70.0 > 60.0)
+    assert res.summary.evaluated_seconds == pytest.approx(86100.0)
+    assert res.summary.overall_pct == pytest.approx(300.0 / 86100.0 * 100.0)
 
     var_res = res.variables[0]
     assert var_res.evaluated_points == 2
     assert var_res.unevaluated_points == 0
     assert var_res.evaluation_coverage_pct == 100.0
+    assert var_res.conformant_seconds == pytest.approx(300.0)
+    assert var_res.non_conformant_seconds == pytest.approx(85800.0)
 
     # Variable series points should have effective limits
     var_series = entry.variable_series[var.id]
@@ -920,6 +931,201 @@ async def test_panel_accumulates_all_metrics_and_retains_only_speed_series(db_se
     panel = await run("panel-equivalence", panel_snapshot=True)
     assert interactive.result.dashboard_metrics == panel.result.dashboard_metrics
     assert panel.result.dashboard_metrics["by_unit"] == [
-        {"label": "bobina", "conformant": 1, "evaluated": 2},
+        {"label": "bobina", "conformant": 86100.0, "evaluated": 172200.0},
     ]
     assert {series.variable_id for series in panel.variable_series.values()} == {2}
+
+
+def test_um_exclusions_also_exclude_points_from_cep_evaluation():
+    """Readings recorded while UM matches cep_um_exclusions (e.g. BOB, TIRA) are excluded from CEP."""
+    from dataclasses import replace
+
+    variable = replace(_make_variable(), um_tag_id=14, um_exclusions=("bob", "tira"))
+    service = CepAnalysisService(FakePiDataProvider())
+    recorded = {
+        "10": [
+            make_value(_ts(hour=1).isoformat(), 8.0),    # normal coil -> conformant
+            make_value(_ts(hour=2).isoformat(), 25.0),   # BOB -> excluded (out of bounds, must NOT count)
+            make_value(_ts(hour=3).isoformat(), 25.0),   # TIRA -> excluded (out of bounds, must NOT count)
+            make_value(_ts(hour=4).isoformat(), 9.0),    # normal coil -> conformant
+        ],
+        "11": [make_value(_ts().isoformat(), 5.0)],
+        "12": [make_value(_ts().isoformat(), 10.0)],
+        "14": [
+            make_value(_ts(hour=0).isoformat(), "600137D1000B"),
+            make_value(_ts(hour=2).isoformat(), "BOB L2 01/12/2026 21:52:50"),
+            make_value(_ts(hour=3).isoformat(), "TIRA INICIAL"),
+            make_value(_ts(hour=4).isoformat(), "665184H9000B"),
+        ],
+    }
+    result, _, _ = service._calculate_variable_compliance(
+        variable, recorded, {}, start_time=_ts(), end_time=_ts(day=2),
+    )
+    assert result.total_points == 2
+    assert result.evaluated_points == 2
+    assert result.conformant == 2
+    assert result.non_conformant == 0
+
+
+@pytest.mark.asyncio
+async def test_time_weighted_splits_shift_and_um_boundaries():
+    """Single reading span crossing a shift boundary (15:00 BRT) and a UM change splits by seconds."""
+    from dataclasses import replace
+
+    # 14:30 BRT = 17:30 UTC; 15:30 BRT = 18:30 UTC (TM ends 15:00 BRT = 18:00 UTC; TT starts 18:00 UTC)
+    start = datetime(2026, 1, 1, 17, 30, 0, tzinfo=UTC)
+    end = datetime(2026, 1, 1, 18, 30, 0, tzinfo=UTC)
+    var = replace(_make_variable(), um_tag_id=30)
+    tags = [_make_tag(10, "Proc"), _make_tag(11, "LI"), _make_tag(12, "LS"), _make_tag(30, "UM")]
+    data = _make_materialized([var], tags, start_time=start, end_time=end)
+    data.request.use_registered_tag_limits = True
+
+    service = CepAnalysisService(FakePiDataProvider(recorded={
+        "W10": [
+            make_value("2026-01-01T17:30:00Z", 50.0),   # conformant 17:30 -> 18:15 (30m TM + 15m TT)
+            make_value("2026-01-01T18:15:00Z", 80.0),   # non-conformant 18:15 -> 18:30 (15m TT)
+        ],
+        "W11": [make_value("2026-01-01T17:00:00Z", 40.0)],
+        "W12": [make_value("2026-01-01T17:00:00Z", 60.0)],
+        "W30": [
+            make_value("2026-01-01T17:30:00Z", "UM_A"),  # 17:30 -> 17:45 (15m conformant)
+            make_value("2026-01-01T17:45:00Z", "UM_B"),  # 17:45 -> 18:30 (30m conformant + 15m non-conformant)
+        ],
+    }))
+    store, registry = CepQueryStore(), QueryRegistry()
+    entry = await store.register("q-split", data.request)
+    entry.ready_event.set()
+    await service.run_analysis("q-split", data, store, registry)
+
+    completed = await store.get("q-split")
+    assert completed.query_status == "completed"
+    var_res = completed.result.variables[0]
+    assert var_res.conformant_seconds == pytest.approx(2700.0)
+    assert var_res.non_conformant_seconds == pytest.approx(900.0)
+    assert var_res.conformity_pct == pytest.approx(75.0)
+
+    metrics = completed.result.dashboard_metrics
+    by_shift = {row["label"]: row for row in metrics["by_shift"]}
+    assert by_shift["TM"] == {"label": "TM", "conformant": 1800.0, "evaluated": 1800.0}
+    assert by_shift["TT"] == {"label": "TT", "conformant": 900.0, "evaluated": 1800.0}
+    assert by_shift["TN"] == {"label": "TN", "conformant": 0.0, "evaluated": 0.0}
+
+    by_unit = {row["label"]: row for row in metrics["by_unit"]}
+    assert by_unit["UM_A"] == {"label": "UM_A", "conformant": 900.0, "evaluated": 900.0}
+    assert by_unit["UM_B"] == {"label": "UM_B", "conformant": 1800.0, "evaluated": 2700.0}
+
+
+@pytest.mark.asyncio
+async def test_variable_series_hides_limits_during_excluded_and_sem_dados_periods():
+    """Limits must be None on non-evaluated timestamps and break across compressed excluded intervals."""
+    from dataclasses import replace
+
+    start = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 1, 1, 16, 0, 0, tzinfo=UTC)
+    var = replace(
+        _make_variable(),
+        operating_tag_id=13,
+        operating_operator="gt",
+        operating_value="0",
+        um_tag_id=14,
+        um_exclusions=("bob", "tira"),
+    )
+    tags = [
+        _make_tag(10, "Proc", "W10"),
+        _make_tag(11, "LI", "W11"),
+        _make_tag(12, "LS", "W12"),
+        _make_tag(13, "Vel", "W13"),
+        _make_tag(14, "UM", "W14"),
+    ]
+    data = _make_materialized([var], tags, start_time=start, end_time=end)
+    data.request.use_registered_tag_limits = True
+
+    service = CepAnalysisService(FakePiDataProvider(recorded={
+        "W10": [
+            make_value("2026-01-01T10:15:00Z", 50.0),  # 10:15 evaluated
+            make_value("2026-01-01T11:30:00Z", 12.0),  # 11:30 excluded by UM=BOB -> keep value, hide limits
+            make_value("2026-01-01T12:30:00Z", 5.0),   # 12:30 excluded by VEL=0 -> keep value, hide limits
+            make_value("2026-01-01T13:30:00Z", 55.0),  # 13:30 SEM_DADOS (-999 limit) -> keep value, hide limits
+            make_value("2026-01-01T14:15:00Z", 52.0),  # 14:15 evaluated
+            # 14:30 -> 15:00 stopped with ZERO raw readings inside stopped gap -> must insert break sentinel at 14:30
+            make_value("2026-01-01T15:15:00Z", 53.0),  # 15:15 evaluated
+        ],
+        "W11": [
+            make_value("2026-01-01T09:00:00Z", 40.0),
+            make_value("2026-01-01T13:00:00Z", -999.0),
+            make_value("2026-01-01T14:00:00Z", 40.0),
+        ],
+        "W12": [make_value("2026-01-01T09:00:00Z", 60.0)],
+        "W13": [
+            make_value("2026-01-01T09:00:00Z", 10.0),
+            make_value("2026-01-01T12:00:00Z", 0.0),   # stopped
+            make_value("2026-01-01T13:00:00Z", 10.0),  # running again
+            make_value("2026-01-01T14:30:00Z", 0.0),   # stopped without raw reading inside
+            make_value("2026-01-01T15:00:00Z", 10.0),  # running again
+        ],
+        "W14": [
+            make_value("2026-01-01T09:00:00Z", "COIL_1"),
+            make_value("2026-01-01T11:00:00Z", "BOB L2 01/01/2026 11:00:00"),
+            make_value("2026-01-01T12:00:00Z", "COIL_2"),
+        ],
+    }))
+    store, registry = CepQueryStore(), QueryRegistry()
+    entry = await store.register("q-series-gaps", data.request)
+    entry.ready_event.set()
+    await service.run_analysis("q-series-gaps", data, store, registry)
+
+    completed = await store.get("q-series-gaps")
+    assert completed.query_status == "completed"
+    pts_by_ts = {pt.timestamp: pt for pt in completed.variable_series[var.id].points}
+
+    def dt(hour: int, minute: int) -> datetime:
+        return datetime(2026, 1, 1, hour, minute, 0, tzinfo=UTC)
+
+    assert (pts_by_ts[dt(10, 15)].value, pts_by_ts[dt(10, 15)].lower_limit, pts_by_ts[dt(10, 15)].upper_limit) == (50.0, 40.0, 60.0)
+    assert (pts_by_ts[dt(11, 30)].value, pts_by_ts[dt(11, 30)].lower_limit, pts_by_ts[dt(11, 30)].upper_limit) == (12.0, None, None)
+    assert (pts_by_ts[dt(12, 30)].value, pts_by_ts[dt(12, 30)].lower_limit, pts_by_ts[dt(12, 30)].upper_limit) == (5.0, None, None)
+    assert (pts_by_ts[dt(13, 30)].value, pts_by_ts[dt(13, 30)].lower_limit, pts_by_ts[dt(13, 30)].upper_limit) == (55.0, None, None)
+    assert (pts_by_ts[dt(14, 15)].value, pts_by_ts[dt(14, 15)].lower_limit, pts_by_ts[dt(14, 15)].upper_limit) == (52.0, 40.0, 60.0)
+    assert (pts_by_ts[dt(14, 30)].value, pts_by_ts[dt(14, 30)].lower_limit, pts_by_ts[dt(14, 30)].upper_limit) == (None, None, None)
+    assert (pts_by_ts[dt(15, 15)].value, pts_by_ts[dt(15, 15)].lower_limit, pts_by_ts[dt(15, 15)].upper_limit) == (53.0, 40.0, 60.0)
+
+
+@pytest.mark.parametrize("invalid_um,good", [
+    ("Bad", False),
+    ("I/O Timeout", False),
+    ("Configure", True),
+    ("Scan Off", True),
+    ("ScanOff", True),
+    ("Pt Created", True),
+])
+def test_invalid_pi_um_states_excluded_by_default_without_exclusions(invalid_um, good):
+    """Non-real PI system UM states must be excluded from CEP even when cep_um_exclusions is empty."""
+    from dataclasses import replace
+
+    variable = replace(_make_variable(), um_tag_id=14, um_exclusions=())
+    service = CepAnalysisService(FakePiDataProvider())
+    recorded = {
+        "10": [
+            make_value(_ts(hour=1).isoformat(), 8.0),    # real UM -> conformant
+            make_value(_ts(hour=2).isoformat(), 25.0),   # invalid PI UM -> excluded
+            make_value(_ts(hour=3).isoformat(), 9.0),    # real UM -> conformant
+        ],
+        "11": [make_value(_ts().isoformat(), 5.0)],
+        "12": [make_value(_ts().isoformat(), 10.0)],
+        "14": [
+            make_value(_ts(hour=0).isoformat(), "665251E2000B"),
+            make_value(_ts(hour=2).isoformat(), invalid_um, good=good),
+            make_value(_ts(hour=3).isoformat(), "665251E9000B"),
+        ],
+    }
+    result, _, _ = service._calculate_variable_compliance(
+        variable, recorded, {}, start_time=_ts(), end_time=_ts(day=2),
+    )
+    assert result.total_points == 2
+    assert result.conformant == 2
+    assert result.non_conformant == 0
+    assert result.conformity_pct == pytest.approx(100.0)
+
+
+
+

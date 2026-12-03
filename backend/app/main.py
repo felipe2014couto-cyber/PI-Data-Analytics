@@ -46,8 +46,13 @@ async def lifespan(_: FastAPI):
     await startup_pi_provider()
 
     # Start CEP cleanup task
-    await get_cep_query_store().recover_interrupted()
-    cleanup_task = asyncio.create_task(_cep_cleanup_loop())
+    if settings.cep_recover_interrupted_on_startup:
+        await get_cep_query_store().recover_interrupted()
+    cleanup_task = (
+        asyncio.create_task(_cep_cleanup_loop())
+        if settings.cep_cleanup_loop_enabled
+        else None
+    )
 
     # Start integrated workers (ingestion + backfill) via supervisor.
     # Workers are isolated: a crash in one does not affect the API or the other.
@@ -58,14 +63,17 @@ async def lifespan(_: FastAPI):
     except Exception:
         logger.exception("supervisor_start_failed (API continues without workers)")
 
-    from app.services.cep_panel_scheduler import run_cep_panel_scheduler
+    panel_task = None
+    if settings.cep_panel_scheduler_enabled:
+        from app.services.cep_panel_scheduler import run_cep_panel_scheduler
 
-    panel_task = asyncio.create_task(run_cep_panel_scheduler())
+        panel_task = asyncio.create_task(run_cep_panel_scheduler())
     try:
         yield
     finally:
-        panel_task.cancel()
-        await asyncio.gather(panel_task, return_exceptions=True)
+        if panel_task is not None:
+            panel_task.cancel()
+            await asyncio.gather(panel_task, return_exceptions=True)
         # Shutdown supervisor – signals stop, cancels, and awaits all workers.
         try:
             await supervisor.stop()
@@ -73,11 +81,12 @@ async def lifespan(_: FastAPI):
             logger.exception("supervisor_stop_failed")
 
         # Shutdown cleanup task
-        cleanup_task.cancel()
-        try:
-            await cleanup_task
-        except asyncio.CancelledError:
-            pass
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            try:
+                await cleanup_task
+            except asyncio.CancelledError:
+                pass
         await shutdown_pi_provider()
         logger.info("Shutting down %s", settings.app_name)
 

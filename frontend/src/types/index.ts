@@ -1058,6 +1058,8 @@ export interface CepAnalysisSummary {
   evaluated_points?: number;
   unevaluated_points?: number;
   evaluation_coverage_pct?: number | null;
+  evaluated_seconds?: number;
+  unevaluated_seconds?: number;
   period_start: string;
   period_end: string;
 }
@@ -1097,6 +1099,10 @@ export interface CepVariableResult {
   evaluated_points?: number;
   unevaluated_points?: number;
   evaluation_coverage_pct?: number | null;
+  conformant_seconds?: number;
+  non_conformant_seconds?: number;
+  evaluated_seconds?: number;
+  unevaluated_seconds?: number;
   no_data_reasons?: Record<string, number>;
   status: CepVariableStatus;
 }
