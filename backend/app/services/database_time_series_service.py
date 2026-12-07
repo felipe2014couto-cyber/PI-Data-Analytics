@@ -4,22 +4,29 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Optional
 
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import Result
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import TextClause
 
 from app.core.config import settings
 from app.core.exceptions import HistoricalDataNotLoadedError, QueryLimitExceededError, TimeRangeInvalidError, ValidationError
 from app.models.pi_tag import PiTag
+from app.models.section import Section
 from app.models.sip_source import SipSource
 from app.models.postgres import PiIngestionState, PiSample
 from app.models.section_analysis_tag import SectionAnalysisTag
 from app.models.variable_type import VariableFilterDataType
+from app.schemas.filters import FilterRuleRequest
 from app.repositories.pi_tag_repository import PiTagRepository
 from app.schemas.pi import (
     AnalysisFilterRequest,
@@ -33,6 +40,16 @@ from app.schemas.pi import (
 )
 from app.services.cache import LruCache
 from app.services.coverage_service import CoverageService
+from app.services.filter_rules_service import (
+    ReferenceIntervalResolver,
+    build_filter_rule_sql,
+    build_quality_sql,
+    filter_python_items,
+    quality_matches_cagg,
+    quality_flags_tuple,
+    resolve_rule_tag_id,
+    resolve_timezone,
+)
 from app.services.string_filter_parser import ExactMatch, RangeMatch, WildcardMatch, parse_string_filter
 from app.services.sip_oracle_service import SipOracleService
 
@@ -48,6 +65,55 @@ _PLOT_AGGREGATES: tuple[tuple[int, str, str], ...] = (
 _WEIGHTED_PLOT_AVERAGE_SQL = (
     "sum(avg_value * sample_count) / NULLIF(sum(sample_count), 0)"
 )
+
+
+def _execute_filtered_sql(db: Session, sql: TextClause, params: dict[str, Any]) -> Result:
+    db.execute(text("SET LOCAL statement_timeout = '60000'"))
+    try:
+        return db.execute(sql, params)
+    except OperationalError as exc:
+        msg = str(exc).lower()
+        if "statement timeout" in msg or "canceling statement" in msg:
+            raise QueryLimitExceededError(
+                "A consulta filtrada excedeu o tempo limite. Reduza o período ou simplifique os filtros."
+            ) from exc
+        raise
+
+
+@dataclass
+class _SharedReferenceIntervals:
+    """Reuse each reference rule and effective window within one request."""
+
+    db: Session
+    shared_references: set[tuple[int, int]]
+    values: dict[tuple[int, int, datetime, datetime], str] = field(default_factory=dict)
+
+    @classmethod
+    def for_tags(cls, db: Session, tags: list[PiTag], rules: list[FilterRuleRequest]) -> _SharedReferenceIntervals:
+        uses: Counter[tuple[int, int]] = Counter()
+        for idx, rule in enumerate(rules):
+            if rule.kind not in {"numeric", "text", "excludeValue"}:
+                continue
+            for tag in tags:
+                reference_id = resolve_rule_tag_id(rule, tag.section_id)
+                if reference_id is not None and reference_id != tag.id:
+                    uses[idx, reference_id] += 1
+        return cls(db, {reference for reference, count in uses.items() if count > 1})
+
+    def resolve(
+        self, start: datetime, end: datetime, rule_index: int, reference_id: int,
+        cte: str, name: str, params: dict[str, Any],
+    ) -> Optional[str]:
+        if (rule_index, reference_id) not in self.shared_references:
+            return None
+        key = (rule_index, reference_id, start.astimezone(timezone.utc), end.astimezone(timezone.utc))
+        if key not in self.values:
+            # Round-trip the PostgreSQL multirange without changing its bounds or precision.
+            sql = text(f"WITH {cte} SELECT CAST(mr AS text) FROM {name}")
+            self.values[key] = _execute_filtered_sql(
+                self.db, sql, {**params, "start": start, "end": end},
+            ).scalar_one()
+        return self.values[key]
 
 
 @dataclass(frozen=True)
@@ -162,12 +228,7 @@ def _dynamic_plot_plan(
 
 
 class DatabaseTimeSeriesService:
-    """Read-only historical resolver backed exclusively by TimescaleDB.
-
-    PI Web API acquisition belongs to ingestion/backfill workers. A missing
-    coverage interval is an explicit administrative-reload request, never a
-    reason to synchronously call PI from a user query.
-    """
+    """Resolve historical series from the events ingested into TimescaleDB."""
 
     def __init__(self, db: Session):
         self.db = db
@@ -276,10 +337,30 @@ class DatabaseTimeSeriesService:
             tags.append(tag)
 
         active_filters = [f for f in (request.analysis_filters or []) if self._is_filter_active(f)]
+        active_rules = list(request.filter_rules or [])
+        thickness_rules = []
+        if active_rules:
+            section_ids = {tag.section_id for tag in tags if tag.section_id is not None}
+            if request.section_id is not None:
+                section_ids.add(request.section_id)
+            thickness_ids = {
+                section.thickness_tag_id
+                for section in self.db.query(Section).filter(Section.id.in_(section_ids))
+                if section.thickness_tag_id is not None
+            }
+            thickness_rules = [
+                rule for rule in active_rules
+                if rule.kind == "numeric" and rule.tag_id in thickness_ids
+            ]
+        preserve_recorded_points = bool(thickness_rules) and not _kwargs.get("use_filtered_plot", False)
+        custom_quality = not quality_matches_cagg(request.quality_filter, request.ignore_bad_quality)
+        has_server_filters = bool(active_filters or active_rules or custom_quality)
+        mark_server_filtered = bool(active_filters or active_rules or request.quality_filter is not None)
+        tz_name, _ = resolve_timezone(request.timezone)
 
         postgres = self.db.bind is not None and self.db.bind.dialect.name == "postgresql"
         available_plot_aggregates = self._available_plot_aggregates() if postgres else ()
-        plot_aggregate = _plot_aggregate_for(request, postgres=postgres) if not active_filters else None
+        plot_aggregate = _plot_aggregate_for(request, postgres=postgres) if not has_server_filters else None
         if plot_aggregate and plot_aggregate[0] not in {entry[1] for entry in available_plot_aggregates}:
             desired_seconds = _interval_seconds(plot_aggregate[1]) or 1
             replacement = min(
@@ -288,7 +369,11 @@ class DatabaseTimeSeriesService:
                 default=None,
             )
             plot_aggregate = (replacement[1], replacement[2]) if replacement else None
-        dynamic_requested = postgres and request.target_points_per_tag is not None and not active_filters
+        dynamic_requested = postgres and request.target_points_per_tag is not None and not has_server_filters
+        server_filtered_visual = (
+            postgres and request.target_points_per_tag is not None
+            and has_server_filters and not preserve_recorded_points
+        )
 
         # Historical queries always read RECORDED samples. Visual CAGGs are
         # derived from this same source; request interval cannot select legacy
@@ -303,8 +388,8 @@ class DatabaseTimeSeriesService:
                 tags,
                 requested_mode,
                 interval_seconds,
-                allow_stale=plot_aggregate is not None,
-                check_coverage=plot_aggregate is None,
+                allow_stale=plot_aggregate is not None or server_filtered_visual,
+                check_coverage=plot_aggregate is None and not server_filtered_visual,
             )
 
         filter_sql = ""
@@ -324,6 +409,47 @@ class DatabaseTimeSeriesService:
         source_bucket_seconds_by_tag: dict[str, Optional[int]] = {}
         display_bucket_seconds_by_tag: dict[str, Optional[int]] = {}
         returned_points_by_tag: dict[str, int] = {}
+
+        if server_filtered_visual:
+            effective_target_points = min(
+                max(100, request.target_points_per_tag or settings.pi_query_visual_default_points_per_tag),
+                settings.pi_query_visual_max_points_per_tag,
+                max(1, settings.pi_query_visual_max_total_points // len(tags)),
+            )
+            cache_key = (
+                "timescaledb-filtered-v3",
+                tuple(sorted(request.tag_ids)),
+                request.start_time.astimezone(timezone.utc),
+                effective_end.astimezone(timezone.utc),
+                effective_target_points,
+                tz_name,
+                quality_flags_tuple(request.quality_filter, request.ignore_bad_quality),
+                tuple(sorted((f.variable_type_id, f.min, f.max, f.expression, f.value) for f in active_filters)),
+                tuple(
+                    (
+                        r.kind,
+                        r.tag_id,
+                        tuple(sorted((r.section_tag_map or {}).items())),
+                        r.operator,
+                        str(r.value),
+                        r.second_value,
+                        r.case_sensitive,
+                        r.value_type,
+                        tuple(r.days or ()),
+                        r.start_time,
+                        r.end_time,
+                        r.timezone,
+                    )
+                    for r in active_rules
+                ),
+            )
+            if not bool(_kwargs.get("refresh")):
+                cached = _timescaledb_query_cache.get(cache_key)
+                if cached is not None:
+                    result = cached
+                    if result.query_execution is not None:
+                        result.query_execution.cache_hit = True
+                    return result
 
         if dynamic_requested:
             effective_target_points = min(
@@ -399,8 +525,15 @@ class DatabaseTimeSeriesService:
             else:
                 plot_aggregate = None
 
+        filtered_bucket_seconds: Optional[int] = None
+        if server_filtered_visual and effective_target_points:
+            duration_secs = max(1.0, (effective_end - request.start_time).total_seconds())
+            filtered_bucket_seconds = max(1, int(math.ceil(duration_secs / effective_target_points)))
+
         effective_interval = (
-            "recorded" if raw_visual
+            (_format_interval(filtered_bucket_seconds) or "recorded")
+            if server_filtered_visual
+            else "recorded" if raw_visual
             else plot_aggregate[1] if plot_aggregate
             else "recorded"
         )
@@ -412,10 +545,75 @@ class DatabaseTimeSeriesService:
         total_returned_points = 0
         total_real_points = 0
         total_null_points = 0
+        enforce_visual_limit = bool(_kwargs.get("enforce_visual_limit", True))
+        shared_intervals = _kwargs.get("_shared_reference_intervals")
+        if shared_intervals is None and postgres and active_rules:
+            shared_intervals = _SharedReferenceIntervals.for_tags(self.db, tags, active_rules)
 
         for tag in tags:
             tag_plan = tag_plans.get(tag.id)
-            if is_string_tag(tag):
+            # The filter already treats this production attribute as a value
+            # held until its next event. Render the same interval when every
+            # rule depends only on that attribute's value.
+            hold_thickness = (
+                request.target_points_per_tag is not None
+                and enforce_visual_limit
+                and not active_filters
+                and bool(thickness_rules)
+                and all(
+                    rule.kind == "numeric" and rule.tag_id == tag.id and not rule.section_tag_map
+                    for rule in active_rules
+                )
+            )
+            if server_filtered_visual:
+                missing = CoverageService.get_missing_intervals(
+                    self.db, tag.id, request.start_time, effective_end,
+                    "RECORDED", None,
+                )
+                if missing:
+                    uncovered_intervals.extend(
+                        {
+                            "tag_id": tag.id,
+                            "start": m_start.astimezone(timezone.utc).isoformat(),
+                            "end": m_end.astimezone(timezone.utc).isoformat(),
+                            "reason": "uncovered_recorded_range",
+                        }
+                        for m_start, m_end in missing
+                    )
+                if hold_thickness:
+                    points = self._get_filtered_raw_points(
+                        tag, CoverageService.get_coverage(
+                            self.db, tag.id, request.start_time, effective_end, requested_mode, None,
+                        ),
+                        requested_mode, request, tz_name, filter_sql, filter_params, hold_state=True,
+                        shared_intervals=shared_intervals,
+                    )
+                    source_aggregate_by_tag[tag.pi_tag_name] = "pi_samples_timescale_filtered"
+                elif determine_series_data_type(tag) != "REAL":
+                    points = self._get_filtered_raw_points(
+                        tag, [(request.start_time, effective_end)], requested_mode, request,
+                        tz_name, filter_sql, filter_params,
+                        shared_intervals=shared_intervals,
+                    )
+                    source_aggregate_by_tag[tag.pi_tag_name] = "pi_samples_timescale_filtered"
+                else:
+                    points = self._get_filtered_plot_from_raw(
+                        tag,
+                        request.start_time,
+                        effective_end,
+                        filtered_bucket_seconds or 1,
+                        request,
+                        tz_name,
+                        filter_sql,
+                        filter_params,
+                        shared_intervals=shared_intervals,
+                    )
+                    source_aggregate_by_tag[tag.pi_tag_name] = "pi_samples_timescale_filtered"
+                    display_bucket_seconds_by_tag[tag.pi_tag_name] = filtered_bucket_seconds
+                if missing and points:
+                    points = self._insert_coverage_sentinels(points, missing)
+                returned_points_by_tag[tag.pi_tag_name] = len(points)
+            elif is_string_tag(tag) and not has_server_filters:
                 missing = CoverageService.get_missing_intervals(
                     self.db, tag.id, request.start_time, effective_end,
                     "RECORDED", None,
@@ -520,22 +718,88 @@ class DatabaseTimeSeriesService:
                         ],
                     })
                     continue
-                points = self._get_from_db(
-                    tag.id,
-                    covered,
-                    requested_mode,
-                    filter_sql=filter_sql,
-                    filter_params=filter_params,
-                )
+                if postgres and has_server_filters:
+                    points = self._get_filtered_raw_points(
+                        tag, covered, requested_mode, request, tz_name, filter_sql, filter_params,
+                        include_gaps=enforce_visual_limit,
+                        hold_state=hold_thickness,
+                        shared_intervals=shared_intervals,
+                        row_limit=(
+                            settings.pi_query_visual_max_total_points - total_returned_points + 1
+                            if enforce_visual_limit and preserve_recorded_points and request.target_points_per_tag is not None
+                            else None
+                        ),
+                    )
+                else:
+                    points = self._get_from_db(
+                        tag.id,
+                        covered,
+                        requested_mode,
+                        filter_sql=filter_sql,
+                        filter_params=filter_params,
+                    )
+                    source_points = points
+                    if request.quality_filter is not None:
+                        ex_bad, ex_quest, ex_sub = quality_flags_tuple(
+                            request.quality_filter, request.ignore_bad_quality
+                        )
+                        points = [
+                            p
+                            for p in points
+                            if (not ex_bad or p.good)
+                            and (not ex_quest or not p.questionable)
+                            and (not ex_sub or not p.substituted)
+                        ]
+                    if active_rules:
+                        points = filter_python_items(
+                            self.db,
+                            tag.id,
+                            tag.section_id,
+                            points,
+                            get_ts=lambda p: p.timestamp,
+                            get_val=lambda p: p.value,
+                            rules=active_rules,
+                            start=request.start_time,
+                            end=effective_end,
+                            default_tz=tz_name,
+                        )
+                    if request.target_points_per_tag is not None and (active_rules or request.quality_filter is not None):
+                        accepted_times = {point.timestamp for point in points}
+                        points = []
+                        previous_accepted = False
+                        for point in source_points:
+                            accepted = point.timestamp in accepted_times
+                            if accepted:
+                                points.append(point)
+                            elif previous_accepted:
+                                points.append(self._filter_gap_marker(point.timestamp))
+                            previous_accepted = accepted
                 returned_points_by_tag[tag.pi_tag_name] = len(points)
-            if not dynamic_requested and request.max_count and len(points) > request.max_count:
+            if (
+                not preserve_recorded_points and not dynamic_requested and not server_filtered_visual
+                and request.max_count and len(points) > request.max_count
+            ):
                 # Manual (non-dynamic) mode keeps its documented max_count
                 # contract; the dynamic path never reaches this truncation.
-                points = points[:request.max_count]
+                remaining = request.max_count
+                for index, point in enumerate(points):
+                    if point.is_render_sentinel:
+                        continue
+                    if remaining == 0:
+                        points = points[:index]
+                        break
+                    remaining -= 1
             total_returned_points += len(points)
             total_real_points += sum(point.value is not None for point in points)
             total_null_points += sum(point.value is None for point in points)
-            if total_returned_points > settings.pi_query_visual_max_total_points:
+            if enforce_visual_limit and total_returned_points > settings.pi_query_visual_max_total_points:
+                if postgres and preserve_recorded_points and request.target_points_per_tag is not None:
+                    # Keep exact events when they fit. On overflow, aggregate each
+                    # surviving run separately so no bucket spans a rejected interval.
+                    return await self.fetch_time_series(request, **{
+                        **_kwargs, "use_filtered_plot": True,
+                        "_shared_reference_intervals": shared_intervals,
+                    })
                 raise QueryLimitExceededError(
                     "Quantidade de pontos excede o limite visual da requisição.",
                     details={
@@ -564,7 +828,10 @@ class DatabaseTimeSeriesService:
         has_cagg = bool(plot_aggregate) or any(not p.use_raw for p in tag_plans.values())
         has_raw = raw_visual or any(p.use_raw for p in tag_plans.values())
         query_execution: dict[str, Any] = {
-            "strategy": "timescaledb_continuous_aggregate" if has_cagg else "timescaledb_direct",
+            "strategy": (
+                "timescaledb_recorded" if preserve_recorded_points
+                else "timescaledb_continuous_aggregate" if has_cagg else "timescaledb_direct"
+            ),
             "source": "timescaledb",
             "effective_source_mode": "RECORDED" if (has_cagg or has_raw) else requested_mode,
             "complete": not partial,
@@ -576,8 +843,19 @@ class DatabaseTimeSeriesService:
             "null_points": total_null_points,
             "source_segments": source_segments,
             "uncovered_intervals": uncovered_intervals,
-            "cache_hit": False if dynamic_requested else None,
+            "cache_hit": False if (dynamic_requested or server_filtered_visual) else None,
+            "server_filters_applied": True if mark_server_filtered else None,
         }
+        if server_filtered_visual:
+            query_execution.update({
+                "requested_target_points_per_tag": request.target_points_per_tag,
+                "effective_target_points_per_tag": effective_target_points,
+                "dynamic_bucket_seconds": filtered_bucket_seconds,
+                "sampled": any(not is_string_tag(t) for t in tags),
+                "source_aggregate_by_tag": source_aggregate_by_tag,
+                "display_bucket_seconds_by_tag": display_bucket_seconds_by_tag,
+                "returned_points_by_tag": returned_points_by_tag,
+            })
         if plot_aggregate:
             query_execution.update({
                 "plot_aggregate": plot_aggregate[0],
@@ -1302,6 +1580,262 @@ class DatabaseTimeSeriesService:
             plot_first_ts=row[6], plot_last_ts=row[7], plot_sample_count=int(row[8]),
             is_gapfilled=False,
         ) for row in rows]
+
+    @staticmethod
+    def _filtered_sample_ctes(
+        tag: PiTag,
+        request: TimeSeriesRequest,
+        tz_name: str,
+        filter_sql: str,
+        *,
+        numeric_only: bool = False,
+        hold_state: bool = False,
+        reference_intervals: Optional[ReferenceIntervalResolver] = None,
+        prune_reference_gaps: bool = True,
+    ) -> tuple[str, dict[str, Any]]:
+        continuity: list[str] = []
+        ctes, multiranges, predicates, params = build_filter_rule_sql(
+            tag.id, tag.section_id, request.filter_rules or [], tz_name,
+            continuity=continuity, reference_intervals=reference_intervals,
+        )
+        window_start = "CAST(:start AS timestamptz)"
+        if hold_state:
+            ctes.append(f"""
+                previous_sample AS (
+                    SELECT ts FROM pi_samples_timescale
+                    WHERE tag_id = :tag_id AND source_mode = :mode AND ts < {window_start}
+                    ORDER BY ts DESC LIMIT 1
+                )
+            """)
+            window_start = f"COALESCE((SELECT ts FROM previous_sample), {window_start})"
+        prune_reference_gaps = bool(multiranges) and prune_reference_gaps and not hold_state
+        range_filter = ""
+        boundary_samples = ""
+        if multiranges:
+            intersection = " * ".join(f"{name}.mr" for name in multiranges)
+            ctes.append(f"cf_combined AS (SELECT ({intersection}) AS mr FROM {' CROSS JOIN '.join(multiranges)})")
+            range_filter = "AND s.ts <@ (SELECT mr FROM cf_combined)"
+            continuity.append("tstzrange(s.previous_ts, s.ts, '[]') <@ (SELECT mr FROM cf_combined)")
+            if not prune_reference_gaps:
+                predicates.append(range_filter)
+
+        quality_sql = build_quality_sql("s", request.quality_filter, request.ignore_bad_quality)
+        value_sql = (
+            "AND s.value_type IN ('double', 'float', 'int') AND s.value_double IS NOT NULL"
+            if numeric_only else ""
+        )
+        if prune_reference_gaps:
+            # A rejected run contributes at most its first event. Keep all
+            # events inside the ranges for quality and other per-sample rules.
+            # An empty gap remains empty so lag() can produce the midpoint.
+            ctes.append("""
+                reference_gaps AS (
+                    SELECT upper(bounds) AS gap_start,
+                           lead(lower(bounds), 1, CAST(:end AS timestamptz))
+                               OVER (ORDER BY lower(bounds)) AS gap_end
+                    FROM cf_combined CROSS JOIN LATERAL unnest(mr) AS iv(bounds)
+                )
+            """)
+            boundary_samples = f"""
+                UNION ALL
+                SELECT rejected.ts, NULL, NULL, NULL, NULL, FALSE, FALSE, FALSE, FALSE
+                FROM reference_gaps g
+                CROSS JOIN LATERAL (
+                    SELECT s.ts
+                    FROM pi_samples_timescale AS s
+                    WHERE s.tag_id = :tag_id AND s.source_mode = :mode
+                      AND s.ts >= g.gap_start AND s.ts < g.gap_end
+                      AND s.ts >= CAST(:start AS timestamptz) AND s.ts < CAST(:end AS timestamptz)
+                      {value_sql}
+                    ORDER BY s.ts
+                    LIMIT 1
+                ) AS rejected
+                WHERE g.gap_start < g.gap_end
+            """
+        continuity_sql = " AND ".join(continuity) or "TRUE"
+        rule_sql = " ".join(predicates)
+        hold_until_sql = "lead(ts, 1, CAST(:end AS timestamptz)) OVER chronological AS valid_until," if hold_state else ""
+        valid_until_field = "valid_until," if hold_state else ""
+        ctes.extend([
+            f"""
+            evaluated AS (
+                SELECT s.ts, s.value_double, s.value_boolean, s.value_text, s.value_type,
+                       s.good, s.questionable, s.substituted,
+                       COALESCE(TRUE {quality_sql} {filter_sql} {rule_sql}, FALSE) AS accepted
+                FROM pi_samples_timescale AS s
+                WHERE s.tag_id = :tag_id
+                  AND s.source_mode = :mode
+                  AND s.ts >= {window_start}
+                  AND s.ts < CAST(:end AS timestamptz)
+                  {value_sql}
+                  {range_filter if prune_reference_gaps else ""}
+                {boundary_samples}
+            )
+            """,
+            f"""
+            ordered AS (
+                SELECT *, {hold_until_sql}
+                       lag(ts) OVER chronological AS previous_ts,
+                       lag(accepted) OVER chronological AS previous_accepted
+                FROM evaluated
+                WINDOW chronological AS (ORDER BY ts)
+            )
+            """,
+            f"""
+            transitions AS (
+                SELECT ts, value_double, value_boolean, value_text, value_type,
+                       good, questionable, substituted, accepted, {valid_until_field}
+                       CASE
+                           WHEN previous_accepted AND NOT accepted THEN ts
+                           WHEN previous_accepted AND accepted AND NOT ({continuity_sql})
+                               THEN previous_ts + (ts - previous_ts) / 2
+                       END AS gap_ts
+                FROM ordered AS s
+            )
+            """,
+        ])
+        return ", ".join(ctes), params
+
+    @staticmethod
+    def _filter_gap_marker(timestamp: datetime) -> TimeSeriesPoint:
+        return TimeSeriesPoint(timestamp=timestamp, value=None, good=False, is_render_sentinel=True)
+
+    def _get_filtered_plot_from_raw(
+        self,
+        tag: PiTag,
+        start: datetime,
+        end: datetime,
+        bucket_seconds: int,
+        request: TimeSeriesRequest,
+        tz_name: str,
+        filter_sql: str,
+        filter_params: dict[str, Any],
+        *,
+        shared_intervals: Optional[_SharedReferenceIntervals] = None,
+    ) -> list[TimeSeriesPoint]:
+        """Single-pass filtered Plot bucket query using tstzmultirange + first/last extrema."""
+        interval = f"{max(1, bucket_seconds)} seconds"
+        ctes, rule_params = self._filtered_sample_ctes(
+            tag, request, tz_name, filter_sql, numeric_only=True,
+            reference_intervals=partial(shared_intervals.resolve, start, end) if shared_intervals else None,
+        )
+        params = {"tag_id": tag.id, "mode": "RECORDED", "start": start, "end": end, **filter_params, **rule_params}
+        sql = text(
+            f"""
+            WITH {ctes},
+            segmented AS (
+                SELECT *, count(gap_ts) OVER (ORDER BY ts) AS segment
+                FROM transitions
+            ),
+            buckets AS (
+                SELECT
+                    time_bucket(INTERVAL '{interval}', ts, origin := CAST(:start AS timestamptz)) AS bucket,
+                    min(value_double) AS min_value, max(value_double) AS max_value,
+                    first(value_double, ts) AS first_value, last(value_double, ts) AS last_value,
+                    avg(value_double) AS avg_value, min(ts) AS first_ts, max(ts) AS last_ts,
+                    count(*)::bigint AS sample_count,
+                    first(ts, value_double) AS min_ts, last(ts, value_double) AS max_ts
+                FROM segmented
+                WHERE accepted
+                GROUP BY 1, segment
+            )
+            SELECT *, FALSE AS gap FROM buckets
+            UNION ALL
+            SELECT gap_ts, NULL, NULL, NULL, NULL, NULL, gap_ts, NULL, NULL, NULL, NULL, TRUE
+            FROM transitions WHERE gap_ts IS NOT NULL
+            ORDER BY first_ts
+            """
+        )
+        rows = _execute_filtered_sql(self.db, sql, params).fetchall()
+        return [
+            self._filter_gap_marker(row[0]) if row[11] else TimeSeriesPoint(
+                timestamp=row[0],
+                value=float(row[5]),
+                plot_min=float(row[1]),
+                plot_max=float(row[2]),
+                plot_first=float(row[3]),
+                plot_last=float(row[4]),
+                plot_avg=float(row[5]),
+                plot_first_ts=row[6],
+                plot_last_ts=row[7],
+                plot_sample_count=int(row[8]),
+                is_gapfilled=False,
+                plot_min_ts=row[9],
+                plot_max_ts=row[10],
+            )
+            for row in rows
+        ]
+
+    def _get_filtered_raw_points(
+        self,
+        tag: PiTag,
+        intervals: list[tuple[datetime, datetime]],
+        mode: str,
+        request: TimeSeriesRequest,
+        tz_name: str,
+        filter_sql: str,
+        filter_params: dict[str, Any],
+        *,
+        include_gaps: bool = True,
+        row_limit: Optional[int] = None,
+        hold_state: bool = False,
+        shared_intervals: Optional[_SharedReferenceIntervals] = None,
+    ) -> list[TimeSeriesPoint]:
+        if not intervals:
+            return []
+        points: list[TimeSeriesPoint] = []
+        sample_source = "transitions" if include_gaps else "ordered" if hold_state else "evaluated"
+        valid_until_sql = "valid_until" if hold_state else "NULL"
+        intersects_window_sql = "AND valid_until > CAST(:start AS timestamptz)" if hold_state else ""
+        gap_rows = """
+            UNION ALL
+            SELECT gap_ts, NULL, NULL, NULL, NULL, FALSE, FALSE, FALSE, TRUE, NULL
+            FROM transitions WHERE gap_ts IS NOT NULL
+        """ if include_gaps else ""
+        for iv_start, iv_end in intervals:
+            remaining = None if row_limit is None else row_limit - len(points)
+            if remaining == 0:
+                break
+            ctes, rule_params = self._filtered_sample_ctes(
+                tag, request, tz_name, filter_sql, hold_state=hold_state,
+                reference_intervals=partial(shared_intervals.resolve, iv_start, iv_end) if shared_intervals else None,
+            )
+            sql = text(f"""
+                WITH {ctes}
+                SELECT ts, value_double, value_boolean, value_text, value_type,
+                       good, questionable, substituted, FALSE AS gap, {valid_until_sql}
+                FROM {sample_source}
+                WHERE accepted {intersects_window_sql}
+                {gap_rows}
+                ORDER BY ts
+                LIMIT :remaining_rows
+            """)
+            params = {
+                "remaining_rows": remaining,
+                "tag_id": tag.id,
+                "mode": mode,
+                "start": iv_start,
+                "end": iv_end,
+                **filter_params,
+                **rule_params,
+            }
+            rows = _execute_filtered_sql(self.db, sql, params).fetchall()
+            for row in rows:
+                if row[8]:
+                    points.append(self._filter_gap_marker(row[0]))
+                    continue
+                points.append(
+                    TimeSeriesPoint(
+                        timestamp=max(row[0], iv_start) if hold_state else row[0],
+                        is_boundary_seed=hold_state and row[0] < iv_start,
+                        valid_until=row[9],
+                        value=self._value(row[1], row[2], row[3], row[4]),
+                        good=bool(row[5]),
+                        questionable=bool(row[6]),
+                        substituted=bool(row[7]),
+                    )
+                )
+        return points
 
     @staticmethod
     def _value(value_double: Any, value_boolean: Any, value_text: Any, value_type: str) -> Any:

@@ -153,6 +153,10 @@ async def get_time_series(
     query_id: Optional[str] = Query(None, description="ID da consulta para cancelamento."),
     section_id: Optional[int] = Query(None, description="ID da seção para filtros dinâmicos."),
     analysis_filters: Optional[str] = Query(None, description="Filtros dinâmicos de análise em formato JSON."),
+    filter_rules: Optional[str] = Query(None, description="Regras de filtro avançadas (JSON)."),
+    quality_filter: Optional[str] = Query(None, description="Filtro de qualidade (JSON)."),
+    timezone: str = Query("America/Sao_Paulo"),
+    ignore_bad_quality: bool = Query(True),
     db_service: DatabaseTimeSeriesService = Depends(get_db_time_series_service),
     registry: QueryRegistry = Depends(get_query_registry_dep),
 ) -> TimeSeries:
@@ -170,6 +174,10 @@ async def get_time_series(
         relative_period=relative_period,
         section_id=section_id,
         analysis_filters=analysis_filters,
+        filter_rules=filter_rules,
+        quality_filter=quality_filter,
+        timezone=timezone,
+        ignore_bad_quality=ignore_bad_quality,
     )
 
     result = await db_service.fetch_time_series(ts_request, refresh=refresh)
@@ -216,6 +224,10 @@ async def compare_time_series(
                     max_count=payload.max_count,
                     resolution_mode=payload.resolution_mode,
                     target_points_per_tag=payload.target_points_per_tag,
+                    filter_rules=payload.filter_rules,
+                    quality_filter=payload.quality_filter,
+                    timezone=payload.timezone,
+                    ignore_bad_quality=payload.ignore_bad_quality,
                 )
                 result = await db_service.fetch_time_series(
                     request,

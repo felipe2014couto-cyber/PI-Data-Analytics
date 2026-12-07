@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.filters import FilterRuleRequest, QualityFilterRequest
+
 
 # ---------------------------------------------------------------------- health
 
@@ -94,6 +96,7 @@ class TimeSeriesPoint(BaseModel):
     is_gapfilled: bool = False
     is_render_sentinel: bool = False
     is_boundary_seed: bool = False
+    valid_until: Optional[datetime] = None
     has_previous_value: Optional[bool] = None
     good: bool = True
     questionable: bool = False
@@ -221,6 +224,7 @@ class QueryExecutionMetadata(BaseModel):
     source_bucket_seconds_by_tag: Optional[Dict[str, Optional[int]]] = None
     display_bucket_seconds_by_tag: Optional[Dict[str, Optional[int]]] = None
     returned_points_by_tag: Optional[Dict[str, int]] = None
+    server_filters_applied: Optional[bool] = None
 
 
 class AnalysisFilterRequest(BaseModel):
@@ -243,10 +247,14 @@ class TimeSeriesRequest(BaseModel):
     relative_period: bool = False
     section_id: Optional[int] = None
     analysis_filters: Optional[List[AnalysisFilterRequest]] = None
+    quality_filter: Optional[QualityFilterRequest] = None
+    filter_rules: Optional[List[FilterRuleRequest]] = None
+    timezone: str = Field(default="America/Sao_Paulo", max_length=64)
+    ignore_bad_quality: bool = True
 
-    @field_validator("analysis_filters", mode="before")
+    @field_validator("analysis_filters", "filter_rules", "quality_filter", mode="before")
     @classmethod
-    def _parse_analysis_filters(cls, value: Any) -> Any:
+    def _parse_json_param(cls, value: Any) -> Any:
         if isinstance(value, str):
             if not value.strip():
                 return None
@@ -316,6 +324,10 @@ class TimeSeriesComparisonRequest(BaseModel):
     resolution_mode: str = Field(default="automatic", pattern="^(automatic|manual)$")
     target_points_per_tag: Optional[int] = Field(default=1200, ge=100, le=5000)
     query_id: Optional[str] = None
+    quality_filter: Optional[QualityFilterRequest] = None
+    filter_rules: Optional[List[FilterRuleRequest]] = None
+    timezone: str = Field(default="America/Sao_Paulo", max_length=64)
+    ignore_bad_quality: bool = True
 
     @field_validator("contexts")
     @classmethod
