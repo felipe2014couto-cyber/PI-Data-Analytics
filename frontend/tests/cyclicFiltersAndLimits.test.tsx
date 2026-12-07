@@ -12,9 +12,10 @@ import {
   sectionFixture,
   variableTypeFixture,
 } from "./mocks/api";
-import type { PiTag, PiTagNormLimitsResponse, TimeSeries, VariableType, Equipment } from "../src/types";
+import type { DataFilterRule, DynamicAnalysisFilter, PiTag, PiTagNormLimitsResponse, TimeSeries, VariableType, Equipment } from "../src/types";
 import { buildTimeSeriesChartOption } from "../src/components/TimeSeriesChart";
 import { buildChartDataGroups } from "../src/utils/chartData";
+import { buildVisualConfigurationDocument } from "../src/utils/visualConfiguration";
 
 vi.mock("../src/api", () => mockApiModule());
 vi.mock("../src/components/EChartsWrapper");
@@ -184,6 +185,7 @@ describe("Base Cíclica - Filtros e Limites Vinculados às Tags", () => {
     apiMock.listSections.mockResolvedValue(paginated([{ ...sectionFixture, steel_type_tag_id: 4 }]));
     apiMock.listVariableTypes.mockResolvedValue(paginated([vtMm, vtAmp, vtTemp]));
     apiMock.listPiTags.mockResolvedValue(paginated([tagEsp, tagEsc, tagTemp, tagSteel]));
+    apiMock.visualConfigList.mockResolvedValue([]);
     apiMock.piHealth.mockResolvedValue(connectedHealthFixture);
     apiMock.timeSeriesQuery.mockResolvedValue(timeSeriesMultiAxis);
     apiMock.getNormLimits.mockImplementation(async (tagId: number) => {
@@ -191,6 +193,148 @@ describe("Base Cíclica - Filtros e Limites Vinculados às Tags", () => {
       if (tagId === 2) return normLimitEscResponse;
       throw new Error(`Tag ${tagId} has no limits`);
     });
+  });
+
+  const savedSteelRule = {
+    id: "named-filter:steelModel", kind: "text", enabled: true, tagId: 4,
+    operator: "equal", value: "P304A", caseSensitive: false,
+  } as const;
+
+  function configureSavedFilters(
+    rules: DataFilterRule[],
+    dynamicFilters?: Record<number, DynamicAnalysisFilter>,
+  ) {
+    const document = buildVisualConfigurationDocument({
+      filters: {
+        analysisModel: "cyclic", equipmentId: eq1.id, sectionId: sectionFixture.id, variableTypeId: null,
+        timePeriod: { kind: "preset", preset: "PT1H" }, timezone: "America/Sao_Paulo",
+        mode: "recorded", interval: "10s", resolutionMode: "automatic",
+        ignoreBadQuality: true, visualization: "line", timeAnalysisRule: "DEFAULT", filtersEnabled: true,
+        filterConfiguration: {
+          quality: { excludeBad: true, excludeQuestionable: false, excludeSubstituted: false },
+          rules,
+        },
+      },
+      dynamicFilters,
+      selectedTagIds: [tagEsp.id],
+      seriesAssignments: [],
+      metricConfiguration: { kind: "none" },
+      comparison: {
+        type: "disabled", contextBEquipmentId: null, contextBCategoryId: null, contextBTagIds: [],
+        contextBStart: "", contextBEnd: "",
+      },
+      visualRules: { enabled: false, bySeries: {}, selectedSeriesInstanceId: null },
+    });
+    const saved = {
+      id: "saved-filters", name: "Filtros Forno", description: null, current_version: 3, document,
+      created_at: "2026-01-01", updated_at: "2026-01-01",
+    };
+    apiMock.visualConfigList.mockResolvedValue([saved]);
+    apiMock.visualConfigGet.mockResolvedValue(saved);
+    apiMock.visualConfigHistory.mockResolvedValue([]);
+    return saved;
+  }
+
+  async function openSavedFilters() {
+    await screen.findByRole("option", { name: "Filtros Forno (v3)" });
+    fireEvent.change(screen.getByTestId("visual-config-select"), { target: { value: "saved-filters" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ações da configuração" }));
+    fireEvent.click(screen.getByText("Abrir"));
+    await screen.findByText("Aberta: Filtros Forno, versão 3");
+  }
+
+  it("sincroniza o aço salvo com o painel já montado e mantém a regra ao aplicar", async () => {
+    configureSavedFilters([savedSteelRule]);
+    renderAt("/analises/visualizacao");
+    fireEvent.click(await screen.findByTestId("advanced-filters-toggle"));
+    const steel = screen.getByTestId("named-filter-steelModel");
+    expect(steel).toHaveValue("");
+
+    await openSavedFilters();
+    expect(screen.getByTestId("named-filter-steelModel")).toBe(steel);
+    expect(steel).toHaveValue("P304A");
+    fireEvent.click(screen.getByTestId("named-filters-apply"));
+    expect(steel).toHaveValue("P304A");
+    fireEvent.click(screen.getByTestId("filters-submit"));
+    await waitFor(() => expect(apiMock.timeSeriesQuery).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filter_rules: [expect.objectContaining({ kind: "text", tag_id: 4, value: "P304A" })],
+      }),
+      expect.anything(),
+    ));
+  });
+
+  it.each([
+    { version: "documento com estado dinâmico", hasDynamicFilters: true },
+    { version: "documento antigo com regras de seção", hasDynamicFilters: false },
+  ])("preserva filtros extras ao abrir outro contexto ($version) e limpa na troca manual", async ({ hasDynamicFilters }) => {
+    const otherEquipment = { ...eq1, id: 2, code: "RB4" };
+    const otherSection = { ...sectionFixture, id: 2, equipment_id: 2, code: "ENTRADA" };
+    apiMock.listEquipments.mockResolvedValue(paginated([eq1, otherEquipment]));
+    apiMock.listSections.mockResolvedValue(paginated([otherSection, {
+      ...sectionFixture,
+      steel_type_tag_id: tagSteel.id,
+      analysis_tags: [{
+        id: 30, variable_type_id: 30, variable_type_code: "TEMP", variable_type_name: "Temperatura",
+        filter_data_type: "REAL", filter_type: "MIN_MAX", pi_tag_id: tagTemp.id, pi_tag_name: tagTemp.pi_tag_name,
+      }],
+    }]));
+    const extraRule = {
+      id: "section-filter:30", kind: "numeric", enabled: true, tagId: tagTemp.id,
+      sectionTagMap: { [sectionFixture.id]: tagTemp.id },
+      operator: "greaterThanOrEqual", value: 90, secondValue: null,
+    } as const;
+    const dynamicFilters = { 30: { variable_type_id: 30, min: 90 } };
+    const saved = configureSavedFilters([savedSteelRule, extraRule], hasDynamicFilters ? dynamicFilters : undefined);
+    apiMock.visualConfigUpdate.mockResolvedValue({ ...saved, current_version: 4 });
+    renderAt("/analises/visualizacao");
+    await screen.findByRole("option", { name: /RB4/ });
+    fireEvent.change(screen.getByTestId("equipment-select"), { target: { value: String(otherEquipment.id) } });
+    fireEvent.change(screen.getByTestId("section-select"), { target: { value: String(otherSection.id) } });
+    await openSavedFilters();
+    expect(screen.getByTestId("equipment-select")).toHaveValue(String(eq1.id));
+    expect(screen.getByTestId("section-select")).toHaveValue(String(sectionFixture.id));
+
+    fireEvent.click(screen.getByTestId("advanced-filters-toggle"));
+    expect(screen.getByTestId("dynamic-filter-min-30")).toHaveValue(90);
+    fireEvent.click(screen.getByTestId("named-filters-apply"));
+    fireEvent.click(screen.getByTestId("filters-submit"));
+    await waitFor(() => expect(apiMock.timeSeriesQuery).toHaveBeenCalledWith(
+      expect.objectContaining({
+        section_id: sectionFixture.id,
+        analysis_filters: hasDynamicFilters ? [dynamicFilters[30]] : undefined,
+        filter_rules: [
+          expect.objectContaining({ kind: "text", tag_id: 4, value: "P304A" }),
+          expect.objectContaining({ kind: "numeric", tag_id: 3, section_tag_map: extraRule.sectionTagMap, value: 90 }),
+        ],
+      }),
+      expect.anything(),
+    ));
+
+    fireEvent.click(screen.getByRole("button", { name: "Ações da configuração" }));
+    fireEvent.click(screen.getByText("Salvar alterações"));
+    await waitFor(() => expect(apiMock.visualConfigUpdate).toHaveBeenCalledWith(
+      saved.id, 3, expect.objectContaining({
+        sidebar_state: expect.objectContaining({
+          filters: expect.objectContaining({
+            filterConfiguration: expect.objectContaining({ rules: [savedSteelRule, extraRule] }),
+          }),
+        }),
+      }),
+    ));
+    expect(apiMock.visualConfigUpdate.mock.lastCall?.[2].sidebar_state?.dynamicFilters)
+      .toEqual(hasDynamicFilters ? dynamicFilters : undefined);
+
+    fireEvent.change(screen.getByTestId("section-select"), { target: { value: "" } });
+    expect(screen.getByTestId("dynamic-filter-min-30")).toHaveValue(null);
+    expect(screen.getByTestId("named-filter-steelModel")).toHaveValue("P304A");
+    fireEvent.click(screen.getByTestId("filters-submit"));
+    await waitFor(() => expect(apiMock.timeSeriesQuery.mock.lastCall?.[0]).toEqual(
+      expect.objectContaining({
+        section_id: undefined, analysis_filters: undefined,
+        filter_rules: [expect.objectContaining({ tag_id: 4, value: "P304A" })],
+      }),
+    ));
   });
 
   it("exibe opção visível para ativar filtros na Base Cíclica e a oculta na Base Unidade", async () => {

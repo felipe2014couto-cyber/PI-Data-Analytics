@@ -9,6 +9,7 @@ import type {
 
 export interface PersistablePageState {
   filters: VisualConfigurationSidebarState["filters"];
+  dynamicFilters?: VisualConfigurationSidebarState["dynamicFilters"];
   selectedTagIds: number[];
   seriesAssignments: SeriesAssignment[];
   metricConfiguration: MetricConfiguration;
@@ -24,6 +25,9 @@ export function buildVisualConfigurationDocument(state: PersistablePageState): V
     visual_rules: { ...state.visualRules, queryMode: "recorded" },
     sidebar_state: {
       filters: state.filters,
+      ...(state.dynamicFilters && Object.keys(state.dynamicFilters).length > 0
+        ? { dynamicFilters: state.dynamicFilters }
+        : {}),
       selectedTagIds: state.selectedTagIds,
       seriesAssignments: state.seriesAssignments,
       metricConfiguration: state.metricConfiguration,
@@ -89,6 +93,7 @@ export function normalizeVisualConfigurationDocument(
           }
         : defaults.filters.filterConfiguration,
     },
+    ...(saved.dynamicFilters ? { dynamicFilters: saved.dynamicFilters } : {}),
     selectedTagIds: saved.selectedTagIds ?? defaults.selectedTagIds,
     seriesAssignments: saved.seriesAssignments ?? defaults.seriesAssignments,
     metricConfiguration: saved.metricConfiguration ?? defaults.metricConfiguration,

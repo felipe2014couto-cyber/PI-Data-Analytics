@@ -602,6 +602,7 @@ export interface VisualConfigurationSidebarState {
     filtersEnabled?: boolean;
     filterConfiguration: DataFilterConfiguration;
   };
+  dynamicFilters?: Record<number, DynamicAnalysisFilter>;
   selectedTagIds: number[];
   seriesAssignments: SeriesAssignment[];
   metricConfiguration: MetricConfiguration;
@@ -744,6 +745,7 @@ export interface TimeSeriesSeries {
 }
 
 export interface QueryExecutionMetadata {
+  server_filters_applied?: boolean | null;
   production_unit_segment_count?: number;
   source?: "timescaledb" | "pi_web_api" | "hybrid" | "sip" | null;
   effective_source_mode?: string | null;
@@ -827,6 +829,10 @@ export interface ComparisonContextRequest {
 }
 
 export interface TimeSeriesComparisonRequest {
+  quality_filter?: BoxPlotQualityFilter;
+  filter_rules?: BoxPlotFilterRule[];
+  timezone?: string;
+  ignore_bad_quality?: boolean;
   comparison_type: ComparisonType;
   contexts: [ComparisonContextRequest, ComparisonContextRequest];
   mode: TimeSeriesMode;
@@ -867,6 +873,28 @@ export interface TimeSeriesComparison {
     partial: boolean;
     query_id: string | null;
   };
+}
+
+
+export interface BoxPlotQualityFilter {
+  exclude_bad: boolean;
+  exclude_questionable: boolean;
+  exclude_substituted: boolean;
+}
+
+export interface BoxPlotFilterRule {
+  kind: "numeric" | "text" | "weekday" | "timeRange" | "excludeValue";
+  tag_id?: number;
+  operator?: string;
+  value?: number | string | boolean | null;
+  second_value?: number | null;
+  section_tag_map?: Record<number, number>;
+  case_sensitive?: boolean;
+  value_type?: "number" | "string" | "boolean";
+  days?: Weekday[];
+  start_time?: string;
+  end_time?: string;
+  timezone?: string;
 }
 
 // Phase 5.4 – Advanced filter types

@@ -168,6 +168,7 @@ export const apiMock = {
 
 export function mockApiModule() {
   return {
+    dashboardsApi: { getMenu: vi.fn().mockResolvedValue({ items: [], has_saved_menu: false }) },
     authApi: { me: apiMock.authMe, login: apiMock.authLogin, logout: apiMock.authLogout, changePassword: apiMock.authChangePassword },
     adminUsersApi: { list: apiMock.adminListUsers, create: apiMock.adminCreateUser, update: apiMock.adminUpdateUser, activate: apiMock.adminActivateUser, deactivate: apiMock.adminDeactivateUser, resetPassword: apiMock.adminResetPassword },
     visualConfigurationsApi: { list: apiMock.visualConfigList, get: apiMock.visualConfigGet, create: apiMock.visualConfigCreate, update: apiMock.visualConfigUpdate, rename: apiMock.visualConfigRename, history: apiMock.visualConfigHistory, getVersion: apiMock.visualConfigGetVersion, restore: apiMock.visualConfigRestore, remove: apiMock.visualConfigRemove },

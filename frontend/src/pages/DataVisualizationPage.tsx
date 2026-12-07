@@ -32,6 +32,8 @@ import type {
   PiTagNormLimitsResponse,
   ScaleMode,
   AxisRangeConfig,
+  BoxPlotFilterRule,
+  BoxPlotQualityFilter,
   MetricLimits,
 } from "../types";
 import { DataFiltersPanel } from "../components/DataFiltersPanel";
@@ -52,7 +54,7 @@ import { AdvancedFiltersPanel, isFixedAnalysisTag, stripRetiredNamedFilterRules 
 import { CyclicFiltersModal, type CyclicLimitVariableOption } from "../components/CyclicFiltersModal";
 import { applyLineAssignments, buildChartDataGroups, resolveVisualization } from "../utils/chartData";
 import { downloadTimeSeriesCsv, buildCsvFilename, buildTimeSeriesCsv, downloadBlob } from "../utils/csv";
-import { applyDataFilters } from "../utils/dataFilters";
+import { applyDataFilters, validateFilterConfiguration } from "../utils/dataFilters";
 import { resolveRequiredAnalysisTagIds } from "../utils/requiredAnalysisTags";
 import { groupSeriesByUnit } from "../utils/statistics";
 import { alignSeriesByTimestamp, groupLatestValuesByUnit } from "../utils/comparison";
@@ -751,22 +753,6 @@ export function DataVisualizationPage() {
     });
   }, [tagOptions, filters, equipmentMap, sectionMap, variableTypeMap]);
 
-  // Reset dynamic filters and clean section-filter rules when equipment or section changes
-  useEffect(() => {
-    setDynamicFilters({});
-    setFilters((prev) => {
-      const hasSectionRules = prev.filterConfiguration.rules.some((r) => r.id.startsWith("section-filter:"));
-      if (!hasSectionRules) return prev;
-      return {
-        ...prev,
-        filterConfiguration: {
-          ...prev.filterConfiguration,
-          rules: prev.filterConfiguration.rules.filter((r) => !r.id.startsWith("section-filter:")),
-        },
-      };
-    });
-  }, [filters.equipmentId, filters.sectionId]);
-
   const activeDynamicFilters = useMemo<DynamicAnalysisFilter[]>(() => {
     if (!filters.filtersEnabled || !filters.sectionId) return [];
     return Object.values(dynamicFilters).filter((f) => {
@@ -877,6 +863,9 @@ export function DataVisualizationPage() {
 
   const filterResult = useMemo(() => {
     if (query.unitAnalysis || !filters.filtersEnabled || !orderedTimeSeries || !query.timeSeries) return null;
+    // Filters were already applied by the server (same engine as CSV and Box Plot);
+    // re-filtering aggregated buckets on the client would be inconsistent.
+    if (orderedTimeSeries.query_execution?.server_filters_applied) return null;
     const visibleSeriesKeys = new Set(
       orderedTimeSeries.series
         .filter((series) => !analysisHiddenTagIds.has(series.tag_id))
@@ -1163,7 +1152,8 @@ export function DataVisualizationPage() {
   }, [analysisTagIds, query.timeSeries, selectedAssignmentTags, tags]);
 
   const handleEquipmentChange = (id: number | null) => {
-    setFilters((prev) => ({ ...prev, equipmentId: id, sectionId: null }));
+    if (id === filters.equipmentId) return;
+    changeFilterContext(id, null);
     setRawNormResponses({});
     setNormLimitErrors({});
     setNormLimitLoading({});
@@ -1173,7 +1163,21 @@ export function DataVisualizationPage() {
 
 
   const handleSectionChange = (id: number | null) => {
-    setFilters((prev) => ({ ...prev, sectionId: id }));
+    if (id === filters.sectionId) return;
+    changeFilterContext(filters.equipmentId, id);
+  };
+
+  const changeFilterContext = (equipmentId: number | null, sectionId: number | null) => {
+    setDynamicFilters({});
+    setFilters((prev) => ({
+      ...prev,
+      equipmentId,
+      sectionId,
+      filterConfiguration: {
+        ...prev.filterConfiguration,
+        rules: prev.filterConfiguration.rules.filter((rule) => !rule.id.startsWith("section-filter:")),
+      },
+    }));
   };
 
   const handleVariableTypeChange = (id: number | null) => {
@@ -1325,6 +1329,7 @@ export function DataVisualizationPage() {
     initialQueryRef.current = null;
     queryIdRef.current = null;
     setFilters(INITIAL_FILTERS);
+    setDynamicFilters({});
     setSelectedTagIds([]);
     setSeriesAssignments([]);
     setMetricConfiguration({ kind: "none" });
@@ -1440,6 +1445,7 @@ export function DataVisualizationPage() {
 
   const visualConfigurationDocument = buildVisualConfigurationDocument({
     filters,
+    dynamicFilters,
     selectedTagIds,
     seriesAssignments,
     metricConfiguration,
@@ -1469,6 +1475,7 @@ export function DataVisualizationPage() {
       filtersEnabled: restored.filters.filtersEnabled ?? true,
       filterConfiguration: cleanedFilterConfiguration,
     });
+    setDynamicFilters(restored.dynamicFilters ?? {});
     setSelectedTagIds(restored.selectedTagIds);
     setSeriesAssignments(restored.seriesAssignments);
     setMetricConfiguration(restored.metricConfiguration);
@@ -1500,6 +1507,81 @@ export function DataVisualizationPage() {
     return null;
   };
 
+  const activeBoxPlotFilterRules = useMemo<BoxPlotFilterRule[]>(() => {
+    if (!filters.filtersEnabled) return [];
+    const rules = Array.isArray(filters.filterConfiguration?.rules)
+      ? filters.filterConfiguration.rules
+      : [];
+    const errors = validateFilterConfiguration(filters.filterConfiguration);
+    const invalidIds = new Set(errors.map((err) => err.ruleId).filter(Boolean));
+    const result: BoxPlotFilterRule[] = [];
+    for (const rule of rules) {
+      if (!rule || !rule.enabled || invalidIds.has(rule.id)) continue;
+      if (rule.kind === "weekday") {
+        result.push({
+          kind: "weekday",
+          days: rule.days,
+          timezone: rule.timezone,
+        });
+      } else if (rule.kind === "timeRange") {
+        result.push({
+          kind: "timeRange",
+          start_time: rule.startTime,
+          end_time: rule.endTime,
+          timezone: rule.timezone,
+        });
+      } else if (rule.kind === "numeric") {
+        const resolvedTagId =
+          rule.sectionTagMap && filters.sectionId && rule.sectionTagMap[filters.sectionId]
+            ? rule.sectionTagMap[filters.sectionId]
+            : rule.tagId;
+        result.push({
+          kind: "numeric",
+          tag_id: resolvedTagId,
+          section_tag_map: rule.sectionTagMap,
+          operator: rule.operator,
+          value: rule.value,
+          second_value: rule.secondValue,
+        });
+      } else if (rule.kind === "text") {
+        const resolvedTagId =
+          rule.sectionTagMap && filters.sectionId && rule.sectionTagMap[filters.sectionId]
+            ? rule.sectionTagMap[filters.sectionId]
+            : rule.tagId;
+        result.push({
+          kind: "text",
+          tag_id: resolvedTagId,
+          section_tag_map: rule.sectionTagMap,
+          operator: rule.operator,
+          value: rule.value,
+          case_sensitive: rule.caseSensitive,
+        });
+      } else if (rule.kind === "excludeValue") {
+        result.push({
+          kind: "excludeValue",
+          tag_id: rule.tagId,
+          value_type: rule.valueType,
+          value: rule.value,
+          case_sensitive: rule.caseSensitive,
+        });
+      }
+    }
+    return result;
+  }, [filters.filtersEnabled, filters.filterConfiguration, filters.sectionId]);
+
+  const activeBoxPlotQualityFilter = useMemo<BoxPlotQualityFilter | undefined>(() => {
+    if (!filters.filtersEnabled) return undefined;
+    const q = filters.filterConfiguration?.quality;
+    if (!q) return undefined;
+    // Default (only bad quality excluded) maps to the server default, which keeps CAGGs usable.
+    if (q.excludeBad && !q.excludeQuestionable && !q.excludeSubstituted) return undefined;
+    return {
+      exclude_bad: q.excludeBad,
+      exclude_questionable: q.excludeQuestionable,
+      exclude_substituted: q.excludeSubstituted,
+    };
+  }, [filters.filtersEnabled, filters.filterConfiguration]);
+
   const fetchTimeSeriesPeriod = useCallback(async (
     period: ResolvedTimePeriod,
     qid: string,
@@ -1519,6 +1601,10 @@ export function DataVisualizationPage() {
           query_id: qid,
           section_id: filters.sectionId ?? undefined,
           analysis_filters: filters.sectionId && activeDynamicFilters.length > 0 ? activeDynamicFilters : undefined,
+          filter_rules: activeBoxPlotFilterRules.length > 0 ? activeBoxPlotFilterRules : undefined,
+          quality_filter: activeBoxPlotQualityFilter,
+          timezone: APPLICATION_TIMEZONE,
+          ignore_bad_quality: filters.ignoreBadQuality,
         },
         signal,
       );
@@ -1559,6 +1645,10 @@ export function DataVisualizationPage() {
       resolution_mode: filters.resolutionMode,
       target_points_per_tag: dynamicPointsPerTag,
       query_id: qid,
+      filter_rules: activeBoxPlotFilterRules.length > 0 ? activeBoxPlotFilterRules : undefined,
+      quality_filter: activeBoxPlotQualityFilter,
+      timezone: APPLICATION_TIMEZONE,
+      ignore_bad_quality: filters.ignoreBadQuality,
     }, signal);
     const series = comparisonResult.contexts.flatMap((context) =>
       (context.time_series?.series ?? []).map((entry) => ({
@@ -1570,6 +1660,11 @@ export function DataVisualizationPage() {
     const errors = comparisonResult.contexts.flatMap((context) =>
       context.time_series?.errors ?? (context.error ? [{ tag_id: 0, ...context.error }] : []),
     );
+    const executions = comparisonResult.contexts.flatMap((context) =>
+      context.time_series?.query_execution ? [context.time_series.query_execution] : [],
+    );
+    const preserveRecordedPoints = executions.length > 0
+      && executions.every((execution) => execution.strategy === "timescaledb_recorded");
     return {
       start_time: comparisonResult.contexts[0].start_time,
       end_time: comparisonResult.contexts[0].end_time,
@@ -1577,6 +1672,9 @@ export function DataVisualizationPage() {
       series,
       errors,
       query_execution: {
+        strategy: preserveRecordedPoints ? "timescaledb_recorded" : undefined,
+        server_filters_applied: executions.length > 0
+          && executions.every((execution) => execution.server_filters_applied === true),
         resolution_mode: filters.resolutionMode,
         sampled: false,
         partial: comparisonResult.metadata.partial,
@@ -1586,7 +1684,7 @@ export function DataVisualizationPage() {
         query_id: comparisonResult.metadata.query_id,
       },
     };
-  }, [comparison, filters.interval, filters.mode, filters.resolutionMode, dynamicPointsPerTag, filters.timePeriod.kind, queryTagIds]);
+  }, [comparison, filters.interval, filters.mode, filters.resolutionMode, dynamicPointsPerTag, filters.timePeriod.kind, filters.ignoreBadQuality, queryTagIds, activeBoxPlotFilterRules, activeBoxPlotQualityFilter, activeDynamicFilters, filters.sectionId]);
 
   const runQuery = async () => {
     const error = computeValidationError();

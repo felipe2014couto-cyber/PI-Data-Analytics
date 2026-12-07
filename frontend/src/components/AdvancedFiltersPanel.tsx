@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Col, Form, OverlayTrigger, Popover, Row } from "react-bootstrap";
 import { piTagsApi } from "../api";
 import type {
@@ -242,7 +242,19 @@ function fieldTestId(key: string): string {
   return `named-filter-${key}`;
 }
 
-function initialDraftFromRules(rules: DataFilterRule[] | undefined): Record<string, string> {
+const EMPTY_ANALYSIS_TAGS: SectionAnalysisTag[] = [];
+
+function filterFieldGroup(id: string): string {
+  return id.startsWith("named-filter:") ? id.replace(/(?:Min|Max)$/, "") : id;
+}
+
+function draftFieldGroup(key: string): string {
+  return key.startsWith("sectionTag_")
+    ? `section-filter:${key.slice("sectionTag_".length).replace(/_(?:min|max)$/, "")}`
+    : filterFieldGroup(`named-filter:${key}`);
+}
+
+function draftFromRules(rules: DataFilterRule[] | undefined): Record<string, string> {
   const result: Record<string, string> = {};
   if (!Array.isArray(rules)) return result;
   for (const rule of rules) {
@@ -292,33 +304,48 @@ export function AdvancedFiltersPanel({
   initialExpanded = true,
   hideToggle = false,
   onChange,
-  analysisTags = [],
+  analysisTags = EMPTY_ANALYSIS_TAGS,
   conflictedVariables = [],
   dynamicFilters = {},
   onDynamicFilterChange,
 }: AdvancedFiltersPanelProps) {
   const [expanded, setExpanded] = useState(initialExpanded);
-  const [draft, setDraft] = useState<Record<string, string>>(() => initialDraftFromRules(configuration.rules));
+  const [draft, setDraft] = useState<Record<string, string>>(() => draftFromRules(configuration.rules));
   const [applied, setApplied] = useState(false);
   const [unmappedFields, setUnmappedFields] = useState<string[]>([]);
   const [stringValidationErrors, setStringValidationErrors] = useState<Record<number, string | undefined>>({});
   const [distinctOptionsByTag, setDistinctOptionsByTag] = useState<Record<number, string[]>>({});
+  const lastInputs = useRef({ rules: configuration.rules, analysisTags });
+  const publishedRules = useRef<DataFilterRule[] | null>(null);
 
   const nonFixedAnalysisTags = analysisTags.filter((t) => !isFixedAnalysisTag(t));
 
   useEffect(() => {
+    const previous = lastInputs.current;
+    lastInputs.current = { rules: configuration.rules, analysisTags };
+
+    // Retain locally typed text when the parent echoes the rules we emitted.
+    if (previous.rules !== configuration.rules && configuration.rules !== publishedRules.current) {
+      setDraft(draftFromRules(configuration.rules));
+      setApplied(false);
+      setUnmappedFields([]);
+      setStringValidationErrors({});
+      return;
+    }
+    if (previous.analysisTags === analysisTags) return;
+
+    // A metadata refresh can accompany a restored section. Remove local
+    // drafts for the old section, then restore fields backed by active rules.
+    const sectionValues = Object.entries(draftFromRules(configuration.rules))
+      .filter(([key]) => key.startsWith("sectionTag_"));
     setDraft((prev) => {
-      const hasSectionKeys = Object.keys(prev).some((k) => k.startsWith("sectionTag_"));
-      if (!hasSectionKeys) return prev;
-      const next: Record<string, string> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (!k.startsWith("sectionTag_")) {
-          next[k] = v;
-        }
-      }
-      return next;
+      if (!Object.keys(prev).some((key) => key.startsWith("sectionTag_"))) return prev;
+      return Object.fromEntries([
+        ...Object.entries(prev).filter(([key]) => !key.startsWith("sectionTag_")),
+        ...sectionValues,
+      ]);
     });
-  }, [analysisTags]);
+  }, [analysisTags, configuration.rules]);
 
   useEffect(() => {
     const selectionTags = nonFixedAnalysisTags.filter(
@@ -506,9 +533,21 @@ export function AdvancedFiltersPanel({
       }
     }
 
-    onChange({ ...configuration, rules });
+    // Preserve each untouched saved rule, including its original tag mapping
+    // and operator, even when the catalog cannot resolve that field yet.
+    const previousValues = draftFromRules(configuration.rules);
+    const changedGroups = new Set(
+      Object.keys({ ...previousValues, ...values })
+        .filter((key) => (previousValues[key] ?? "") !== (values[key] ?? ""))
+        .map(draftFieldGroup),
+    );
+    const preservedRules = configuration.rules.filter((rule) => !changedGroups.has(filterFieldGroup(rule.id)));
+    const preservedGroups = new Set(preservedRules.map((rule) => filterFieldGroup(rule.id)));
+    const nextRules = [...preservedRules, ...rules.filter((rule) => !preservedGroups.has(filterFieldGroup(rule.id)))];
+    publishedRules.current = nextRules;
+    onChange({ ...configuration, rules: nextRules });
     setUnmappedFields(notMapped);
-    setApplied(markApplied || rules.length > 0);
+    setApplied(markApplied || nextRules.length > 0);
   };
 
   const setValue = (key: string, value: string) => {
@@ -526,7 +565,8 @@ export function AdvancedFiltersPanel({
     setUnmappedFields([]);
     setApplied(false);
     setStringValidationErrors({});
-    onChange({ ...configuration, rules: [] });
+    publishedRules.current = [];
+    onChange({ ...configuration, rules: publishedRules.current });
     onDynamicFilterChange?.({});
   };
 
@@ -689,6 +729,9 @@ export function AdvancedFiltersPanel({
                               data-testid={tag.filter_data_type === "DIGITAL" ? `dynamic-filter-digital-${tag.variable_type_id}` : `dynamic-filter-select-${tag.variable_type_id}`}
                             >
                               <option value="">Todos</option>
+                              {currentVal && !distinctOptions.includes(currentVal)
+                                ? <option value={currentVal}>{currentVal}</option>
+                                : null}
                               {distinctOptions.map((opt) => (
                                 <option key={opt} value={opt}>
                                   {opt === "ON" ? "Ligado (On)" : opt === "OFF" ? "Desligado (Off)" : opt}

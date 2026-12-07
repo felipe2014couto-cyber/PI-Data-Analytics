@@ -1,6 +1,8 @@
 import { httpClient } from "./http";
 import type { DashboardItem } from "../utils/dashboardMenu";
 import type {
+  BoxPlotFilterRule,
+  BoxPlotQualityFilter,
   ClassificationTag,
   Equipment,
   EquipmentCreate,
@@ -408,10 +410,18 @@ export const timeSeriesApi = {
       query_id?: string;
       section_id?: number;
       analysis_filters?: DynamicAnalysisFilter[];
+      filter_rules?: BoxPlotFilterRule[];
+      quality_filter?: BoxPlotQualityFilter;
+      timezone?: string;
+      ignore_bad_quality?: boolean;
     },
     signal?: AbortSignal,
   ) {
     const query: Record<string, unknown> = {
+      filter_rules: params.filter_rules && params.filter_rules.length > 0 ? JSON.stringify(params.filter_rules) : undefined,
+      quality_filter: params.quality_filter ? JSON.stringify(params.quality_filter) : undefined,
+      timezone: params.timezone,
+      ignore_bad_quality: params.ignore_bad_quality,
       tag_ids: params.tag_ids,
       start_time: params.start_time,
       end_time: params.end_time,
