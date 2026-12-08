@@ -13,6 +13,7 @@ import {
   variableTypeFixture,
 } from "./mocks/api";
 import type { DataFilterRule, DynamicAnalysisFilter, PiTag, PiTagNormLimitsResponse, TimeSeries, VariableType, Equipment } from "../src/types";
+import { EChartsWrapper } from "../src/components/EChartsWrapper";
 import { buildTimeSeriesChartOption } from "../src/components/TimeSeriesChart";
 import { buildChartDataGroups } from "../src/utils/chartData";
 import { buildVisualConfigurationDocument } from "../src/utils/visualConfiguration";
@@ -392,6 +393,79 @@ describe("Base Cíclica - Filtros e Limites Vinculados às Tags", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("cyclic-filters-modal")).toBeNull();
     });
+  });
+
+  it("envia os filtros em conjunto e mantém a lacuna retornada na linha temporal", async () => {
+    apiMock.listSections.mockResolvedValue(paginated([
+      { ...sectionFixture, steel_type_tag_id: 4, thickness_tag_id: 1 },
+    ]));
+    const valid = timeSeriesMultiAxis.series[0].points;
+    const gapTime = "2026-07-15T00:30:00Z";
+    apiMock.timeSeriesBoxPlot.mockResolvedValue({
+      series: [],
+      query_execution: {
+        source: "raw_sql", duration_ms: 10, total_samples: 0, used_approximate_percentiles: true,
+      },
+    });
+    apiMock.timeSeriesQuery.mockResolvedValue({
+      ...timeSeriesMultiAxis,
+      query_execution: { server_filters_applied: true },
+      series: [{
+        ...timeSeriesMultiAxis.series[0],
+        points: [
+          valid[0],
+          { ...valid[0], timestamp: gapTime, value: null, is_render_sentinel: true },
+          valid[1],
+        ],
+      }],
+    });
+    renderAt("/analises/visualizacao");
+
+    const equipment = await screen.findByTestId("equipment-select");
+    fireEvent.change(equipment, { target: { value: "1" } });
+    fireEvent.change(await screen.findByTestId("section-select"), { target: { value: String(sectionFixture.id) } });
+    fireEvent.click(await screen.findByTestId("tag-option-1"));
+    fireEvent.click(screen.getByTestId("open-cyclic-filters-modal-btn"));
+    fireEvent.change(await screen.findByTestId("named-filter-steelModel"), { target: { value: "P304A" } });
+    fireEvent.change(screen.getByTestId("named-filter-thicknessMin"), { target: { value: "1.4" } });
+    fireEvent.click(screen.getByTestId("cyclic-modal-submit-btn"));
+
+    await waitFor(() => expect(apiMock.timeSeriesQuery).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filter_rules: expect.arrayContaining([
+          expect.objectContaining({ kind: "text", tag_id: 4, value: "P304A" }),
+          expect.objectContaining({ kind: "numeric", tag_id: 1, operator: "greaterThanOrEqual", value: 1.4 }),
+        ]),
+      }),
+      expect.anything(),
+    ));
+
+    await waitFor(() => {
+      const lastChart = vi.mocked(EChartsWrapper).mock.lastCall?.[0].option;
+      const plot = Array.isArray(lastChart?.series) ? lastChart.series[0] : lastChart?.series;
+      expect(plot).toMatchObject({
+        connectNulls: false,
+        showSymbol: true,
+        data: [
+          [Date.parse(valid[0].timestamp), valid[0].value],
+          [Date.parse(gapTime), null],
+          [Date.parse(valid[1].timestamp), valid[1].value],
+        ],
+      });
+      if (plot?.type !== "line" || typeof plot.symbolSize !== "function") {
+        throw new Error("O gráfico deveria desenhar pontos válidos isolados.");
+      }
+      expect(plot.symbolSize([], { dataIndex: 0 } as never)).toBeGreaterThan(0);
+      expect(plot.symbolSize([], { dataIndex: 1 } as never)).toBe(0);
+    });
+
+    const sentRules = apiMock.timeSeriesQuery.mock.lastCall?.[0].filter_rules;
+    fireEvent.change(screen.getByTestId("visualization-select"), { target: { value: "boxplot" } });
+    expect(await screen.findByText("Nenhuma amostra numérica atende aos filtros no período selecionado.")).toBeInTheDocument();
+    expect(apiMock.timeSeriesBoxPlot).toHaveBeenCalledWith(
+      expect.objectContaining({ tag_ids: [1], filter_rules: sentRules }),
+      expect.anything(),
+    );
   });
 
   it("lista variáveis com limites cadastrados e identifica variáveis sem limites", async () => {

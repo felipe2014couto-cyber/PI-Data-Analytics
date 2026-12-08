@@ -5,12 +5,13 @@ interface PageHeaderProps {
   subtitle?: string;
   center?: ReactNode;
   actions?: ReactNode;
+  toolbar?: boolean;
 }
 
-export function PageHeader({ title, subtitle, center, actions }: PageHeaderProps) {
+export function PageHeader({ title, subtitle, center, actions, toolbar }: PageHeaderProps) {
   return (
-    <div className="page-header">
-      <div>
+    <div className={`page-header${toolbar ? " page-header--toolbar" : ""}`}>
+      <div className="page-header__heading">
         <h1 className="page-header__title">{title}</h1>
         {subtitle ? <p className="page-header__subtitle">{subtitle}</p> : null}
       </div>

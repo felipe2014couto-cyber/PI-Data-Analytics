@@ -195,7 +195,6 @@ function ruleForField(
   value: string,
   secondValue: string,
   tagOptions: AdvancedFiltersPanelProps["tagOptions"],
-  operatorOverride?: NumericFilterOperator,
 ): DataFilterRule | null {
   const sourceTag = findSourceTag(field, tagOptions);
   if (!sourceTag || !value.trim()) return null;
@@ -205,9 +204,10 @@ function ruleForField(
     if (!Number.isFinite(numericValue)) return null;
     const numericSecondValue = secondValue.trim() ? Number(secondValue) : null;
     if (secondValue.trim() && !Number.isFinite(numericSecondValue)) return null;
-    const operator: NumericFilterOperator = operatorOverride ?? (numericSecondValue === null
-      ? "equal"
-      : "between");
+    let operator: NumericFilterOperator = "equal";
+    if (numericSecondValue !== null) operator = "between";
+    else if (field.key.endsWith("Min")) operator = "greaterThanOrEqual";
+    else if (field.key.endsWith("Max")) operator = "lessThanOrEqual";
     return {
       id: `named-filter:${field.key}`,
       kind: "numeric",
@@ -423,16 +423,7 @@ export function AdvancedFiltersPanel({
         if ((values[minimumKey] ?? "").trim()) continue;
       }
       const sourceTag = findSourceTag(field, tagOptions);
-      const minimumKey = field.key.endsWith("Max") ? field.key.replace(/Max$/, "Min") : "";
-      const rule = ruleForField(
-        field,
-        value,
-        secondValue,
-        tagOptions,
-        field.control === "number" && minimumKey && !(values[minimumKey] ?? "").trim()
-          ? "lessThanOrEqual"
-          : undefined,
-      );
+      const rule = ruleForField(field, value, secondValue, tagOptions);
       if (rule) {
         rules.push(rule);
       } else if (!sourceTag) {

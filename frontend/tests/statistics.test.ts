@@ -7,7 +7,8 @@ import {
   groupSeriesByUnit,
 } from "../src/utils/statistics";
 import { buildHistogramChartOption } from "../src/components/HistogramChart";
-import { buildBoxPlotChartOption } from "../src/components/BoxPlotChart";
+import { buildBoxPlotChartOption, buildServerBoxPlotChartOption } from "../src/components/BoxPlotChart";
+import type { BoxPlotBucket } from "../src/types";
 import type { ChartSeries } from "../src/utils/chartData";
 
 function chartSeries(
@@ -161,5 +162,71 @@ describe("boxplot statistics", () => {
     const series = option.series as Array<{ type: string; data: unknown[] }>;
     expect(series[1].type).toBe("scatter");
     expect(series[1].data).toEqual([[0, 100]]);
+  });
+
+  it("builds server boxplot option with complete tooltip, outlier toggle, and conditional dataZoom", () => {
+    const sampleBucket: BoxPlotBucket = {
+      key: "2026-01",
+      label: "Jan/2026",
+      bucket_start: "2026-01-01T03:00:00Z",
+      bucket_end: "2026-02-01T03:00:00Z",
+      count: 1500,
+      min: 2.5,
+      lower_whisker: 10,
+      q1: 20,
+      median: 30,
+      q3: 40,
+      upper_whisker: 50,
+      max: 98.5,
+      mean: 31.2,
+      stddev: 8.4,
+      iqr: 20,
+      lower_fence: -10,
+      upper_fence: 70,
+      outlier_count: 12,
+      outlier_percentage: 0.8,
+      outliers: [2.5, 98.5],
+      outliers_truncated: true,
+    };
+
+    const withOutliers = buildServerBoxPlotChartOption({
+      title: "Boxplot | Temperatura (°C)",
+      unit: "°C",
+      categories: ["Jan/2026"],
+      items: [{ label: "Jan/2026", subtitle: "RB3.TEMP", bucket: sampleBucket }],
+      showOutliers: true,
+      usedApproximatePercentiles: true,
+    });
+    const formatter = (withOutliers.tooltip as { formatter: (params: unknown) => string }).formatter;
+    const tip = formatter({ seriesType: "boxplot", seriesName: "Distribuição", dataIndex: 0 });
+    expect(tip).toContain("Amostras reais: 1.500");
+    expect(tip).toContain("Mínimo real: 2,5");
+    expect(tip).toContain("Bigode inferior: 10");
+    expect(tip).toContain("Média: 31,2");
+    expect(tip).toContain("Bigode superior: 50");
+    expect(tip).toContain("Máximo real: 98,5");
+    expect(tip).toContain("Outliers: 12 (0,8%)");
+    expect((withOutliers.series as Array<{ name: string }>).map((s) => s.name)).toEqual([
+      "Distribuição",
+      "Média",
+      "Outliers",
+    ]);
+    expect(withOutliers.dataZoom).toBeUndefined();
+
+    const withoutOutliers = buildServerBoxPlotChartOption({
+      title: "Boxplot | Temperatura (°C)",
+      unit: "°C",
+      categories: Array.from({ length: 15 }, (_, idx) => `S${idx + 1}/2026`),
+      items: Array.from({ length: 15 }, (_, idx) => ({
+        label: `S${idx + 1}/2026`,
+        bucket: sampleBucket,
+      })),
+      showOutliers: false,
+    });
+    expect((withoutOutliers.series as Array<{ name: string }>).map((s) => s.name)).toEqual([
+      "Distribuição",
+      "Média",
+    ]);
+    expect(Array.isArray(withoutOutliers.dataZoom)).toBe(true);
   });
 });

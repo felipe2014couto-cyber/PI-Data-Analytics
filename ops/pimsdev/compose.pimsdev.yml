@@ -1,0 +1,83 @@
+services:
+  timescaledb-standby:
+    image: timescale/timescaledb-ha:pg18.4-ts2.27.1
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=100
+      - -c
+      - hot_standby=on
+      - -c
+      - max_standby_streaming_delay=300s
+      - -c
+      - hot_standby_feedback=on
+    volumes:
+      - standby_data:/home/postgres/pgdata
+    ports:
+      - "127.0.0.1:6543:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pi_analytics"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks: [pimsdev_net]
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: ops/pimsdev/Dockerfile.backend
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,::1,10.247.0.0/16,10.0.0.0/8}
+    restart: unless-stopped
+    env_file:
+      - path: .env.pimsdev
+        required: false
+    depends_on:
+      timescaledb-standby:
+        condition: service_started
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/api/health', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks: [pimsdev_net]
+
+  frontend:
+    build:
+      context: ../..
+      dockerfile: ops/pimsdev/Dockerfile.frontend
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,::1,10.247.0.0/16,10.0.0.0/8}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "0.0.0.0:9001:9001"
+    networks: [pimsdev_net]
+
+volumes:
+  standby_data:
+    name: pi_analytics_standby_data
+
+networks:
+  pimsdev_net:
+    name: pi_analytics_pimsdev_net
+    driver: bridge

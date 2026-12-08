@@ -67,7 +67,10 @@ interface DataFiltersPanelProps {
   onCancel: () => void;
 
   csvCompleteLoading: boolean;
+  xlsxCompleteLoading?: boolean;
+  hasActiveFilters?: boolean;
   onCsvComplete: () => void;
+  onXlsxComplete?: () => void;
 
   ignoreBadQuality: boolean;
   onIgnoreBadQualityChange: (value: boolean) => void;
@@ -147,7 +150,10 @@ export function DataFiltersPanel(props: DataFiltersPanelProps) {
     tagSelectRef,
     onCancel,
     csvCompleteLoading,
+    xlsxCompleteLoading,
+    hasActiveFilters,
     onCsvComplete,
+    onXlsxComplete,
   } = props;
 
   const sectionsForEquipment = selectedEquipmentId
@@ -739,11 +745,30 @@ export function DataFiltersPanel(props: DataFiltersPanelProps) {
           variant="outline-info"
           size="sm"
           onClick={onCsvComplete}
-          disabled={csvCompleteLoading}
+          disabled={csvCompleteLoading || Boolean(xlsxCompleteLoading)}
           data-testid="csv-complete"
         >
-          {csvCompleteLoading ? "Exportando..." : "CSV completo - sem filtros locais"}
+          {csvCompleteLoading
+            ? "Exportando..."
+            : hasActiveFilters
+            ? "CSV completo (com filtros)"
+            : "CSV completo"}
         </Button>
+        {onXlsxComplete ? (
+          <Button
+            variant="outline-success"
+            size="sm"
+            onClick={onXlsxComplete}
+            disabled={csvCompleteLoading || Boolean(xlsxCompleteLoading)}
+            data-testid="xlsx-complete"
+          >
+            {xlsxCompleteLoading
+              ? "Gerando Excel..."
+              : hasActiveFilters
+              ? "Excel completo (com filtros)"
+              : "Excel completo"}
+          </Button>
+        ) : null}
       </div>
     </div>
   );

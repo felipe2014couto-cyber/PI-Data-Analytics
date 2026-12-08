@@ -152,13 +152,16 @@ describe("autenticação local", () => {
     await waitFor(() => expect(apiMock.authChangePassword).toHaveBeenCalledWith("admin", "nova1"));
     expect(await screen.findByTestId("data-visualization-page")).toBeInTheDocument();
   });
-  it("Administrador tem somente os módulos vermelhos e não acessa Saúde do Banco", async () => {
+  it("Administrador acessa Análises e módulos administrativos, mas não acessa Saúde do Banco", async () => {
     apiMock.authMe.mockResolvedValue({ ...admin, role: "admin" });
     renderAt("/admin/saude-banco");
     await screen.findByRole("heading", { name: "Equipamentos" });
     expect(screen.getByRole("link", { name: "Usuários" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Recargas históricas" })).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Análise CEP" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Visualização de Dados" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Tabelas" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Análise CEP" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Kanban" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Saúde do Banco" })).not.toBeInTheDocument();
   });
 

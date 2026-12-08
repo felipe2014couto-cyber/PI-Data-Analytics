@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Button, Form } from "react-bootstrap";
 import type { EChartsOption } from "echarts";
 import { equipmentsApi, piTagsApi, sectionsApi, timeSeriesApi } from "../api";
-import type { Equipment, PiTag, Section, TimeSeries, TimeSeriesPoint, TimeSeriesSeries, VisualizationType } from "../types";
+import type { BoxPlotGroupBy, BoxPlotResponse, Equipment, PiTag, Section, TimeSeries, TimeSeriesPoint, TimeSeriesSeries, VisualizationType } from "../types";
 import { alignSeriesByTimestamp } from "../utils/comparison";
 import { buildBoxPlot, buildHistogram } from "../utils/statistics";
+import { buildServerBoxPlotChartOption, type ServerBoxPlotItem } from "./BoxPlotChart";
 import { LazyDashboardChart } from "./LazyDashboardChart";
 
 export const dashboardVisualizations: Record<VisualizationType, string> = {
@@ -19,6 +20,8 @@ export type TagVisualization = {
   tagId: number;
   secondaryTagId: number;
   extraTagIds?: number[];
+  boxPlotGroupBy?: BoxPlotGroupBy;
+  boxPlotShowOutliers?: boolean;
 };
 
 export const emptyTagVisualization: TagVisualization = {
@@ -112,6 +115,28 @@ export function DashboardTagFields({ value, onChange }: {
     )}
     {current && !scatter && selected.every(Boolean) && tags.some(tag => !selected.includes(tag.id))
       && <Button size="sm" variant="outline-primary" onClick={() => updateVariables([...selected, 0])}>Adicionar variável</Button>}
+    {value.kind === "boxplot" && <>
+      <Form.Group controlId="rb3-tag-boxplot-group-by" className="mt-2 mb-2">
+        <Form.Label>Agrupamento</Form.Label>
+        <Form.Select value={value.boxPlotGroupBy ?? "none"} onChange={event => onChange({
+          ...value, boxPlotGroupBy: event.target.value as BoxPlotGroupBy,
+        })}>
+          <option value="none">Período inteiro</option>
+          <option value="day">Diário</option>
+          <option value="week">Semanal</option>
+          <option value="month">Mensal</option>
+          <option value="quarter">Trimestral</option>
+        </Form.Select>
+      </Form.Group>
+      <Form.Check
+        id="rb3-tag-boxplot-outliers"
+        type="switch"
+        className="mb-2"
+        label="Mostrar outliers"
+        checked={value.boxPlotShowOutliers !== false}
+        onChange={event => onChange({ ...value, boxPlotShowOutliers: event.target.checked })}
+      />
+    </>}
     {error && <p role="alert" className="text-danger small mb-0">{error}</p>}
   </>;
 }
@@ -120,33 +145,146 @@ const isNumeric = (value: unknown): value is number => typeof value === "number"
 const dateLabel = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" });
 const formatted = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 3 });
 
+function buildDashboardBoxPlotOption(params: {
+  unit: string;
+  items: ServerBoxPlotItem[];
+  showOutliers: boolean;
+  usedApproximatePercentiles?: boolean;
+  compact: boolean;
+}): EChartsOption {
+  const base = buildServerBoxPlotChartOption({
+    title: "",
+    unit: params.unit,
+    categories: params.items.map(item => item.label),
+    items: params.items,
+    showOutliers: params.showOutliers,
+    usedApproximatePercentiles: params.usedApproximatePercentiles,
+  });
+  const hasZoom = params.items.length > 14;
+  return {
+    ...base,
+    title: undefined,
+    toolbox: undefined,
+    legend: {
+      top: 0,
+      left: "center",
+      data: params.showOutliers ? ["Distribuição", "Média", "Outliers"] : ["Distribuição", "Média"],
+    },
+    grid: {
+      left: params.compact ? 8 : 20,
+      right: params.compact ? 8 : 16,
+      top: 32,
+      bottom: hasZoom ? 44 : 16,
+      containLabel: true,
+    },
+  };
+}
+
 export function DashboardTagVisualization({ config, start, end, relativePeriod, height, refreshTick = 0 }: {
   config: TagVisualization; start: string; end: string; relativePeriod: boolean; height: number; refreshTick?: number;
 }) {
   const { kind, tagId, secondaryTagId, extraTagIds } = config;
+  const boxPlotGroupBy: BoxPlotGroupBy = config.boxPlotGroupBy ?? "none";
+  const boxPlotShowOutliers = config.boxPlotShowOutliers !== false;
   const [data, setData] = useState<TimeSeries | null>(null);
+  const [boxPlotData, setBoxPlotData] = useState<BoxPlotResponse | null>(null);
   const [error, setError] = useState("");
   const prevConfigKeyRef = useRef("");
-  const configKey = `${kind}:${tagId}:${secondaryTagId}:${(extraTagIds ?? []).join(",")}`;
+  const configKey = `${kind}:${tagId}:${secondaryTagId}:${(extraTagIds ?? []).join(",")}:${boxPlotGroupBy}`;
   useEffect(() => {
     if (!tagId) return;
     const controller = new AbortController();
     if (prevConfigKeyRef.current !== configKey) {
       prevConfigKeyRef.current = configKey;
       setData(null);
+      setBoxPlotData(null);
     }
     setError("");
-    void timeSeriesApi.query({
-      tag_ids: kind === "scatter" ? [tagId, secondaryTagId] : [tagId, ...(extraTagIds ?? [])],
-      start_time: start, end_time: end, mode: "recorded", relative_period: relativePeriod,
-      resolution_mode: "automatic", target_points_per_tag: 2000,
-    }, controller.signal).then(result => { if (!controller.signal.aborted) setData(result); })
-      .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Falha ao consultar a variável."); });
+    if (kind === "boxplot") {
+      void timeSeriesApi.boxplot({
+        tag_ids: [tagId, ...(extraTagIds ?? [])],
+        start_time: start,
+        end_time: end,
+        group_by: boxPlotGroupBy,
+        ignore_bad_quality: true,
+        timezone: "America/Sao_Paulo",
+      }, controller.signal).then(result => { if (!controller.signal.aborted) setBoxPlotData(result); })
+        .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Falha ao consultar a variável."); });
+    } else {
+      void timeSeriesApi.query({
+        tag_ids: kind === "scatter" ? [tagId, secondaryTagId] : [tagId, ...(extraTagIds ?? [])],
+        start_time: start, end_time: end, mode: "recorded", relative_period: relativePeriod,
+        resolution_mode: "automatic", target_points_per_tag: 2000,
+      }, controller.signal).then(result => { if (!controller.signal.aborted) setData(result); })
+        .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Falha ao consultar a variável."); });
+    }
     return () => controller.abort();
-  }, [configKey, tagId, secondaryTagId, extraTagIds, kind, start, end, relativePeriod, refreshTick]);
+  }, [configKey, tagId, secondaryTagId, extraTagIds, kind, boxPlotGroupBy, start, end, relativePeriod, refreshTick]);
 
   if (!tagId) return <p className="text-muted mb-0">Selecione uma variável.</p>;
   if (error) return <p className="text-danger mb-0" role="alert">{error}</p>;
+  if (kind === "boxplot") {
+    if (!boxPlotData) return <p className="text-muted mb-0" role="status">Carregando dados...</p>;
+    if (boxPlotGroupBy === "none") {
+      const groups = new Map<string, { unit: string; items: ServerBoxPlotItem[] }>();
+      for (const entry of boxPlotData.series) {
+        if (!entry.buckets.length) continue;
+        const unit = entry.unit?.trim() || "Sem unidade";
+        const key = unit.toLocaleLowerCase("pt-BR");
+        const item: ServerBoxPlotItem = {
+          label: entry.tag_name,
+          subtitle: entry.display_name,
+          bucket: entry.buckets[0],
+        };
+        const current = groups.get(key);
+        if (current) current.items.push(item);
+        else groups.set(key, { unit, items: [item] });
+      }
+      const groupList = Array.from(groups.values());
+      if (!groupList.length) return <p className="text-muted mb-0">Sem dados no período.</p>;
+      const compact = groupList.length > 1;
+      return <div className={compact ? "rb3-tag-views" : undefined}>
+        {groupList.map(group => <div key={group.unit.toLocaleLowerCase("pt-BR")} className="rb3-tag-views__item">
+          {compact && <div className="small fw-semibold mb-1">{group.unit}</div>}
+          <LazyDashboardChart
+            height={compact ? Math.max(120, height - 25) : height}
+            option={buildDashboardBoxPlotOption({
+              unit: group.unit,
+              items: group.items,
+              showOutliers: boxPlotShowOutliers,
+              usedApproximatePercentiles: boxPlotData.query_execution.used_approximate_percentiles,
+              compact,
+            })}
+          />
+        </div>)}
+      </div>;
+    }
+    const validSeries = boxPlotData.series.filter(entry => entry.buckets.length > 0);
+    if (!validSeries.length) return <p className="text-muted mb-0">Sem dados no período.</p>;
+    const compact = validSeries.length > 1;
+    return <div className={compact ? "rb3-tag-views" : undefined}>
+      {validSeries.map(entry => {
+        const unit = entry.unit?.trim() || "Sem unidade";
+        return <div key={entry.tag_id} className="rb3-tag-views__item">
+          {compact && <div className="small fw-semibold mb-1">{entry.display_name}</div>}
+          <LazyDashboardChart
+            height={compact ? Math.max(120, height - 25) : height}
+            option={buildDashboardBoxPlotOption({
+              unit,
+              items: entry.buckets.map(bucket => ({
+                label: bucket.label,
+                subtitle: entry.tag_name,
+                bucket,
+              })),
+              showOutliers: boxPlotShowOutliers,
+              usedApproximatePercentiles: boxPlotData.query_execution.used_approximate_percentiles,
+              compact,
+            })}
+          />
+        </div>;
+      })}
+    </div>;
+  }
   if (!data) return <p className="text-muted mb-0" role="status">Carregando dados...</p>;
   const ids = [tagId, ...(kind === "scatter" ? [] : extraTagIds ?? [])];
   const series = ids.map(id => data.series.find(entry => entry.tag_id === id));

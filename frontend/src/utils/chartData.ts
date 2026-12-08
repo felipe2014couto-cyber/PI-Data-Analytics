@@ -59,6 +59,8 @@ export interface ChartSeries {
   stateValues: string[];
   stateQualitySeries: Array<[number, ChartQuality]>;
   isPlotSeries?: boolean;
+  hasRenderGaps?: boolean;
+  preserveRecordedPoints?: boolean;
   showSymbol?: boolean;
 }
 
@@ -187,6 +189,7 @@ function buildUnitSlot(
 
 export interface BuildChartOptions {
   ignoreBadQuality: boolean;
+  extendLastState?: boolean;
 }
 
 export function buildChartData(
@@ -221,9 +224,17 @@ export function buildChartData(
     let seriesValueKind: ChartValueKind = seriesEntry.unit_aggregation ? "numeric" : "empty";
     let previousState: string | null = null;
     let isPlotSeries = false;
+    let hasRenderGaps = false;
+    let hasHeldValues = false;
+    const preserveRecordedPoints = timeSeries.query_execution?.strategy === "timescaledb_recorded"
+      && timeSeries.query_execution.server_filters_applied === true;
 
     for (const point of seriesEntry.points) {
-      const absoluteTime = Date.parse(point.timestamp);
+      const milliseconds = Date.parse(point.timestamp);
+      const subMillisecond = preserveRecordedPoints
+        ? point.timestamp.match(/\.\d{3}(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1]
+        : undefined;
+      const absoluteTime = milliseconds + (subMillisecond ? Number(`0.${subMillisecond}`) : 0);
       const time: number =
         seriesEntry.comparison_type === "periods" && point.elapsed_ms != null
           ? point.elapsed_ms
@@ -237,7 +248,13 @@ export function buildChartData(
       }
       if (point.is_render_sentinel) {
         totalRenderSentinels += 1;
+        hasRenderGaps = true;
         points.push([time, null]);
+        if (seriesEntry.data_type === "STRING" || seriesEntry.data_type === "DIGITAL") {
+          statePoints.push([time, null]);
+          stateQualitySeries.push([time, 3]);
+          previousState = null;
+        }
         continue;
       }
       if (options.ignoreBadQuality && !point.good) {
@@ -256,6 +273,7 @@ export function buildChartData(
       seriesValueKind = mergeValueKinds(seriesValueKind, pointValueKind);
       valueKind = mergeValueKinds(valueKind, pointValueKind);
       if (pointValueKind === "empty" && point.filtered_out) {
+        hasRenderGaps = true;
         // Preserve gaps created by filters (and null PI samples). This keeps
         // the state chart from connecting values across rejected timestamps.
         points.push([time, null]);
@@ -274,6 +292,15 @@ export function buildChartData(
         } else {
           points.push([time, point.value]);
           qualitySeries.push([time, classifyQuality(point)]);
+          if (point.valid_until) {
+            hasHeldValues = true;
+            const heldEnd = time + (Date.parse(point.valid_until) - milliseconds);
+            // The next event owns the exclusive end of the interval.
+            if (heldEnd - 1 > time) {
+              points.push([heldEnd - 1, point.value]);
+              qualitySeries.push([heldEnd - 1, classifyQuality(point)]);
+            }
+          }
         }
         if (!point.is_boundary_seed) {
           numeric += 1;
@@ -319,6 +346,8 @@ export function buildChartData(
           Date.parse(seriesEntry.original_start_time ?? timeSeries.start_time)
         : Date.parse(timeSeries.end_time);
     if (
+      !preserveRecordedPoints &&
+      options.extendLastState !== false &&
       statePoints.length > 0 &&
       statePoints[statePoints.length - 1][1] !== null &&
       Number.isFinite(seriesEndTime) &&
@@ -346,7 +375,7 @@ export function buildChartData(
       variableType: seriesEntry.variable_type ?? null,
       unit: seriesEntry.unit ?? null,
       dataType: seriesEntry.data_type ?? null,
-      step: seriesEntry.step ?? null,
+      step: hasHeldValues ? true : seriesEntry.step ?? null,
       unitAggregation: seriesEntry.unit_aggregation,
       yAxisIndex: yAxisIndex === 0 ? 0 : 1,
       color,
@@ -365,6 +394,8 @@ export function buildChartData(
       stateValues,
       stateQualitySeries,
       isPlotSeries,
+      hasRenderGaps: hasRenderGaps || hasHeldValues,
+      preserveRecordedPoints,
     });
   });
 

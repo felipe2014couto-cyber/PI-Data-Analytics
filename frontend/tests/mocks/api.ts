@@ -160,6 +160,7 @@ export const apiMock = {
   getDistinctValues: vi.fn().mockResolvedValue([]),
   getNormLimits: vi.fn(),
   timeSeriesQuery: vi.fn(),
+  timeSeriesBoxPlot: vi.fn(),
   productionUnitsAnalyze: vi.fn(),
   timeSeriesCompare: vi.fn(),
   cancelQuery: vi.fn(),
@@ -219,6 +220,7 @@ export function mockApiModule() {
     },
     timeSeriesApi: {
       query: apiMock.timeSeriesQuery,
+      boxplot: apiMock.timeSeriesBoxPlot,
       compare: apiMock.timeSeriesCompare,
       cancelQuery: apiMock.cancelQuery,
     },

@@ -90,6 +90,10 @@ describe("Data visualization page", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     apiMock.visualConfigHistory.mockResolvedValue([]);
+    apiMock.timeSeriesBoxPlot.mockResolvedValue({
+      series: [],
+      query_execution: { source: "raw_sql", duration_ms: 10, total_samples: 0, used_approximate_percentiles: true },
+    });
     apiMock.listEquipments.mockResolvedValue(paginated([equipmentFixture]));
     apiMock.listSections.mockResolvedValue(paginated([sectionFixture]));
     apiMock.listVariableTypes.mockResolvedValue(paginated([variableTypeFixture]));
@@ -379,6 +383,25 @@ describe("Data visualization page", () => {
     expect(screen.queryByTestId("chart-no-data")).not.toBeInTheDocument();
   });
 
+  it("requests the box plot directly and loads the temporal series only when needed", async () => {
+    apiMock.listPiTags.mockResolvedValue(paginated([piTagFixture]));
+    apiMock.piHealth.mockResolvedValue(connectedHealthFixture);
+    apiMock.timeSeriesQuery.mockResolvedValue(TIME_SERIES);
+    renderAt("/analises/visualizacao");
+
+    fireEvent.change(await screen.findByTestId("visualization-select"), { target: { value: "boxplot" } });
+    await submitFirstAvailableTag();
+
+    expect(await screen.findByText("Nenhuma amostra numérica atende aos filtros no período selecionado.")).toBeInTheDocument();
+    expect(apiMock.timeSeriesBoxPlot).toHaveBeenCalledTimes(1);
+    expect(apiMock.timeSeriesBoxPlot).toHaveBeenCalledWith(expect.objectContaining({ tag_ids: [1] }), expect.anything());
+    expect(apiMock.timeSeriesQuery).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByTestId("visualization-select"), { target: { value: "line" } });
+    expect(await screen.findByTestId("numeric-chart")).toBeInTheDocument();
+    expect(apiMock.timeSeriesQuery).toHaveBeenCalledTimes(1);
+  });
+
   it("switches to separate histograms and unit-grouped boxplots without a new query", async () => {
     const tag = { ...piTagFixture, validation_status: "VALID" as const };
     apiMock.listPiTags.mockResolvedValue(paginated([tag]));
@@ -396,6 +419,20 @@ describe("Data visualization page", () => {
         },
         TEXTUAL_SERIES,
       ],
+    });
+    const bucket = {
+      key: "all", label: "Período inteiro", bucket_start: TIME_SERIES.start_time,
+      bucket_end: TIME_SERIES.end_time, count: 2, min: 1.5, lower_whisker: 1.5,
+      q1: 1.75, median: 2, q3: 2.25, upper_whisker: 2.5, max: 2.5, iqr: 0.5,
+      lower_fence: 1, upper_fence: 3, outlier_count: 0, outlier_percentage: 0,
+      outliers: [], outliers_truncated: false,
+    };
+    apiMock.timeSeriesBoxPlot.mockResolvedValue({
+      series: [
+        { ...TIME_SERIES.series[0], buckets: [bucket] },
+        { tag_id: 3, tag_name: "RB3.PRESS", display_name: "Pressão", unit: "bar", buckets: [bucket] },
+      ],
+      query_execution: { source: "raw_sql", duration_ms: 10, total_samples: 4, used_approximate_percentiles: true },
     });
     renderAt("/analises/visualizacao");
     await submitFirstAvailableTag();
@@ -419,10 +456,9 @@ describe("Data visualization page", () => {
     fireEvent.change(screen.getByTestId("visualization-select"), {
       target: { value: "boxplot" },
     });
-    expect(screen.getAllByTestId("boxplot-chart")).toHaveLength(2);
+    expect(await screen.findAllByTestId("boxplot-chart")).toHaveLength(2);
     expect(screen.queryByTestId("histogram-charts")).not.toBeInTheDocument();
-    expect(screen.getByTestId("chart-incompatible-visualization")).toHaveTextContent("Boxplot");
-    expect(screen.getByTestId("query-summary").textContent).toBe(summaryBefore);
+    expect(screen.getByTestId("query-summary")).toHaveTextContent("Amostras reais (Box Plot)");
     expect(apiMock.timeSeriesQuery).toHaveBeenCalledTimes(1);
   });
 
@@ -445,8 +481,8 @@ describe("Data visualization page", () => {
     fireEvent.change(screen.getByTestId("visualization-select"), {
       target: { value: "boxplot" },
     });
-    expect(screen.queryByTestId("boxplot-charts")).not.toBeInTheDocument();
-    expect(screen.getByTestId("chart-incompatible-visualization")).toHaveTextContent("Boxplot");
+    expect(await screen.findByText("Nenhuma amostra numérica atende aos filtros no período selecionado.")).toBeInTheDocument();
+    expect(screen.queryByTestId("boxplot-chart")).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId("visualization-select"), {
       target: { value: "scatter" },
     });

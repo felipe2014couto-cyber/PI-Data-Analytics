@@ -4,7 +4,7 @@ import { visualConfigurationsApi } from "../api";
 import { ApiError } from "../api/http";
 import type { VisualConfiguration, VisualConfigurationDocument, VisualConfigurationVersion } from "../types";
 
-interface Props { document: VisualConfigurationDocument; onOpen: (document: VisualConfigurationDocument) => void; }
+interface Props { document: VisualConfigurationDocument; onOpen: (document: VisualConfigurationDocument) => void; hideDraftStatus?: boolean; }
 type NameAction = "create" | "rename" | null;
 
 const openDocument = (document: VisualConfiguration["document"], onOpen: Props["onOpen"]) => {
@@ -12,7 +12,7 @@ const openDocument = (document: VisualConfiguration["document"], onOpen: Props["
   onOpen(document);
 };
 
-export function VisualConfigurationsPanel({ document, onOpen }: Props) {
+export function VisualConfigurationsPanel({ document, onOpen, hideDraftStatus = false }: Props) {
   const [items, setItems] = useState<VisualConfiguration[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
@@ -105,8 +105,8 @@ export function VisualConfigurationsPanel({ document, onOpen }: Props) {
   const isDirty = Boolean(opened && openedSnapshotRef.current && openedSnapshotRef.current !== JSON.stringify(document));
 
   return <div className="visual-config-control" data-testid="visual-config-control">
+    <Form.Label htmlFor="visual-config-select" className="visual-config-control__label">Configuração:</Form.Label>
     <div className="visual-config-control__main">
-      <Form.Label htmlFor="visual-config-select" className="mb-0 text-nowrap">Configuração:</Form.Label>
       <Form.Select id="visual-config-select" size="sm" data-testid="visual-config-select" value={selectedId} onChange={(event) => selectConfiguration(event.target.value)} aria-label="Configuração visual salva">
         <option value="">Selecione</option>{items.map((item) => <option key={item.id} value={item.id}>{item.name} (v{item.current_version})</option>)}
       </Form.Select>
@@ -131,23 +131,24 @@ export function VisualConfigurationsPanel({ document, onOpen }: Props) {
     </div>
     {opened ? (
       <small className="visual-config-control__current d-flex align-items-center gap-1 flex-wrap" data-testid="visual-config-current-status">
-        <span className={`badge ${isDirty ? "bg-warning text-dark" : "bg-success"}`}>
+        <span className={isDirty ? "text-warning-emphasis fw-medium" : "text-success fw-medium"}>
           {isDirty ? "Rascunho com alterações" : "Configuração salva"}
         </span>
+        <span className="text-muted">|</span>
         <span>Aberta: {opened.name}, versão {opened.version}</span>
-        {isDirty ? <span className="text-muted small">(alterações não salvas)</span> : null}
+        {isDirty ? <span className="text-muted">(alterações não salvas)</span> : null}
       </small>
     ) : selected ? (
       <small className="visual-config-control__current d-flex align-items-center gap-1 flex-wrap" data-testid="visual-config-current-status">
-        <span className="badge bg-secondary">Rascunho atual</span>
+        <span>Rascunho atual</span>
+        <span className="text-muted">|</span>
         <span>Selecionada: {selected.name}, versão {selectedVersion ?? selected.current_version}</span>
       </small>
-    ) : (
+    ) : !hideDraftStatus ? (
       <small className="visual-config-control__current text-muted d-flex align-items-center gap-1" data-testid="visual-config-current-status">
-        <span className="badge bg-secondary">Rascunho</span>
-        <span>Estado: Rascunho atual (não salvo)</span>
+        <span>Rascunho atual (não salvo)</span>
       </small>
-    )}
+    ) : null}
     {error ? <Alert variant="danger" className="visual-config-control__feedback">{error}</Alert> : null}
     {message ? <Alert variant="success" className="visual-config-control__feedback">{message}</Alert> : null}
 

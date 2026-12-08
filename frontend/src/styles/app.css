@@ -207,6 +207,22 @@ body {
   font-size: 0.85rem;
 }
 
+.app-topbar__user {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-weight: 500;
+  color: #212529;
+}
+
+.app-topbar__status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: #198754;
+  flex-shrink: 0;
+}
+
 .app-content {
   padding: 1.5rem;
   flex: 1;
@@ -223,14 +239,37 @@ body {
 
 .page-header {
   display: grid;
-  grid-template-columns: minmax(220px, auto) minmax(280px, 1fr) auto;
-  gap: 1rem;
+  grid-template-columns: minmax(220px, auto) minmax(0, 1fr) auto;
   align-items: center;
+  gap: 1.5rem;
   margin-bottom: 1.25rem;
 }
 
-.page-header__center { justify-self: center; min-width: 0; }
-.page-header__actions { display: flex; gap: 0.5rem; flex-wrap: wrap; justify-content: flex-end; }
+.page-header--toolbar {
+  background-color: #ffffff;
+  border-bottom: 1px solid var(--piad-border);
+  margin: -1.5rem -1.5rem 1.25rem;
+  padding: 0.85rem 1.5rem;
+}
+
+.page-header__heading {
+  border-left: 4px solid var(--piad-navy);
+  padding-left: 0.85rem;
+  padding-top: 0.1rem;
+  padding-bottom: 0.1rem;
+}
+
+.page-header__center {
+  min-width: 0;
+  justify-self: start;
+}
+
+.page-header__actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
 
 .page-header__title {
   font-size: 1.35rem;
@@ -246,8 +285,9 @@ body {
 }
 
 .visual-config-control { min-width: 0; position: relative; }
+.visual-config-control__label { display: block; font-size: 0.8rem; color: #495057; margin-bottom: 0.25rem; }
 .visual-config-control__main { display: flex; align-items: center; gap: 0.4rem; }
-.visual-config-control__main .form-select { width: min(240px, 32vw); min-width: 150px; }
+.visual-config-control__main .form-select { width: min(300px, 28vw); min-width: 170px; }
 .visual-config-control__main .visual-config-control__version { width: 72px; min-width: 72px; }
 .visual-config-control__icon { width: 32px; height: 31px; padding: 0; flex: 0 0 auto; }
 .visual-config-control__menu::after { display: none; }
@@ -264,7 +304,7 @@ body {
 .visual-config-search__result small { white-space: nowrap; }
 
 @media (max-width: 1199.98px) {
-  .page-header { grid-template-columns: minmax(220px, 1fr) auto; }
+  .page-header { grid-template-columns: minmax(220px, 1fr) auto; gap: 1rem; }
   .page-header__center { grid-column: 1 / -1; grid-row: 2; justify-self: start; }
 }
 

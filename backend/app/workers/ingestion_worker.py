@@ -36,6 +36,7 @@ from app.database.session import SessionLocal
 from app.integrations.pi.manager import get_pi_data_provider
 from app.models.pi_tag import PiTag
 from app.models.postgres import PiIngestionState, PiSample
+from app.services.recorded_sample_reconciliation import delete_missing_recorded_samples
 from app.services.coverage_service import CoverageService
 from app.services.cep_limit_history import needs_limit_seed, retain_boundary_seed
 
@@ -583,6 +584,10 @@ async def _reconcile_recent(
                 )
                 with SessionLocal() as tx:
                     _persist_points(tx, tag_id, points, "RECORDED")
+                    delete_missing_recorded_samples(
+                        tx, tag_id, interval_start, limit,
+                        [point.timestamp.astimezone(timezone.utc) for point in points],
+                    )
                     CoverageService.record_coverage(
                         tx, tag_id, interval_start, limit, "RECORDED", None,
                         status="COMPLETE" if points else "EMPTY_CONFIRMED", pi_web_id=web_id,

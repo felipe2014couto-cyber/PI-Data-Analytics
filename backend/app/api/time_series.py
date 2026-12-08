@@ -4,21 +4,26 @@ from __future__ import annotations
 import asyncio
 import gzip
 import logging
+import math
 import time
 import uuid
-from datetime import datetime
-from typing import List, Optional, Union
+from datetime import datetime, timezone as dt_timezone
+from typing import Any, List, Literal, Optional, Tuple, Union
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.routing import APIRoute
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from sqlalchemy.orm import Session
 
 from app.api.deps import (
+    get_db_session,
     get_db_time_series_service,
     get_query_registry_dep,
 )
 from app.core.config import get_settings
 from app.core.exceptions import HistoricalDataNotLoadedError, QueryCancelledError, QueryLimitExceededError
+from app.schemas.boxplot import BoxPlotRequest, BoxPlotResponse
 from app.schemas.pi import (
     ComparisonContextResult,
     ComparisonMetadata,
@@ -28,9 +33,11 @@ from app.schemas.pi import (
     TimeSeriesMode,
     TimeSeriesRequest,
 )
+from app.services.boxplot_service import BoxPlotService
 from app.services.cache import VisualCache, WebIdCache
 from app.services.database_time_series_service import DatabaseTimeSeriesService
 from app.services.query_registry import QueryRegistry, get_query_registry
+from app.utils.xlsx import WorkbookSheet, build_xlsx_bytes
 
 logger = logging.getLogger("pi_analytics_data.api.time_series")
 
@@ -39,7 +46,7 @@ class HistoricalQueryRoute(APIRoute):
 
     def get_route_handler(self):
         handler = super().get_route_handler()
-        if self.name not in {"get_time_series", "compare_time_series"}:
+        if self.name not in {"get_time_series", "compare_time_series", "get_boxplot_stats"}:
             return handler
 
         async def compressed(request: Request):
@@ -343,19 +350,107 @@ async def compare_time_series(
         await registry.unregister(qid)
 
 
-@router.post("/export", summary="Exportar CSV completo por streaming")
-async def export_time_series_csv(
-    tag_ids: List[Union[int, str]] = Query(
-        ...,
-        description="IDs das tags. Aceita parametros repetidos ou CSV.",
-    ),
-    start_time: str = Query(..., description="Inicio do periodo (ISO 8601)."),
-    end_time: str = Query(..., description="Fim do periodo (ISO 8601)."),
-    mode: TimeSeriesMode = Query("recorded"),
-    interval: Optional[str] = Query(None),
-    max_count: Optional[int] = Query(None, ge=1, le=1_000_000),
-    db_service: DatabaseTimeSeriesService = Depends(get_db_time_series_service),
-):
+def _safe_zoneinfo(tz_name: str) -> Any:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return dt_timezone.utc
+
+
+def _format_local_timestamp(ts: datetime, tz_name: str) -> str:
+    return ts.astimezone(_safe_zoneinfo(tz_name)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return ""
+        return str(value).replace(".", ",")
+    text = str(value)
+    if any(ch in text for ch in (";", ",", '"', "\n", "\r")):
+        return '"' + text.replace('"', '""') + '"'
+    return text
+
+
+def _infer_value_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "string"
+
+
+def _unique_series_column_labels(result: TimeSeries) -> List[str]:
+    base_labels = [
+        f"{s.display_name} ({s.unit})" if s.unit else (s.display_name or s.tag_name)
+        for s in result.series
+    ]
+    counts: dict[str, int] = {}
+    for label in base_labels:
+        counts[label] = counts.get(label, 0) + 1
+    resolved: List[str] = []
+    for idx, label in enumerate(base_labels):
+        if counts[label] > 1:
+            resolved.append(f"{label} [{result.series[idx].tag_name}]")
+        else:
+            resolved.append(label)
+    return resolved
+
+
+def _build_wide_export_table(
+    result: TimeSeries,
+    tz_name: str,
+) -> Tuple[List[str], List[List[Any]]]:
+    series_labels = _unique_series_column_labels(result)
+    headers = ["timestamp_utc", "timestamp_local", *series_labels]
+
+    filtered_points_per_series = [
+        sorted(
+            (p for p in s.points if not p.is_render_sentinel and not p.is_boundary_seed),
+            key=lambda p: p.timestamp,
+        )
+        for s in result.series
+    ]
+
+    all_timestamps = sorted(
+        {p.timestamp for pts in filtered_points_per_series for p in pts}
+    )
+    pointers = [0] * len(filtered_points_per_series)
+    last_values: List[Any] = [None] * len(filtered_points_per_series)
+    rows: List[List[Any]] = []
+
+    for ts in all_timestamps:
+        for idx, pts in enumerate(filtered_points_per_series):
+            while pointers[idx] < len(pts) and pts[pointers[idx]].timestamp <= ts:
+                last_values[idx] = pts[pointers[idx]].value
+                pointers[idx] += 1
+        rows.append([ts.isoformat(), _format_local_timestamp(ts, tz_name), *last_values])
+
+    return headers, rows
+
+
+async def _fetch_export_series(
+    *,
+    tag_ids: List[Union[int, str]],
+    start_time: str,
+    end_time: str,
+    mode: TimeSeriesMode,
+    interval: Optional[str],
+    max_count: Optional[int],
+    section_id: Optional[int],
+    analysis_filters: Optional[str],
+    filter_rules: Optional[str],
+    quality_filter: Optional[str],
+    timezone: str,
+    ignore_bad_quality: bool,
+    db_service: DatabaseTimeSeriesService,
+) -> TimeSeries:
     ids = _normalize_tag_ids(tag_ids)
 
     if len(ids) > 10:
@@ -371,23 +466,197 @@ async def export_time_series_csv(
             detail=f"Periodo maximo de {max_days} dias excedido.",
         )
 
-    result = await db_service.fetch_time_series(TimeSeriesRequest(
+    return await db_service.fetch_time_series(TimeSeriesRequest(
         tag_ids=ids,
         start_time=parsed_start,
         end_time=parsed_end,
         mode=mode,
         interval=interval,
         max_count=max_count,
-    ))
+        section_id=section_id,
+        analysis_filters=analysis_filters,
+        filter_rules=filter_rules,
+        quality_filter=quality_filter,
+        timezone=timezone,
+        ignore_bad_quality=ignore_bad_quality,
+    ), enforce_visual_limit=False)
+
+
+@router.post("/export", summary="Exportar CSV completo por streaming")
+async def export_time_series_csv(
+    tag_ids: List[Union[int, str]] = Query(
+        ...,
+        description="IDs das tags. Aceita parametros repetidos ou CSV.",
+    ),
+    start_time: str = Query(..., description="Inicio do periodo (ISO 8601)."),
+    end_time: str = Query(..., description="Fim do periodo (ISO 8601)."),
+    mode: TimeSeriesMode = Query("recorded"),
+    interval: Optional[str] = Query(None),
+    max_count: Optional[int] = Query(None, ge=1, le=1_000_000),
+    section_id: Optional[int] = Query(None),
+    analysis_filters: Optional[str] = Query(None),
+    filter_rules: Optional[str] = Query(None),
+    quality_filter: Optional[str] = Query(None),
+    timezone: str = Query("America/Sao_Paulo"),
+    ignore_bad_quality: bool = Query(False),
+    layout: Literal["wide", "long"] = Query("wide"),
+    db_service: DatabaseTimeSeriesService = Depends(get_db_time_series_service),
+):
+    result = await _fetch_export_series(
+        tag_ids=tag_ids,
+        start_time=start_time,
+        end_time=end_time,
+        mode=mode,
+        interval=interval,
+        max_count=max_count,
+        section_id=section_id,
+        analysis_filters=analysis_filters,
+        filter_rules=filter_rules,
+        quality_filter=quality_filter,
+        timezone=timezone,
+        ignore_bad_quality=ignore_bad_quality,
+        db_service=db_service,
+    )
 
     async def rows():
-        yield "tag_id,tag_name,timestamp,value,good,questionable,substituted\n"
+        if layout == "wide" and not (
+            result.query_execution and result.query_execution.strategy == "timescaledb_recorded"
+        ):
+            headers, table_rows = _build_wide_export_table(result, timezone)
+            yield "\ufeff" + ";".join(_csv_cell(h) for h in headers) + "\n"
+            for row in table_rows:
+                yield ";".join(_csv_cell(v) for v in row) + "\n"
+            return
+
+        yield (
+            "\ufefftimestamp_utc;timestamp_local;tag_id;tag_name;display_name;"
+            "equipment;section;variable_type;unit;value;value_type;good;questionable;substituted\n"
+        )
         for series in result.series:
             for point in series.points:
-                value = "" if point.value is None else str(point.value).replace('"', '""')
-                yield f'{series.tag_id},"{series.tag_name}",{point.timestamp.isoformat()},"{value}",{point.good},{point.questionable},{point.substituted}\n'
+                if point.is_render_sentinel or point.is_boundary_seed:
+                    continue
+                vals = [
+                    point.timestamp.isoformat(),
+                    _format_local_timestamp(point.timestamp, timezone),
+                    series.tag_id,
+                    series.tag_name,
+                    series.display_name,
+                    series.equipment or "",
+                    series.section or "",
+                    series.variable_type or "",
+                    series.unit or "",
+                    point.value,
+                    _infer_value_type(point.value),
+                    point.good,
+                    point.questionable,
+                    point.substituted,
+                ]
+                yield ";".join(_csv_cell(v) for v in vals) + "\n"
 
-    return StreamingResponse(rows(), media_type="text/csv", headers={
+    return StreamingResponse(rows(), media_type="text/csv; charset=utf-8", headers={
         "Content-Disposition": "attachment; filename=exportacao_historica_timescaledb.csv",
         "X-Accel-Buffering": "no",
     })
+
+
+@router.post("/export-xlsx", summary="Exportar Excel (.xlsx) com uma aba por variavel e consolidado")
+async def export_time_series_xlsx(
+    tag_ids: List[Union[int, str]] = Query(
+        ...,
+        description="IDs das tags. Aceita parametros repetidos ou CSV.",
+    ),
+    start_time: str = Query(..., description="Inicio do periodo (ISO 8601)."),
+    end_time: str = Query(..., description="Fim do periodo (ISO 8601)."),
+    mode: TimeSeriesMode = Query("recorded"),
+    interval: Optional[str] = Query(None),
+    max_count: Optional[int] = Query(None, ge=1, le=500_000),
+    section_id: Optional[int] = Query(None),
+    analysis_filters: Optional[str] = Query(None),
+    filter_rules: Optional[str] = Query(None),
+    quality_filter: Optional[str] = Query(None),
+    timezone: str = Query("America/Sao_Paulo"),
+    ignore_bad_quality: bool = Query(False),
+    db_service: DatabaseTimeSeriesService = Depends(get_db_time_series_service),
+):
+    result = await _fetch_export_series(
+        tag_ids=tag_ids,
+        start_time=start_time,
+        end_time=end_time,
+        mode=mode,
+        interval=interval,
+        max_count=max_count if max_count is not None else 500_000,
+        section_id=section_id,
+        analysis_filters=analysis_filters,
+        filter_rules=filter_rules,
+        quality_filter=quality_filter,
+        timezone=timezone,
+        ignore_bad_quality=ignore_bad_quality,
+        db_service=db_service,
+    )
+
+    wide_headers, wide_rows = _build_wide_export_table(result, timezone)
+    sheets: List[WorkbookSheet] = [
+        WorkbookSheet(name="Consolidado", headers=wide_headers, rows=wide_rows)
+    ]
+
+    series_headers = (
+        "timestamp_utc",
+        "timestamp_local",
+        "tag_id",
+        "tag_name",
+        "display_name",
+        "equipment",
+        "section",
+        "variable_type",
+        "unit",
+        "value",
+        "value_type",
+        "good",
+        "questionable",
+        "substituted",
+    )
+    for series in result.series:
+        sheet_title = (
+            f"{series.display_name} ({series.unit})"
+            if series.unit
+            else (series.display_name or series.tag_name)
+        )
+        series_rows = [
+            (
+                point.timestamp.isoformat(),
+                _format_local_timestamp(point.timestamp, timezone),
+                series.tag_id,
+                series.tag_name,
+                series.display_name,
+                series.equipment or "",
+                series.section or "",
+                series.variable_type or "",
+                series.unit or "",
+                point.value,
+                _infer_value_type(point.value),
+                point.good,
+                point.questionable,
+                point.substituted,
+            )
+            for point in series.points
+            if not point.is_render_sentinel and not point.is_boundary_seed
+        ]
+        sheets.append(WorkbookSheet(name=sheet_title, headers=series_headers, rows=series_rows))
+
+    content = await asyncio.to_thread(build_xlsx_bytes, sheets)
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": "attachment; filename=exportacao_historica_timescaledb.xlsx",
+        },
+    )
+
+
+@router.post("/boxplot", response_model=BoxPlotResponse, summary="Calcular estatisticas de Box Plot no servidor")
+async def get_boxplot_stats(
+    payload: BoxPlotRequest,
+    db: Session = Depends(get_db_session),
+) -> BoxPlotResponse:
+    return await asyncio.to_thread(BoxPlotService(db).compute, payload)

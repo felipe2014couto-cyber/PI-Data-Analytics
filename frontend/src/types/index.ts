@@ -706,6 +706,7 @@ export interface TimeSeriesPoint {
   is_gapfilled?: boolean;
   is_render_sentinel?: boolean;
   is_boundary_seed?: boolean;
+  valid_until?: string | null;
   has_previous_value?: boolean | null;
   good: boolean;
   questionable: boolean;
@@ -875,6 +876,7 @@ export interface TimeSeriesComparison {
   };
 }
 
+export type BoxPlotGroupBy = "none" | "day" | "week" | "month" | "quarter";
 
 export interface BoxPlotQualityFilter {
   exclude_bad: boolean;
@@ -895,6 +897,68 @@ export interface BoxPlotFilterRule {
   start_time?: string;
   end_time?: string;
   timezone?: string;
+}
+
+export interface BoxPlotRequest {
+  tag_ids: number[];
+  start_time: string;
+  end_time: string;
+  group_by: BoxPlotGroupBy;
+  ignore_bad_quality: boolean;
+  timezone?: string;
+  section_id?: number;
+  analysis_filters?: DynamicAnalysisFilter[];
+  quality_filter?: BoxPlotQualityFilter;
+  filter_rules?: BoxPlotFilterRule[];
+  max_outliers_per_bucket?: number;
+}
+
+export interface BoxPlotBucket {
+  key: string;
+  label: string;
+  bucket_start: string;
+  bucket_end: string;
+  count: number;
+  min: number;
+  lower_whisker: number;
+  q1: number;
+  median: number;
+  q3: number;
+  upper_whisker: number;
+  max: number;
+  mean: number | null;
+  stddev: number | null;
+  iqr: number;
+  lower_fence: number;
+  upper_fence: number;
+  outlier_count: number;
+  outlier_percentage: number;
+  outliers: number[];
+  outliers_truncated: boolean;
+}
+
+export interface BoxPlotSeries {
+  tag_id: number;
+  tag_name: string;
+  display_name: string;
+  unit: string | null;
+  buckets: BoxPlotBucket[];
+}
+
+export interface BoxPlotExecutionMetadata {
+  source: "cagg_daily" | "raw_sql" | "sqlite_fallback" | "mixed";
+  duration_ms: number;
+  used_approximate_percentiles: boolean;
+  total_samples: number;
+}
+
+export interface BoxPlotResponse {
+  start_time: string;
+  end_time: string;
+  group_by: BoxPlotGroupBy;
+  timezone: string;
+  series: BoxPlotSeries[];
+  query_execution: BoxPlotExecutionMetadata;
 }
 
 // Phase 5.4 – Advanced filter types

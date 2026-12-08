@@ -123,7 +123,7 @@ function Sidebar({ open, onClose, role, dashboards }: { open: boolean; onClose: 
   );
 }
 
-function Topbar({ onToggleSidebar, pageTitle, username, onLogout, onPassword }: { onToggleSidebar: () => void; pageTitle: string; username: string; onLogout: () => void; onPassword: () => void }) {
+function Topbar({ onToggleSidebar, username, onLogout, onPassword }: { onToggleSidebar: () => void; pageTitle: string; username: string; onLogout: () => void; onPassword: () => void }) {
   return (
     <header className="app-topbar">
       <div className="d-flex align-items-center gap-2">
@@ -135,13 +135,15 @@ function Topbar({ onToggleSidebar, pageTitle, username, onLogout, onPassword }: 
         >
           <i className="bi bi-list" />
         </button>
-        <div>
-          <div className="app-topbar__title">{pageTitle}</div>
-          <div className="app-topbar__subtitle">{APP_NAME}</div>
-        </div>
+        <div className="app-topbar__title">{APP_NAME}</div>
       </div>
       <div className="d-flex align-items-center gap-2 small">
-        <span>{username}</span><Button size="sm" variant="outline-secondary" onClick={onPassword}>Alterar senha</Button><Button size="sm" variant="outline-danger" onClick={onLogout}>Sair</Button>
+        <span className="app-topbar__user">
+          <span className="app-topbar__status-dot" aria-hidden="true" />
+          {username}
+        </span>
+        <Button size="sm" variant="outline-secondary" onClick={onPassword}>Alterar senha</Button>
+        <Button size="sm" variant="outline-danger" onClick={onLogout}>Sair</Button>
       </div>
     </header>
   );

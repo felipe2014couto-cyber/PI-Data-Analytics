@@ -60,8 +60,6 @@ export default function App() {
           </Route>
           <Route element={<ProtectedRoute roles={["superadmin", "admin", "operator", "user"]} />}>
           <Route path="analises/tabelas" element={<DatabaseTablesAnalysisPage />} />
-          </Route>
-          <Route element={<ProtectedRoute roles={["superadmin", "operator", "user"]} />}>
           <Route path="analises/visualizacao" element={<DataVisualizationPage />} />
           <Route path="analises/cep" element={<CepAnalysisPage />} />
           <Route path="analises/kanban" element={<KanbanPage />} />

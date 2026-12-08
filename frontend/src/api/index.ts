@@ -3,6 +3,8 @@ import type { DashboardItem } from "../utils/dashboardMenu";
 import type {
   BoxPlotFilterRule,
   BoxPlotQualityFilter,
+  BoxPlotRequest,
+  BoxPlotResponse,
   ClassificationTag,
   Equipment,
   EquipmentCreate,
@@ -396,6 +398,9 @@ export const timeSeriesApi = {
   compare(params: TimeSeriesComparisonRequest, signal?: AbortSignal) {
     return httpClient.post<TimeSeriesComparison>("/time-series/comparison", params, signal);
   },
+  boxplot(params: BoxPlotRequest, signal?: AbortSignal) {
+    return httpClient.post<BoxPlotResponse>("/time-series/boxplot", params, signal);
+  },
   query(
     params: {
       tag_ids: number[];
@@ -450,10 +455,24 @@ export const timeSeriesApi = {
       end_time: string;
       mode?: TimeSeriesMode;
       interval?: string;
+      section_id?: number;
+      analysis_filters?: DynamicAnalysisFilter[];
+      filter_rules?: BoxPlotFilterRule[];
+      quality_filter?: BoxPlotQualityFilter;
+      timezone?: string;
+      ignore_bad_quality?: boolean;
+      layout?: "wide" | "long";
     },
     signal?: AbortSignal,
   ) {
     const query: Record<string, unknown> = {
+      section_id: params.section_id,
+      analysis_filters: params.analysis_filters && params.analysis_filters.length > 0 ? JSON.stringify(params.analysis_filters) : undefined,
+      filter_rules: params.filter_rules && params.filter_rules.length > 0 ? JSON.stringify(params.filter_rules) : undefined,
+      quality_filter: params.quality_filter ? JSON.stringify(params.quality_filter) : undefined,
+      timezone: params.timezone,
+      ignore_bad_quality: params.ignore_bad_quality,
+      layout: params.layout,
       tag_ids: params.tag_ids,
       start_time: params.start_time,
       end_time: params.end_time,
@@ -461,6 +480,41 @@ export const timeSeriesApi = {
       interval: params.interval,
     };
     const url = httpClient.buildUrl("/time-series/export", query);
+    const csrf = document.cookie.split("; ").find((entry) => entry.startsWith("pads_csrf="))?.split("=").slice(1).join("=");
+    return fetch(url, { method: "POST", signal, credentials: "include", headers: csrf ? { "X-CSRF-Token": decodeURIComponent(csrf) } : undefined });
+  },
+  exportXlsx(
+    params: {
+      tag_ids: number[];
+      start_time: string;
+      end_time: string;
+      mode?: TimeSeriesMode;
+      interval?: string;
+      max_count?: number;
+      section_id?: number;
+      analysis_filters?: DynamicAnalysisFilter[];
+      filter_rules?: BoxPlotFilterRule[];
+      quality_filter?: BoxPlotQualityFilter;
+      timezone?: string;
+      ignore_bad_quality?: boolean;
+    },
+    signal?: AbortSignal,
+  ) {
+    const query: Record<string, unknown> = {
+      section_id: params.section_id,
+      analysis_filters: params.analysis_filters && params.analysis_filters.length > 0 ? JSON.stringify(params.analysis_filters) : undefined,
+      filter_rules: params.filter_rules && params.filter_rules.length > 0 ? JSON.stringify(params.filter_rules) : undefined,
+      quality_filter: params.quality_filter ? JSON.stringify(params.quality_filter) : undefined,
+      timezone: params.timezone,
+      ignore_bad_quality: params.ignore_bad_quality,
+      max_count: params.max_count,
+      tag_ids: params.tag_ids,
+      start_time: params.start_time,
+      end_time: params.end_time,
+      mode: params.mode,
+      interval: params.interval,
+    };
+    const url = httpClient.buildUrl("/time-series/export-xlsx", query);
     const csrf = document.cookie.split("; ").find((entry) => entry.startsWith("pads_csrf="))?.split("=").slice(1).join("=");
     return fetch(url, { method: "POST", signal, credentials: "include", headers: csrf ? { "X-CSRF-Token": decodeURIComponent(csrf) } : undefined });
   },

@@ -25,7 +25,7 @@ from time import perf_counter
 from typing import Any, Iterable
 from uuid import uuid4
 
-from sqlalchemy import DateTime, and_, any_, bindparam, case, delete, func, literal, or_, select, text, update
+from sqlalchemy import and_, bindparam, case, func, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -33,6 +33,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from app.core.config import settings
 from app.database.session import SessionLocal
 from app.integrations.pi.errors import PiIntegrationError
+from app.services.recorded_sample_reconciliation import delete_missing_recorded_samples
 from app.services.pi_service import PiService
 from app.integrations.pi.manager import get_pi_data_provider
 from app.models.pi_tag import PiTag
@@ -383,25 +384,6 @@ def _upsert_backfill_samples(db, tag_id: int, mode: str, points: list[Any]) -> N
         ))
 
 
-def _delete_missing_samples(db, tag_id: int, start: datetime, end: datetime, timestamps: list[datetime]) -> None:
-    conditions = [
-        PiSample.tag_id == tag_id,
-        PiSample.source_mode == "RECORDED",
-        PiSample.ts >= start,
-        PiSample.ts < end,
-    ]
-    if timestamps:
-        if db.get_bind().dialect.name == "postgresql":
-            archived = bindparam("archived", timestamps, type_=ARRAY(DateTime(timezone=True)))
-            conditions.append(~(PiSample.ts == any_(archived)))
-        else:
-            conditions.append(PiSample.ts.not_in(timestamps))
-    # Avoid a DELETE on compressed history when the archive still has every event.
-    missing = select(PiSample.ts).where(*conditions).limit(1)
-    if db.execute(missing).first() is not None:
-        db.execute(delete(PiSample).where(*conditions).execution_options(synchronize_session=False))
-
-
 async def backfill_tag_interval(
     tag_id: int,
     start: datetime,
@@ -620,7 +602,7 @@ async def backfill_tag_interval(
                         and max_count is not None
                         and had_prior_coverage
                     ):
-                        _delete_missing_samples(db, tag_id, start, end, archived_timestamps)
+                        delete_missing_recorded_samples(db, tag_id, start, end, archived_timestamps)
                     CoverageService.record_coverage(
                         db, tag_id, start, end, mode, interval_seconds,
                         status="COMPLETE" if archived_timestamps else "EMPTY_CONFIRMED",
@@ -759,18 +741,33 @@ async def _resume_job_to_completion(
     advanced_any = False
     turn_start: datetime | None = None
     while True:
+        retry_delay = 0.0
         with SessionLocal() as db:
             job = db.get(PiBackfillJob, job_id)
             if job is None or job.status not in ("PENDING", "RUNNING"):
                 return advanced_any
             if focused and job.stage != "FOCUS":
                 return advanced_any
-            if job.next_attempt_at is not None and _as_utc(job.next_attempt_at) > _now():
-                return advanced_any
+            if job.next_attempt_at is not None:
+                retry_delay = (_as_utc(job.next_attempt_at) - _now()).total_seconds()
             if turn_start is None:
                 turn_start = _job_cursor(job)
+        if retry_delay > 0:
+            if not focused:
+                return advanced_any
+            await asyncio.sleep(min(retry_delay, 10))
+            continue
         ok = await _resume_job_by_id(job_id, semaphore, explicit=explicit)
         if not ok:
+            if focused:
+                with SessionLocal() as db:
+                    job = db.get(PiBackfillJob, job_id)
+                    if (
+                        job is not None and job.status == "PENDING" and job.stage == "FOCUS"
+                        and job.next_attempt_at is not None
+                        and _as_utc(job.next_attempt_at) > _now()
+                    ):
+                        continue
             break
         advanced_any = True
         with SessionLocal() as db:
@@ -854,20 +851,24 @@ async def _run_admin_jobs() -> bool:
     processed = False
     active: dict[asyncio.Task[bool], int] = {}
     focused_task: asyncio.Task[bool] | None = None
-    stalled: set[int] = set()
+    retry_after: dict[int, float] = {}
     next_lease_sweep = perf_counter() + LEASE_SWEEP_SECONDS
     try:
         while True:
             if perf_counter() >= next_lease_sweep:
-                stalled.difference_update(_recover_expired_leases())
+                for job_id in _recover_expired_leases():
+                    retry_after.pop(job_id, None)
                 next_lease_sweep = perf_counter() + LEASE_SWEEP_SECONDS
+            now = perf_counter()
+            retry_after = {job_id: deadline for job_id, deadline in retry_after.items() if deadline > now}
             free = concurrency - len(active)
             if free:
-                excluded = stalled.union(active.values())
+                excluded = set(retry_after).union(active.values())
                 with SessionLocal() as db:
                     eligible = select(PiBackfillJob.id).where(
                         PiBackfillJob.round_name.is_(None),
                         PiBackfillJob.mode == "RECORDED",
+                        PiBackfillJob.interval_seconds.is_(None),
                         PiBackfillJob.status == "PENDING",
                         PiBackfillJob.id.not_in(excluded),
                         or_(PiBackfillJob.next_attempt_at.is_(None), PiBackfillJob.next_attempt_at <= _now()),
@@ -892,20 +893,25 @@ async def _run_admin_jobs() -> bool:
                     active[task] = job_id
             if not active:
                 return processed
+            wake_at = min([next_lease_sweep, *retry_after.values()]) if free else next_lease_sweep
             done, _ = await asyncio.wait(
                 active,
-                timeout=max(0, next_lease_sweep - perf_counter()),
+                timeout=max(0, wake_at - perf_counter()),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in done:
                 job_id = active.pop(task)
                 if task is focused_task:
                     focused_task = None
-                if task.result():
+                try:
+                    advanced = task.result()
+                except Exception:
+                    logger.exception("backfill_admin_task_failed job_id=%s", job_id)
+                    advanced = False
+                if advanced:
                     processed = True
                 else:
-                    # Retry eligibility is checked again on the next worker cycle.
-                    stalled.add(job_id)
+                    retry_after[job_id] = perf_counter() + 10
     finally:
         for task in active:
             task.cancel()

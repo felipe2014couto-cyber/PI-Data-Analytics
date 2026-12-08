@@ -19,6 +19,7 @@ _CAGGS = (
     (300, "pi_recorded_plot_5m"),
     (3600, "pi_recorded_plot_hourly"),
     (86400, "pi_recorded_plot_daily"),
+    (86400, "pi_recorded_stats_daily"),
 )
 _CAGG_RETENTION_DAYS: dict[str, int] = {
     "pi_recorded_plot_10s": 30,

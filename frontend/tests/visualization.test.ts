@@ -853,6 +853,59 @@ describe("numeric value preservation", () => {
 });
 
 describe("render-only discontinuity sentinels", () => {
+  it("shows the active thickness at the marker until the rejected event", () => {
+    const recorded = "2026-11-29T00:21:19Z";
+    const marker = "2026-11-29T01:15:28Z";
+    const rejected = "2026-11-29T02:17:32Z";
+    const chart = buildChartData({
+      ...sampleTimeSeries,
+      series: [{
+        ...sampleTimeSeries.series[0],
+        data_type: "REAL",
+        points: [
+          { timestamp: recorded, value: 4, valid_until: rejected, good: true, questionable: false, substituted: false },
+          { timestamp: rejected, value: null, is_render_sentinel: true, good: false, questionable: false, substituted: false },
+        ],
+      }],
+    }, { ignoreBadQuality: true });
+    const series = chart.series[0];
+
+    expect(series.points).toEqual([
+      [Date.parse(recorded), 4],
+      [Date.parse(rejected) - 1, 4],
+      [Date.parse(rejected), null],
+    ]);
+    expect(series.numeric).toBe(1);
+    expect(resolveNumericCursorValue(series.points, Date.parse(marker), series.step, series.qualitySeries))
+      .toEqual({ value: 4, source: "STEP_STATE" });
+    expect(resolveNumericCursorValue(series.points, Date.parse(rejected), series.step).value).toBeNull();
+  });
+
+  it("breaks repeated categorical states at rejected intervals", () => {
+    const start = "2026-07-15T00:00:00Z";
+    const gap = "2026-07-15T00:01:00Z";
+    const resumed = "2026-07-15T00:02:00Z";
+    const chart = buildChartData({
+      ...sampleTimeSeries,
+      end_time: "2026-07-15T00:03:00Z",
+      series: [{
+        ...sampleTimeSeries.series[0],
+        data_type: "STRING",
+        points: [
+          { timestamp: start, value: "ON", good: true, questionable: false, substituted: false },
+          { timestamp: gap, value: null, good: false, questionable: false, substituted: false, is_render_sentinel: true },
+          { timestamp: resumed, value: "ON", good: true, questionable: false, substituted: false },
+        ],
+      }],
+    }, { ignoreBadQuality: true, extendLastState: false });
+
+    expect(chart.series[0].statePoints).toEqual([
+      [Date.parse(start), 0],
+      [Date.parse(gap), null],
+      [Date.parse(resumed), 0],
+    ]);
+  });
+
   it("breaks the line without being counted as bad or good measurement quality", () => {
     const start = "2026-07-15T00:00:00Z";
     const gap = "2026-07-15T00:01:00Z";

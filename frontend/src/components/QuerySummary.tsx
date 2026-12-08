@@ -1,6 +1,6 @@
 import { Card, Col, Row } from "react-bootstrap";
 import type { ChartBuildResult } from "../utils/chartData";
-import type { FilterApplicationSummary, QueryExecutionMetadata, TimeSeriesSeries } from "../types";
+import type { BoxPlotResponse, FilterApplicationSummary, QueryExecutionMetadata, TimeSeriesSeries } from "../types";
 import type { TimeSeriesMode } from "../types";
 
 interface QuerySummaryProps {
@@ -19,7 +19,18 @@ interface QuerySummaryProps {
   filterSummary?: FilterApplicationSummary | null;
   queryExecution?: QueryExecutionMetadata | null;
   seriesMeta?: TimeSeriesSeries[];
+  boxPlotData?: BoxPlotResponse | null;
 }
+
+const BOXPLOT_GROUP_LABELS: Record<BoxPlotResponse["group_by"], string> = {
+  none: "Período inteiro",
+  day: "Diário",
+  week: "Semanal",
+  month: "Mensal",
+  quarter: "Trimestral",
+};
+
+const INTEGER_FORMATTER = new Intl.NumberFormat("pt-BR");
 
 function Metric({
   label,
@@ -72,6 +83,7 @@ export function QuerySummary({
   filterSummary,
   queryExecution,
   seriesMeta,
+  boxPlotData,
 }: QuerySummaryProps) {
   const periodAdjusted = Boolean(
     isAdjusted ||
@@ -134,6 +146,97 @@ export function QuerySummary({
     : streamsetUsed
     ? "StreamSet"
     : "PI Web API";
+
+  if (boxPlotData) {
+    const bpExec = boxPlotData.query_execution;
+    const bpSourceLabel =
+      bpExec.source === "cagg_daily"
+        ? "CAGG diária (timescaledb_toolkit)"
+        : bpExec.source === "raw_sql"
+        ? bpExec.used_approximate_percentiles
+          ? "TimescaleDB SQL (dados brutos, percentis aproximados)"
+          : "TimescaleDB SQL (dados brutos)"
+        : bpExec.source === "mixed"
+        ? "Híbrido (TimescaleDB + SIP)"
+        : "Fallback local";
+    const bpBadge = bpExec.used_approximate_percentiles ? "Aprox." : "Exato";
+    const totalOutliers = boxPlotData.series.reduce(
+      (sum, s) => sum + s.buckets.reduce((bSum, b) => bSum + b.outlier_count, 0),
+      0,
+    );
+    const maxBuckets = boxPlotData.series.reduce(
+      (max, s) => Math.max(max, s.buckets.length),
+      0,
+    );
+
+    return (
+      <div data-testid="query-summary">
+        <Row className="g-2">
+          <Col xs={6} md={4} lg={2}>
+            <Metric label="Séries (Box Plot)" value={String(boxPlotData.series.length)} testId="metric-series" />
+          </Col>
+          <Col xs={6} md={4} lg={2}>
+            <Metric
+              label="Amostras reais (Box Plot)"
+              value={INTEGER_FORMATTER.format(bpExec.total_samples)}
+              badge={bpBadge}
+              testId="metric-boxplot-samples"
+            />
+          </Col>
+          <Col xs={6} md={4} lg={2}>
+            <Metric
+              label="Agrupamento"
+              value={BOXPLOT_GROUP_LABELS[boxPlotData.group_by] ?? boxPlotData.group_by}
+              note={`${maxBuckets} ${maxBuckets === 1 ? "grupo" : "grupos"}`}
+              testId="metric-boxplot-grouping"
+            />
+          </Col>
+          <Col xs={6} md={4} lg={2}>
+            <Metric
+              label="Outliers detectados"
+              value={INTEGER_FORMATTER.format(totalOutliers)}
+              testId="metric-boxplot-outliers"
+            />
+          </Col>
+          <Col xs={6} md={4} lg={2}>
+            <Metric
+              label="Duração (Box Plot)"
+              value={`${Math.round(bpExec.duration_ms)} ms`}
+              testId="metric-duration"
+            />
+          </Col>
+          <Col xs={6} md={4} lg={2}>
+            <Metric
+              label="Pontos visuais (linha)"
+              value={INTEGER_FORMATTER.format(totalPoints)}
+              note="Amostragem visual apenas para o gráfico de linha"
+              testId="metric-points"
+            />
+          </Col>
+          <Col xs={12} md={6} lg={periodAdjusted ? 4 : 3}>
+            <Metric
+              label="Período"
+              value={startLocal + " -> " + endLocal}
+              badge={periodAdjusted ? "Efetivo" : undefined}
+              note={periodAdjusted && requestedStartLocal && requestedEndLocal ? `Solicitado: ${requestedStartLocal} -> ${requestedEndLocal}` : undefined}
+              testId="metric-period"
+            />
+          </Col>
+          <Col xs={12} md={6} lg={5}>
+            <Metric label="Fonte do Box Plot" value={bpSourceLabel} testId="metric-strategy" />
+          </Col>
+          <Col xs={6} md={4} lg={2}>
+            <Metric label="Status" value={partial ? "Parcial" : "Completo"} testId="metric-status" />
+          </Col>
+        </Row>
+        <div className="mt-2 p-2 border rounded bg-success bg-opacity-10 small" data-testid="boxplot-source-info">
+          Estatísticas do Box Plot calculadas diretamente no servidor sobre{" "}
+          <strong>{INTEGER_FORMATTER.format(bpExec.total_samples)}</strong> amostras reais válidas
+          ({bpSourceLabel}), independentemente dos {INTEGER_FORMATTER.format(totalPoints)} pontos reduzidos usados apenas para renderizar o gráfico de linha.
+        </div>
+      </div>
+    );
+  }
 
   if ((strategy?.startsWith("production_unit_"))) {
     return (

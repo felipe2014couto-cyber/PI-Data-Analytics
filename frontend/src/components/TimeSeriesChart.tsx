@@ -509,6 +509,13 @@ function buildStateTooltip(chart: ChartBuildResult) {
   };
 }
 
+function isolatedPointSymbols(points: Array<[number, number | null]>) {
+  return (_value: unknown, { dataIndex }: { dataIndex: number }) =>
+    points[dataIndex]?.[1] != null &&
+    points[dataIndex - 1]?.[1] == null &&
+    points[dataIndex + 1]?.[1] == null ? 5 : 0;
+}
+
 function buildStateOption(props: TimeSeriesChartProps): EChartsOption {
   const { chart, equipment, start, end, pinnedCursorTs, onClearCursor } = props;
   const series = chart.series[0];
@@ -636,9 +643,10 @@ function buildStateOption(props: TimeSeriesChartProps): EChartsOption {
             name: series.displayName,
             type: "line",
             step: "end",
-            showSymbol: series.statePoints.length <= SAMPLE_THRESHOLD,
+            showSymbol: series.hasRenderGaps || series.statePoints.length <= SAMPLE_THRESHOLD,
             symbol: "circle",
-            symbolSize: 6,
+            symbolSize: series.hasRenderGaps && series.statePoints.length > SAMPLE_THRESHOLD
+              ? isolatedPointSymbols(series.statePoints) : 6,
             connectNulls: false,
             lineStyle: { color: series.color, width: 2 },
             itemStyle: { color: series.color },
@@ -1193,9 +1201,10 @@ function buildSeriesOption(
       type: "line" as const,
       yAxisIndex: stringYAxisIndex,
       step: "end" as const,
-      showSymbol: series.statePoints.length <= SAMPLE_THRESHOLD,
+      showSymbol: series.hasRenderGaps || series.statePoints.length <= SAMPLE_THRESHOLD,
       symbol: "circle",
-      symbolSize: 6,
+      symbolSize: series.hasRenderGaps && series.statePoints.length > SAMPLE_THRESHOLD
+        ? isolatedPointSymbols(series.statePoints) : 6,
       connectNulls: false,
       sampling: undefined,
       lineStyle: { color: series.color, width: 2 },
@@ -1254,12 +1263,13 @@ function buildSeriesOption(
     name: series.displayName,
     type: "line" as const,
     yAxisIndex: series.yAxisIndex,
-    showSymbol: series.showSymbol ?? false,
+    showSymbol: series.showSymbol || series.hasRenderGaps || false,
     symbol: "circle",
-    symbolSize: series.showSymbol ? 5 : 6,
+    symbolSize: series.showSymbol ? 5 : series.hasRenderGaps ? isolatedPointSymbols(series.points) : 6,
     // The backend already reduced PI Plot buckets to significant ordered
     // vertices. A second LTTB pass can discard the very extrema we preserved.
-    sampling: series.showSymbol || series.unitAggregation || series.comparisonType || series.isPlotSeries ? undefined : ("lttb" as const),
+    sampling: series.showSymbol || series.unitAggregation || series.comparisonType
+      || series.isPlotSeries || series.hasRenderGaps || series.preserveRecordedPoints ? undefined : ("lttb" as const),
     connectNulls: false,
     ...(series.step === true ? { step: "end" as const } : {}),
     lineStyle: { color: series.color, width: 2, type: (series.contextId === "B" ? "dashed" : "solid") as "dashed" | "solid" },
@@ -1393,8 +1403,12 @@ function formatMarkerHeader(dateOrMs: number | Date): string {
 function getSeriesValueAtTimestamp(
   points: Array<[number, unknown]>,
   timestampMs: number,
+  respectGaps = false,
 ): { value: number | null } {
   if (!points || points.length === 0) return { value: null };
+  if (respectGaps && (timestampMs < points[0][0] || timestampMs > points[points.length - 1][0])) {
+    return { value: null };
+  }
   if (timestampMs <= points[0][0]) {
     const v = typeof points[0][1] === "number" ? points[0][1] : null;
     return { value: v };
@@ -1426,6 +1440,7 @@ function getSeriesValueAtTimestamp(
     return { value: v };
   }
 
+  if (respectGaps && (p1[1] == null || p2[1] == null)) return { value: null };
   const dist1 = Math.abs(timestampMs - p1[0]);
   const dist2 = Math.abs(p2[0] - timestampMs);
   const chosen = dist1 <= dist2 ? p1 : p2;
@@ -1436,6 +1451,7 @@ function getSeriesValueAtTimestamp(
 function getStepSeriesValueAtTimestamp(
   points: Array<[number, unknown]>,
   timestampMs: number,
+  respectGaps = false,
 ): { value: number | null } {
   if (!points || points.length === 0 || timestampMs < points[0][0]) return { value: null };
   let low = 0;
@@ -1449,6 +1465,10 @@ function getStepSeriesValueAtTimestamp(
     } else {
       high = mid - 1;
     }
+  }
+  if (respectGaps && points[idx][0] !== timestampMs) {
+    const next = points[idx + 1];
+    if (!next || next[1] == null) return { value: null };
   }
   const v = points[idx][1];
   return { value: typeof v === "number" ? v : null };
@@ -2492,8 +2512,8 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
               (s.dataType === "DIGITAL" && chart.series.some((item) => item.dataType === "STRING"));
             const lookupPoints = isCategoricalBand ? s.statePoints : s.points;
             let { value } = isCategoricalBand
-              ? getStepSeriesValueAtTimestamp(lookupPoints, markerTs)
-              : getSeriesValueAtTimestamp(lookupPoints, markerTs);
+              ? getStepSeriesValueAtTimestamp(lookupPoints, markerTs, s.hasRenderGaps)
+              : getSeriesValueAtTimestamp(lookupPoints, markerTs, s.hasRenderGaps);
             if (s.unitAggregation) {
               value = findProductionUnitSegment(s.unitAggregation.segments, markerTs)?.value ?? null;
             } else if (!isCategoricalBand && s.dataType === "REAL" && s.step !== null && s.step !== undefined) {

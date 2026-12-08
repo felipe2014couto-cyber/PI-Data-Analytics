@@ -156,3 +156,69 @@ async def test_admin_queue_recovers_expired_lease_while_busy(db_session, monkeyp
     assert completed == [pending_id, orphan_id]
     db_session.query(PiBackfillJob).filter(PiBackfillJob.id.in_([pending_id, orphan_id])).delete()
     db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_focused_job_retries_from_saved_checkpoint_until_complete(db_session, monkeypatch):
+    worker = backfill_worker
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+    job = _job(db_session, round_name=None, status="PENDING", stage="FOCUS")
+    job_id = job.id
+    attempts = []
+
+    async def resume(job_id, semaphore, **kwargs):
+        with TestingSessionLocal.begin() as db:
+            current = db.get(PiBackfillJob, job_id)
+            attempts.append(worker._job_cursor(current))
+            if len(attempts) == 1:
+                current.checkpoint_start = attempts[0] + timedelta(minutes=15)
+                current.next_attempt_at = datetime.now(UTC) + timedelta(milliseconds=60)
+                return False
+            assert worker._as_utc(current.next_attempt_at) <= datetime.now(UTC)
+            current.status = "COMPLETED"
+            current.stage = "READY"
+            current.next_attempt_at = None
+            return True
+
+    monkeypatch.setattr(worker, "_resume_job_by_id", resume)
+    assert await asyncio.wait_for(
+        worker._resume_job_to_completion(job_id, asyncio.Semaphore(1), focused=True), timeout=2,
+    )
+    assert attempts == [attempts[0], attempts[0] + timedelta(minutes=15)]
+    db_session.query(PiBackfillJob).filter_by(id=job_id).delete()
+    db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_admin_queue_retries_job_without_waiting_for_other_jobs_to_finish(db_session, monkeypatch):
+    worker = backfill_worker
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(worker.settings, "backfill_admin_concurrency", 2)
+    monkeypatch.setattr(worker.settings, "pi_query_concurrency", 2)
+    first = _job(db_session, round_name=None, status="PENDING", stage="PRIORITY")
+    second = _job(db_session, round_name=None, status="PENDING", stage="PRIORITY")
+    first_id, second_id = first.id, second.id
+    retried = asyncio.Event()
+    first_attempts = 0
+
+    async def resume(job_id, semaphore, **kwargs):
+        nonlocal first_attempts
+        if job_id == first_id:
+            first_attempts += 1
+            if first_attempts == 1:
+                return False
+        else:
+            await retried.wait()
+        with TestingSessionLocal.begin() as db:
+            db.get(PiBackfillJob, job_id).status = "COMPLETED"
+        if job_id == first_id:
+            retried.set()
+        return True
+
+    monkeypatch.setattr(worker, "_resume_job_to_completion", resume)
+    try:
+        assert await asyncio.wait_for(worker._run_admin_jobs(), timeout=13)
+        assert first_attempts == 2
+    finally:
+        db_session.query(PiBackfillJob).filter(PiBackfillJob.id.in_([first_id, second_id])).delete()
+        db_session.commit()

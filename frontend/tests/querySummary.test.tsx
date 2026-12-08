@@ -125,4 +125,83 @@ describe("QuerySummary recorded", () => {
     expect(screen.getByTestId("partial-coverage-warning")).toHaveTextContent("mantidos como lacunas");
     expect(screen.getByTestId("partial-coverage-warning")).toHaveTextContent("nenhum valor foi inventado");
   });
+
+  it("exibe amostras reais do servidor quando boxPlotData esta presente", () => {
+    render(
+      <QuerySummary
+        chart={{
+          series: [],
+          units: [],
+          yAxisLabels: [],
+          totalSeries: 2,
+          totalPoints: 1134,
+          totalNumericPoints: 1133,
+          totalDroppedPoints: 0,
+          totalRenderSentinels: 1,
+          totalNonNumericPoints: 0,
+          valueKind: "numeric",
+          categories: [],
+          comparisonType: null,
+        }}
+        startLocal="2026-05-01"
+        endLocal="2026-12-04"
+        durationMs={2200}
+        seriesCount={2}
+        partial={false}
+        mode="recorded"
+        queryExecution={metadata}
+        boxPlotData={{
+          start_time: "2026-05-01T00:00:00Z",
+          end_time: "2026-12-04T00:00:00Z",
+          group_by: "month",
+          timezone: "America/Sao_Paulo",
+          series: [
+            {
+              tag_id: 1,
+              tag_name: "ESP",
+              display_name: "Espessura",
+              unit: "mm",
+              buckets: [
+                {
+                  key: "2026-05",
+                  label: "Mai/2026",
+                  bucket_start: "2026-05-01T00:00:00Z",
+                  bucket_end: "2026-06-01T00:00:00Z",
+                  count: 500000,
+                  min: 3.9,
+                  lower_whisker: 3.95,
+                  q1: 3.99,
+                  median: 4.0,
+                  q3: 4.01,
+                  upper_whisker: 4.05,
+                  max: 4.1,
+                  mean: 4.0,
+                  stddev: 0.01,
+                  iqr: 0.02,
+                  lower_fence: 3.96,
+                  upper_fence: 4.04,
+                  outlier_count: 12,
+                  outlier_percentage: 0.01,
+                  outliers: [3.9, 4.1],
+                  outliers_truncated: true,
+                },
+              ],
+            },
+          ],
+          query_execution: {
+            source: "raw_sql",
+            duration_ms: 412,
+            used_approximate_percentiles: false,
+            total_samples: 500000,
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId("metric-boxplot-samples")).toHaveTextContent("500.000");
+    expect(screen.getByTestId("metric-boxplot-grouping")).toHaveTextContent("Mensal");
+    expect(screen.getByTestId("metric-boxplot-outliers")).toHaveTextContent("12");
+    expect(screen.getByTestId("metric-points")).toHaveTextContent("1.134");
+    expect(screen.getByTestId("boxplot-source-info")).toHaveTextContent("500.000 amostras reais válidas");
+  });
 });
