@@ -14,6 +14,8 @@ import {
   sectionFixture,
   variableTypeFixture,
 } from "./mocks/api";
+import { unitResponse } from "./fixtures/productionUnits";
+import * as csvUtils from "../src/utils/csv";
 import type { PiTag, TimeSeries, VisualConfigurationDocument } from "../src/types";
 
 vi.mock("../src/api", () => mockApiModule());
@@ -154,7 +156,7 @@ describe("Data visualization page", () => {
           analysisModel: "unit", equipmentId: 1, sectionId: 1, variableTypeId: 1,
           timePeriod: { kind: "preset", preset: "PT1H" }, timezone: "America/Sao_Paulo",
           mode: "recorded", interval: "5m", maxCount: 2000, resolutionMode: "manual",
-          targetPointsPerTag: 5000, ignoreBadQuality: false, visualization: "line",
+          targetPointsPerTag: 5000, ignoreBadQuality: false, visualization: "line", timeAnalysisRule: "MEDIA",
           filterConfiguration: { quality: { excludeBad: false, excludeQuestionable: true, excludeSubstituted: false }, rules: [] },
         },
         selectedTagIds: [1],
@@ -164,7 +166,17 @@ describe("Data visualization page", () => {
       },
     };
     const savedConfig = { id: "complete", name: "Completa", description: null, current_version: 4, created_at: "2026-01-01", updated_at: "2026-01-01", document };
-    apiMock.listPiTags.mockResolvedValue(paginated([piTagFixture])); apiMock.piHealth.mockResolvedValue(connectedHealthFixture);
+    apiMock.listSections.mockResolvedValue(paginated([{ ...sectionFixture, um_tag_id: 2 }]));
+    apiMock.listVariableTypes.mockResolvedValue(paginated([
+      variableTypeFixture,
+      { ...variableTypeFixture, id: 2, code: "UM", name: "UM", filter_data_type: "STRING" },
+    ]));
+    apiMock.listPiTags.mockResolvedValue(paginated([
+      piTagFixture,
+      { ...piTagFixture, id: 2, variable_type_id: 2, pi_tag_name: "RB3.UM", data_type: "NON_NUMERIC" },
+    ]));
+    apiMock.piHealth.mockResolvedValue(connectedHealthFixture);
+    apiMock.productionUnitsAnalyze.mockResolvedValue(unitResponse());
     apiMock.visualConfigList.mockResolvedValue([savedConfig]); apiMock.visualConfigGet.mockResolvedValue(savedConfig);
     renderAt("/analises/visualizacao");
     await waitFor(() => expect(screen.getByTestId("visual-config-select")).toHaveValue(""));
@@ -177,7 +189,75 @@ describe("Data visualization page", () => {
     expect(screen.getByTestId("period-preset")).toHaveValue("PT1H");
     expect(within(screen.getByTestId("tag-multi-select")).getByTestId("tag-option-1")).toHaveAttribute("data-selected", "true");
     expect(screen.getByText("Aberta: Completa, versão 4")).toBeInTheDocument();
+    expect(screen.getByTestId("visual-config-current-status")).toHaveTextContent("Configuração salva");
     expect(apiMock.timeSeriesQuery).not.toHaveBeenCalled();
+    expect(screen.queryByRole("checkbox", { name: "Ignorar qualidade ruim" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("filters-submit"));
+    await waitFor(() => expect(apiMock.productionUnitsAnalyze).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filter_configuration: expect.objectContaining({
+          quality: { excludeBad: true, excludeQuestionable: true, excludeSubstituted: false },
+        }),
+      }),
+      expect.anything(),
+    ));
+  });
+
+  it("salva e reabre o agrupamento, os outliers e os limites vinculados", async () => {
+    apiMock.listPiTags.mockResolvedValue(paginated([{ ...piTagFixture, lower_limit_tag: "RB3.TEMP.LOW" }]));
+    apiMock.piHealth.mockResolvedValue(connectedHealthFixture);
+    apiMock.visualConfigList.mockResolvedValue([]);
+    apiMock.visualConfigCreate.mockImplementation(async (name: string, document: VisualConfigurationDocument) => {
+      const saved = { id: "monthly-boxplot", name, description: null, current_version: 1, created_at: "", updated_at: "", document };
+      apiMock.visualConfigList.mockResolvedValue([saved]);
+      apiMock.visualConfigGet.mockResolvedValue(saved);
+      return saved;
+    });
+    const chooseAction = (action: string) => {
+      fireEvent.click(screen.getByRole("button", { name: "Ações da configuração" }));
+      fireEvent.click(screen.getByText(action));
+    };
+    renderAt("/analises/visualizacao");
+    fireEvent.change(await screen.findByTestId("visualization-select"), { target: { value: "boxplotSimplified" } });
+    await submitFirstAvailableTag();
+
+    const grouping = await screen.findByRole("combobox", { name: "Agrupamento:" });
+    const outliers = screen.getByRole("checkbox", { name: "Mostrar outliers" });
+    fireEvent.change(grouping, { target: { value: "month" } });
+    fireEvent.click(outliers);
+    fireEvent.click(screen.getByTestId("open-cyclic-filters-modal-btn"));
+    fireEvent.click(await screen.findByTestId("cyclic-limits-switch"));
+    fireEvent.click(screen.getByTestId("cyclic-limit-checkbox-tag:1"));
+    fireEvent.click(screen.getByTestId("close-cyclic-filters-modal-btn"));
+    await waitFor(() => expect(screen.queryByTestId("cyclic-filters-modal")).not.toBeInTheDocument());
+    chooseAction("Salvar nova");
+    const saveDialog = screen.getByRole("dialog");
+    fireEvent.change(within(saveDialog).getByTestId("visual-config-name"), { target: { value: "Boxplot mensal" } });
+    fireEvent.click(within(saveDialog).getByRole("button", { name: "Salvar nova" }));
+    await waitFor(() => expect(apiMock.visualConfigCreate).toHaveBeenCalledWith("Boxplot mensal", expect.objectContaining({
+      sidebar_state: expect.objectContaining({
+        boxPlot: { groupBy: "month", showOutliers: false },
+        cyclicLimits: { enabled: true, selectedSeriesInstanceIds: ["tag:1"] },
+        filters: expect.objectContaining({ visualization: "boxplotSimplified" }),
+      }),
+    })));
+    await screen.findByRole("option", { name: "Boxplot mensal (v1)" });
+    const status = screen.getByTestId("visual-config-current-status");
+    expect(status).toHaveTextContent("Configuração salva");
+    fireEvent.change(grouping, { target: { value: "week" } });
+    fireEvent.click(outliers);
+    expect(status).toHaveTextContent("Rascunho com alterações");
+
+    chooseAction("Abrir");
+    await waitFor(() => expect(status).toHaveTextContent("Configuração salva"));
+    fireEvent.click(screen.getByTestId("filters-submit"));
+    expect(await screen.findByRole("combobox", { name: "Agrupamento:" })).toHaveValue("month");
+    expect(screen.getByRole("checkbox", { name: "Mostrar outliers" })).not.toBeChecked();
+    expect(status).toHaveTextContent("Configuração salva");
+    fireEvent.click(screen.getByTestId("open-cyclic-filters-modal-btn"));
+    expect(await screen.findByTestId("cyclic-limits-switch")).toBeChecked();
+    expect(screen.getByTestId("cyclic-limit-checkbox-tag:1")).toBeChecked();
   });
 
   it("keeps period and context values mounted when their sections are collapsed", async () => {
@@ -283,6 +363,7 @@ describe("Data visualization page", () => {
       "Estados",
       "Histograma",
       "Boxplot",
+      "Boxplot simplificado",
       "Dispersão",
       "Barras — último valor",
       "Valor único",
@@ -397,9 +478,88 @@ describe("Data visualization page", () => {
     expect(apiMock.timeSeriesBoxPlot).toHaveBeenCalledWith(expect.objectContaining({ tag_ids: [1] }), expect.anything());
     expect(apiMock.timeSeriesQuery).not.toHaveBeenCalled();
 
+    fireEvent.change(screen.getByTestId("visualization-select"), { target: { value: "boxplotSimplified" } });
+    expect(screen.getByRole("option", { name: "Boxplot simplificado", selected: true })).toBeInTheDocument();
+    expect(screen.getByTestId("boxplot-charts")).toBeInTheDocument();
+    expect(apiMock.timeSeriesBoxPlot).toHaveBeenCalledTimes(1);
+    expect(apiMock.timeSeriesQuery).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Agrupamento:" }), { target: { value: "month" } });
+    await waitFor(() => expect(apiMock.timeSeriesBoxPlot).toHaveBeenLastCalledWith(
+      expect.objectContaining({ tag_ids: [1], group_by: "month" }), expect.anything(),
+    ));
+
     fireEvent.change(screen.getByTestId("visualization-select"), { target: { value: "line" } });
     expect(await screen.findByTestId("numeric-chart")).toBeInTheDocument();
     expect(apiMock.timeSeriesQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["boxplot", "boxplotSimplified"])("downloads the filtered CSV and workbook from the toolbar for %s", async (visualization) => {
+    apiMock.listPiTags.mockResolvedValue(paginated([piTagFixture]));
+    apiMock.piHealth.mockResolvedValue(connectedHealthFixture);
+    apiMock.timeSeriesBoxPlot.mockResolvedValue({
+      start_time: TIME_SERIES.start_time,
+      end_time: TIME_SERIES.end_time,
+      timezone: "America/Sao_Paulo",
+      group_by: "none",
+      series: [{
+        ...TIME_SERIES.series[0],
+        buckets: [{
+          key: "all", label: "Período inteiro", count: 2, min: 1.5, max: 2.5,
+          q1: 1.75, median: 2, q3: 2.25, lower_whisker: 1.5, upper_whisker: 2.5,
+          outliers: [], outlier_count: 0, outlier_percentage: 0,
+        }],
+      }],
+      query_execution: { source: "raw_sql", duration_ms: 10, total_samples: 2, used_approximate_percentiles: true },
+    });
+    const workbook = new Blob(["xlsx"]);
+    const csv = new Blob(["timestamp;value"]);
+    apiMock.timeSeriesExportCsv.mockResolvedValue({ ok: true, blob: async () => csv });
+    apiMock.timeSeriesExportXlsx
+      .mockResolvedValueOnce(new Response(null, { status: 500 }))
+      .mockResolvedValueOnce({ ok: true, blob: async () => workbook });
+    const download = vi.spyOn(csvUtils, "downloadBlob").mockImplementation(() => {});
+
+    try {
+      renderAt("/analises/visualizacao");
+      const button = await screen.findByTestId("download-xlsx-filtered");
+      const csvButton = screen.getByTestId("download-csv-filtered");
+      expect(button).toBeDisabled();
+      expect(csvButton).toBeDisabled();
+      fireEvent.change(screen.getByTestId("visualization-select"), { target: { value: visualization } });
+      await submitFirstAvailableTag();
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(apiMock.timeSeriesQuery).not.toHaveBeenCalled();
+
+      fireEvent.click(button);
+      expect(await screen.findByText("Falha ao baixar o Excel (HTTP 500). Tente novamente.")).toBeInTheDocument();
+      expect(download).not.toHaveBeenCalled();
+      expect(apiMock.timeSeriesExportXlsx).toHaveBeenCalledWith(expect.objectContaining({
+        tag_ids: [1],
+        start_time: TIME_SERIES.start_time,
+        end_time: TIME_SERIES.end_time,
+        timezone: "America/Sao_Paulo",
+        ignore_bad_quality: true,
+      }));
+
+      fireEvent.click(button);
+      await waitFor(() => expect(download).toHaveBeenCalledWith(workbook, "exportacao_completa_pi.xlsx"));
+
+      expect(csvButton).toBeEnabled();
+      expect(screen.getByTestId("download-csv")).toBeDisabled();
+      fireEvent.click(csvButton);
+      await waitFor(() => expect(download).toHaveBeenCalledWith(csv, "exportacao_completa_pi.csv"));
+      expect(apiMock.timeSeriesExportCsv).toHaveBeenCalledWith(expect.objectContaining({
+        tag_ids: [1],
+        start_time: TIME_SERIES.start_time,
+        end_time: TIME_SERIES.end_time,
+        timezone: "America/Sao_Paulo",
+        ignore_bad_quality: true,
+        layout: "long",
+      }));
+    } finally {
+      download.mockRestore();
+    }
   });
 
   it("switches to separate histograms and unit-grouped boxplots without a new query", async () => {

@@ -72,9 +72,6 @@ interface DataFiltersPanelProps {
   onCsvComplete: () => void;
   onXlsxComplete?: () => void;
 
-  ignoreBadQuality: boolean;
-  onIgnoreBadQualityChange: (value: boolean) => void;
-
   visualization: VisualizationType;
   onVisualizationChange: (value: VisualizationType) => void;
   seriesConfiguration: ReactNode;
@@ -125,8 +122,6 @@ export function DataFiltersPanel(props: DataFiltersPanelProps) {
     onAnalysisModelChange,
     timeAnalysisRule,
     onTimeAnalysisRuleChange,
-    ignoreBadQuality,
-    onIgnoreBadQualityChange,
     visualization,
     onVisualizationChange,
     seriesConfiguration,
@@ -670,6 +665,7 @@ export function DataFiltersPanel(props: DataFiltersPanelProps) {
                   <option value="states">Estados</option>
                   <option value="histogram">Histograma</option>
                   <option value="boxplot">Boxplot</option>
+                  <option value="boxplotSimplified">Boxplot simplificado</option>
                   <option value="scatter">Dispersão</option>
                   <option value="bars">Barras — último valor</option>
                   <option value="singleValue">Valor único</option>
@@ -693,22 +689,6 @@ export function DataFiltersPanel(props: DataFiltersPanelProps) {
       </div>
 
       {(!isCyclicModalOpen || analysisModel !== "cyclic") ? advancedFilters : null}
-
-      <div className="d-flex flex-column gap-1 mb-2">
-        <Form.Check
-          type="switch"
-          id="ignore-bad-quality"
-          label="Ignorar qualidade ruim"
-          checked={ignoreBadQuality}
-          onChange={(event) => onIgnoreBadQualityChange(event.target.checked)}
-          data-testid="ignore-bad-quality"
-        />
-        {!ignoreBadQuality ? (
-          <Form.Text className="text-warning small" data-testid="ignore-bad-quality-warning">
-            Modo de investigação de instrumentação ativo: a exibição de dados com qualidade ruim consulta eventos brutos e pode levar mais tempo em períodos extensos.
-          </Form.Text>
-        ) : null}
-      </div>
 
       <div className="d-flex gap-2">
         <Button

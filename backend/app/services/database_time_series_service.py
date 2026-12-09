@@ -14,7 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Result
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import TextClause
 
@@ -71,9 +71,10 @@ def _execute_filtered_sql(db: Session, sql: TextClause, params: dict[str, Any]) 
     db.execute(text("SET LOCAL statement_timeout = '60000'"))
     try:
         return db.execute(sql, params)
-    except OperationalError as exc:
+    except DBAPIError as exc:
         msg = str(exc).lower()
-        if "statement timeout" in msg or "canceling statement" in msg:
+        sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        if "statement timeout" in msg or "canceling statement" in msg or sqlstate == "57014":
             raise QueryLimitExceededError(
                 "A consulta filtrada excedeu o tempo limite. Reduza o período ou simplifique os filtros."
             ) from exc

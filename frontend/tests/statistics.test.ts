@@ -162,6 +162,10 @@ describe("boxplot statistics", () => {
     const series = option.series as Array<{ type: string; data: unknown[] }>;
     expect(series[1].type).toBe("scatter");
     expect(series[1].data).toEqual([[0, 100]]);
+
+    const simpleOption = buildBoxPlotChartOption(group, true);
+    const simpleFormatter = (simpleOption.tooltip as { formatter: (params: unknown) => string }).formatter;
+    expect(simpleFormatter({ seriesType: "boxplot", dataIndex: 0 })).toContain("Amplitude interquartil: 2\nBigodes: 1 a 4\nN: 5");
   });
 
   it("builds server boxplot option with complete tooltip, outlier toggle, and conditional dataZoom", () => {
@@ -228,5 +232,25 @@ describe("boxplot statistics", () => {
       "Média",
     ]);
     expect(Array.isArray(withoutOutliers.dataZoom)).toBe(true);
+
+    const simpleOption = buildServerBoxPlotChartOption({
+      title: "Boxplot simplificado | Temperatura (°C)",
+      unit: "°C",
+      categories: ["Jan/2026"],
+      items: [{ label: "Jan/2026", bucket: sampleBucket }],
+      showOutliers: true,
+      simplified: true,
+    });
+    const simpleFormatter = (simpleOption.tooltip as { formatter: (params: unknown) => string }).formatter;
+    expect(simpleFormatter({ seriesType: "boxplot", dataIndex: 0 }).split("\n")).toEqual([
+      "Grupo: Jan/2026",
+      "Q1: 20",
+      "Mediana: 30",
+      "Q3: 40",
+      "Amplitude interquartil: 20",
+      "Bigodes: 10 a 50",
+      "N: 1.500",
+    ]);
+    expect((simpleOption.series as Array<{ name: string }>).map((s) => s.name)).toEqual(["Distribuição", "Outliers"]);
   });
 });

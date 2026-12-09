@@ -458,6 +458,10 @@ export function buildChartDataGroups(
   };
 }
 
+export function isBoxPlotVisualization(visualization: VisualizationType): boolean {
+  return visualization === "boxplot" || visualization === "boxplotSimplified";
+}
+
 export function resolveVisualization(
   groups: ChartDataGroups,
   visualization: VisualizationType,
@@ -476,7 +480,7 @@ export function resolveVisualization(
   if (
     visualization === "line" ||
     visualization === "histogram" ||
-    visualization === "boxplot" ||
+    isBoxPlotVisualization(visualization) ||
     visualization === "scatter" ||
     visualization === "bars"
   ) {

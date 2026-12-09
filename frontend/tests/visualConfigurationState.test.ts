@@ -24,6 +24,8 @@ const state = (): PersistablePageState => ({
       rules: [{ id: "rule-1", kind: "numeric", tagId: 101, seriesInstanceId: "tag:101", operator: "greaterThan", value: 10, secondValue: null, enabled: true }],
     },
   },
+  boxPlot: { groupBy: "month", showOutliers: false },
+  cyclicLimits: { enabled: true, selectedSeriesInstanceIds: ["tag:101"] },
   selectedTagIds: [102, 101],
   seriesAssignments: [
     { tagId: 102, order: 0, lineAxis: "secondary", scatterRole: "x" },
@@ -80,6 +82,8 @@ describe("estado persistente da configuração visual", () => {
     expect(restored.filters.mode).toBe("recorded");
     expect(restored.visualRules.queryMode).toBe("recorded");
     expect(restored.selectedTagIds).toEqual(defaults.selectedTagIds);
+    expect(restored.boxPlot).toEqual(defaults.boxPlot);
+    expect(restored.cyclicLimits).toEqual(defaults.cyclicLimits);
     expect(restored.visualRules.enabled).toBe(false);
   });
 

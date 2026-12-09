@@ -3,7 +3,7 @@ import type { EChartsOption } from "echarts";
 
 import { EChartsWrapper } from "./EChartsWrapper";
 import type { BoxPlotBucket } from "../types";
-import type { BoxPlotUnitGroup } from "../utils/statistics";
+import type { BoxPlotResult, BoxPlotUnitGroup } from "../utils/statistics";
 import { buildBoxPlot, numericValuesFromSeries } from "../utils/statistics";
 import { formatNumericValue } from "../utils/values";
 
@@ -20,9 +20,10 @@ export interface BuildServerBoxPlotParams {
   items: ServerBoxPlotItem[];
   showOutliers: boolean;
   usedApproximatePercentiles?: boolean;
+  simplified?: boolean;
 }
 
-type BoxPlotChartProps =
+type BoxPlotChartProps = (
   | { group: BoxPlotUnitGroup }
   | {
       group?: undefined;
@@ -31,11 +32,28 @@ type BoxPlotChartProps =
       items: ServerBoxPlotItem[];
       showOutliers: boolean;
       usedApproximatePercentiles?: boolean;
-    };
+    }
+) & { simplified?: boolean };
 
 const INTEGER_FORMATTER = new Intl.NumberFormat("pt-BR");
 
-export function buildBoxPlotChartOption(group: BoxPlotUnitGroup): EChartsOption {
+function formatSimplifiedTooltip(
+  label: string,
+  stats: Omit<BoxPlotResult, "outliers">,
+  iqr = stats.q3 - stats.q1,
+): string {
+  return [
+    `Grupo: ${label}`,
+    `Q1: ${formatNumericValue(stats.q1)}`,
+    `Mediana: ${formatNumericValue(stats.median)}`,
+    `Q3: ${formatNumericValue(stats.q3)}`,
+    `Amplitude interquartil: ${formatNumericValue(iqr)}`,
+    `Bigodes: ${formatNumericValue(stats.lowerWhisker)} a ${formatNumericValue(stats.upperWhisker)}`,
+    `N: ${INTEGER_FORMATTER.format(stats.count)}`,
+  ].join("\n");
+}
+
+export function buildBoxPlotChartOption(group: BoxPlotUnitGroup, simplified = false): EChartsOption {
   const entries = group.series
     .map((series) => ({ series, statistics: buildBoxPlot(numericValuesFromSeries(series)) }))
     .filter((entry) => entry.statistics !== null);
@@ -44,9 +62,10 @@ export function buildBoxPlotChartOption(group: BoxPlotUnitGroup): EChartsOption 
   );
 
   return {
-    title: { text: `Boxplot | ${group.unit}`, left: "center" },
+    title: { text: `${simplified ? "Boxplot simplificado" : "Boxplot"} | ${group.unit}`, left: "center" },
     tooltip: {
       trigger: "item",
+      renderMode: simplified ? "richText" : "auto",
       formatter: (params: unknown) => {
         const entry = params as { seriesType?: string; dataIndex?: number; value?: unknown[] };
         if (entry.seriesType === "scatter") {
@@ -56,6 +75,7 @@ export function buildBoxPlotChartOption(group: BoxPlotUnitGroup): EChartsOption 
         const item = entry.dataIndex === undefined ? null : entries[entry.dataIndex];
         const stats = item?.statistics;
         if (!item || !stats) return "";
+        if (simplified) return formatSimplifiedTooltip(item.series.displayName, stats);
         return [
           `<strong>${item.series.displayName}</strong> (${item.series.tagName})`,
           `Unidade: ${group.unit}`,
@@ -106,15 +126,8 @@ export function buildBoxPlotChartOption(group: BoxPlotUnitGroup): EChartsOption 
 }
 
 export function buildServerBoxPlotChartOption(params: BuildServerBoxPlotParams): EChartsOption {
-  const { title, unit, categories, items, showOutliers, usedApproximatePercentiles } = params;
+  const { title, unit, categories, items, showOutliers, usedApproximatePercentiles, simplified = false } = params;
   const hasZoom = categories.length > 14;
-
-  const meanPoints: Array<[number, number]> = [];
-  items.forEach((item, index) => {
-    if (item.bucket.mean !== null && item.bucket.mean !== undefined && Number.isFinite(item.bucket.mean)) {
-      meanPoints.push([index, item.bucket.mean]);
-    }
-  });
 
   const outlierPoints: Array<[number, number]> = showOutliers
     ? items.flatMap((item, index) =>
@@ -134,15 +147,21 @@ export function buildServerBoxPlotChartOption(params: BuildServerBoxPlotParams):
         bucket.upper_whisker,
       ]),
     },
-    {
+  ];
+
+  if (!simplified) {
+    const meanPoints = items.flatMap(({ bucket: { mean } }, index): Array<[number, number]> =>
+      typeof mean === "number" && Number.isFinite(mean) ? [[index, mean]] : [],
+    );
+    series.push({
       name: "Média",
       type: "scatter",
       symbol: "diamond",
       symbolSize: 8,
       itemStyle: { color: "#d32f2f" },
       data: meanPoints,
-    },
-  ];
+    });
+  }
 
   if (showOutliers) {
     series.push({
@@ -156,13 +175,14 @@ export function buildServerBoxPlotChartOption(params: BuildServerBoxPlotParams):
 
   return {
     title: { text: title, left: "center" },
-    legend: {
+    legend: simplified ? { show: false } : {
       top: 28,
       left: "center",
       data: showOutliers ? ["Distribuição", "Média", "Outliers"] : ["Distribuição", "Média"],
     },
     tooltip: {
       trigger: "item",
+      renderMode: simplified ? "richText" : "auto",
       formatter: (raw: unknown) => {
         const entry = raw as {
           seriesName?: string;
@@ -174,7 +194,9 @@ export function buildServerBoxPlotChartOption(params: BuildServerBoxPlotParams):
           const idx = Array.isArray(entry.value) ? Number(entry.value[0]) : -1;
           const val = Array.isArray(entry.value) ? entry.value[1] : null;
           const label = idx >= 0 && items[idx] ? items[idx].label : "";
-          return `${label ? `<strong>${label}</strong><br/>` : ""}Outlier: ${formatNumericValue(val as number)}`;
+          const outlier = `Outlier: ${formatNumericValue(val as number)}`;
+          if (!label) return outlier;
+          return simplified ? `${label}\n${outlier}` : `<strong>${label}</strong><br/>${outlier}`;
         }
         const index =
           entry.seriesName === "Média" && Array.isArray(entry.value)
@@ -183,6 +205,13 @@ export function buildServerBoxPlotChartOption(params: BuildServerBoxPlotParams):
         const item = index === undefined || Number.isNaN(index) ? null : items[index];
         if (!item) return "";
         const { bucket } = item;
+        if (simplified) {
+          return formatSimplifiedTooltip(
+            item.label,
+            { ...bucket, lowerWhisker: bucket.lower_whisker, upperWhisker: bucket.upper_whisker },
+            bucket.iqr,
+          );
+        }
         const header = item.subtitle
           ? `<strong>${item.label}</strong> (${item.subtitle})`
           : `<strong>${item.label}</strong>`;
@@ -216,7 +245,7 @@ export function buildServerBoxPlotChartOption(params: BuildServerBoxPlotParams):
         return lines.join("<br/>");
       },
     },
-    grid: { left: 72, right: 24, top: 72, bottom: hasZoom ? 100 : 80 },
+    grid: { left: 72, right: 24, top: simplified ? 54 : 72, bottom: hasZoom ? 100 : 80 },
     xAxis: {
       type: "category",
       data: categories,
@@ -249,9 +278,9 @@ export function buildServerBoxPlotChartOption(params: BuildServerBoxPlotParams):
 export function BoxPlotChart(props: BoxPlotChartProps) {
   const option = useMemo(() => {
     if ("group" in props && props.group) {
-      return buildBoxPlotChartOption(props.group);
+      return buildBoxPlotChartOption(props.group, props.simplified);
     }
-    const { title, unit, items, showOutliers, usedApproximatePercentiles } = props;
+    const { title, unit, items, showOutliers, usedApproximatePercentiles, simplified } = props;
     return buildServerBoxPlotChartOption({
       title,
       unit,
@@ -259,6 +288,7 @@ export function BoxPlotChart(props: BoxPlotChartProps) {
       items,
       showOutliers,
       usedApproximatePercentiles,
+      simplified,
     });
   }, [props]);
 

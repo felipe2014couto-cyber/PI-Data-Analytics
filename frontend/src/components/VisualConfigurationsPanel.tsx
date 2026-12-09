@@ -3,14 +3,14 @@ import { Alert, Button, Dropdown, Form, Modal, Overlay, Popover } from "react-bo
 import { visualConfigurationsApi } from "../api";
 import { ApiError } from "../api/http";
 import type { VisualConfiguration, VisualConfigurationDocument, VisualConfigurationVersion } from "../types";
+import { serializeVisualConfiguration } from "../utils/visualConfiguration";
 
-interface Props { document: VisualConfigurationDocument; onOpen: (document: VisualConfigurationDocument) => void; hideDraftStatus?: boolean; }
+interface Props {
+  document: VisualConfigurationDocument;
+  onOpen: (document: VisualConfigurationDocument) => VisualConfigurationDocument | void;
+  hideDraftStatus?: boolean;
+}
 type NameAction = "create" | "rename" | null;
-
-const openDocument = (document: VisualConfiguration["document"], onOpen: Props["onOpen"]) => {
-  if (!document) return;
-  onOpen(document);
-};
 
 export function VisualConfigurationsPanel({ document, onOpen, hideDraftStatus = false }: Props) {
   const [items, setItems] = useState<VisualConfiguration[]>([]);
@@ -34,6 +34,10 @@ export function VisualConfigurationsPanel({ document, onOpen, hideDraftStatus = 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const versionRequestRef = useRef(0);
   const openedSnapshotRef = useRef<string | null>(null);
+  const applyDocument = (savedDocument: VisualConfiguration["document"]) => {
+    if (!savedDocument) return;
+    openedSnapshotRef.current = serializeVisualConfiguration(onOpen(savedDocument) ?? savedDocument);
+  };
 
   const loadList = async () => { try { setItems(await visualConfigurationsApi.list()); } catch { setError("Não foi possível listar as configurações visuais."); } };
   useEffect(() => { void loadList(); }, []);
@@ -71,15 +75,15 @@ export function VisualConfigurationsPanel({ document, onOpen, hideDraftStatus = 
     const version = selectedVersion ?? item.current_version;
     const selectedDocument = version === item.current_version ? item.document : (await visualConfigurationsApi.getVersion(selectedId, version)).document;
     if (!selectedDocument) return;
-    openedSnapshotRef.current = JSON.stringify(selectedDocument);
-    setCurrent(item); setOpened({ id: item.id, name: item.name, version }); setName(item.name); openDocument(selectedDocument, onOpen); setMessage(`Configuração ${item.name}, versão ${version}, aberta.`);
+    applyDocument(selectedDocument);
+    setCurrent(item); setOpened({ id: item.id, name: item.name, version }); setName(item.name); setMessage(`Configuração ${item.name}, versão ${version}, aberta.`);
   });
-  const create = () => run(async () => { const item = await visualConfigurationsApi.create(name, document); openedSnapshotRef.current = JSON.stringify(document); setCurrent(item); setOpened({ id: item.id, name: item.name, version: item.current_version }); setSelectedId(item.id); setSelectedVersion(item.current_version); setVersions([]); setMessage("Configuração salva."); setNameAction(null); await loadList(); });
-  const save = () => run(async () => { if (!current) return; const item = await visualConfigurationsApi.update(current.id, current.current_version, document); openedSnapshotRef.current = JSON.stringify(document); setCurrent(item); setOpened({ id: item.id, name: item.name, version: item.current_version }); setSelectedVersion(item.current_version); setMessage("Nova versão salva."); await Promise.all([loadList(), loadVersions(item.id, item.current_version)]); });
+  const create = () => run(async () => { const item = await visualConfigurationsApi.create(name, document); openedSnapshotRef.current = serializeVisualConfiguration(document); setCurrent(item); setOpened({ id: item.id, name: item.name, version: item.current_version }); setSelectedId(item.id); setSelectedVersion(item.current_version); setVersions([]); setMessage("Configuração salva."); setNameAction(null); await loadList(); });
+  const save = () => run(async () => { if (!current) return; const item = await visualConfigurationsApi.update(current.id, current.current_version, document); openedSnapshotRef.current = serializeVisualConfiguration(document); setCurrent(item); setOpened({ id: item.id, name: item.name, version: item.current_version }); setSelectedVersion(item.current_version); setMessage("Nova versão salva."); await Promise.all([loadList(), loadVersions(item.id, item.current_version)]); });
   const rename = () => run(async () => { if (!current) return; const item = await visualConfigurationsApi.rename(current.id, current.current_version, name); setCurrent(item); setOpened((value) => value?.id === item.id ? { ...value, name: item.name } : value); setSelectedVersion(item.current_version); setMessage("Configuração renomeada e versionada."); setNameAction(null); await Promise.all([loadList(), loadVersions(item.id, item.current_version)]); });
   const showHistory = () => run(async () => { if (current) setHistory(await visualConfigurationsApi.history(current.id)); });
-  const openHistoryVersion = (version: number) => run(async () => { if (!selectedId) return; const [item, historical] = await Promise.all([visualConfigurationsApi.get(selectedId), visualConfigurationsApi.getVersion(selectedId, version)]); openedSnapshotRef.current = JSON.stringify(historical.document); setCurrent(item); setOpened({ id: item.id, name: item.name, version }); setSelectedVersion(version); openDocument(historical.document, onOpen); setHistory(null); setMessage(`Configuração ${item.name}, versão ${version}, aberta.`); });
-  const restore = (version: number) => run(async () => { if (!current) return; const item = await visualConfigurationsApi.restore(current.id, current.current_version, version); openedSnapshotRef.current = JSON.stringify(item.document); setCurrent(item); setOpened({ id: item.id, name: item.name, version: item.current_version }); setSelectedVersion(item.current_version); openDocument(item.document, onOpen); setHistory(null); setMessage(`Versão ${version} restaurada como versão ${item.current_version}.`); await Promise.all([loadList(), loadVersions(item.id, item.current_version)]); });
+  const openHistoryVersion = (version: number) => run(async () => { if (!selectedId) return; const [item, historical] = await Promise.all([visualConfigurationsApi.get(selectedId), visualConfigurationsApi.getVersion(selectedId, version)]); applyDocument(historical.document); setCurrent(item); setOpened({ id: item.id, name: item.name, version }); setSelectedVersion(version); setHistory(null); setMessage(`Configuração ${item.name}, versão ${version}, aberta.`); });
+  const restore = (version: number) => run(async () => { if (!current) return; const item = await visualConfigurationsApi.restore(current.id, current.current_version, version); applyDocument(item.document); setCurrent(item); setOpened({ id: item.id, name: item.name, version: item.current_version }); setSelectedVersion(item.current_version); setHistory(null); setMessage(`Versão ${version} restaurada como versão ${item.current_version}.`); await Promise.all([loadList(), loadVersions(item.id, item.current_version)]); });
   const remove = async () => {
     if (!deleteTarget || deleting) return;
     setDeleting(true); setDeleteError(null);
@@ -102,7 +106,7 @@ export function VisualConfigurationsPanel({ document, onOpen, hideDraftStatus = 
   }, [items, search]);
   const startNameAction = (action: Exclude<NameAction, null>) => { setName(action === "rename" ? current?.name ?? "" : ""); setNameAction(action); };
 
-  const isDirty = Boolean(opened && openedSnapshotRef.current && openedSnapshotRef.current !== JSON.stringify(document));
+  const isDirty = Boolean(opened && openedSnapshotRef.current && openedSnapshotRef.current !== serializeVisualConfiguration(document));
 
   return <div className="visual-config-control" data-testid="visual-config-control">
     <Form.Label htmlFor="visual-config-select" className="visual-config-control__label">Configuração:</Form.Label>

@@ -10,6 +10,8 @@ import type {
 export interface PersistablePageState {
   filters: VisualConfigurationSidebarState["filters"];
   dynamicFilters?: VisualConfigurationSidebarState["dynamicFilters"];
+  boxPlot?: VisualConfigurationSidebarState["boxPlot"];
+  cyclicLimits?: VisualConfigurationSidebarState["cyclicLimits"];
   selectedTagIds: number[];
   seriesAssignments: SeriesAssignment[];
   metricConfiguration: MetricConfiguration;
@@ -18,6 +20,13 @@ export interface PersistablePageState {
 }
 
 const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+export function serializeVisualConfiguration(document: VisualConfigurationDocument): string {
+  return JSON.stringify(document, (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)));
+  });
+}
 
 export function buildVisualConfigurationDocument(state: PersistablePageState): VisualConfigurationDocument {
   return copy({
@@ -28,6 +37,8 @@ export function buildVisualConfigurationDocument(state: PersistablePageState): V
       ...(state.dynamicFilters && Object.keys(state.dynamicFilters).length > 0
         ? { dynamicFilters: state.dynamicFilters }
         : {}),
+      boxPlot: state.boxPlot,
+      cyclicLimits: state.cyclicLimits,
       selectedTagIds: state.selectedTagIds,
       seriesAssignments: state.seriesAssignments,
       metricConfiguration: state.metricConfiguration,
@@ -94,6 +105,8 @@ export function normalizeVisualConfigurationDocument(
         : defaults.filters.filterConfiguration,
     },
     ...(saved.dynamicFilters ? { dynamicFilters: saved.dynamicFilters } : {}),
+    boxPlot: saved.boxPlot ?? defaults.boxPlot,
+    cyclicLimits: saved.cyclicLimits ?? defaults.cyclicLimits,
     selectedTagIds: saved.selectedTagIds ?? defaults.selectedTagIds,
     seriesAssignments: saved.seriesAssignments ?? defaults.seriesAssignments,
     metricConfiguration: saved.metricConfiguration ?? defaults.metricConfiguration,

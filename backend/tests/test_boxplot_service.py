@@ -2,16 +2,25 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.exceptions import QueryLimitExceededError
 from app.models.equipment import Equipment
 from app.models.pi_tag import PiTag, PiTagDataType
 from app.models.postgres import PiSample
 from app.models.section import Section
 from app.models.variable_type import VariableType
+from app.schemas.boxplot import BoxPlotRequest
+from app.schemas.filters import FilterRuleRequest
+from app.services.boxplot_service import BoxPlotService, _build_toolkit_buckets
 
 
 def _make_numeric_tag(db_session: Session, *, code: str, unit: str = "°C") -> PiTag:
@@ -410,3 +419,173 @@ def test_boxplot_weekday_and_timerange_rules(
     bucket = resp.json()["series"][0]["buckets"][0]
     assert bucket["count"] == 1
     assert bucket["median"] == 10.0
+
+
+def test_build_toolkit_buckets_sanitizes_nan_and_skips_non_finite_core() -> None:
+    req = BoxPlotRequest(
+        tag_ids=[1],
+        start_time=datetime(2026, 6, 1, 0, 0, tzinfo=UTC),
+        end_time=datetime(2026, 6, 1, 1, 0, tzinfo=UTC),
+        group_by="none",
+    )
+    tz = ZoneInfo("UTC")
+    valid_with_nan_extras = (
+        None,
+        5,
+        1.0,
+        10.0,
+        3.0,
+        5.0,
+        7.0,
+        float("nan"),
+        float("inf"),
+        float("nan"),
+        2.0,
+        9.0,
+        float("-inf"),
+        4.0,
+        1.0,
+        9.0,
+        float("nan"),
+        float("inf"),
+    )
+    corrupt_core_row = (
+        None,
+        5,
+        float("nan"),
+        10.0,
+        3.0,
+        5.0,
+        7.0,
+        5.0,
+        1.0,
+        1.0,
+        2.0,
+        8.0,
+        9.0,
+        4.0,
+        1.0,
+        9.0,
+        0.0,
+        1.0,
+    )
+
+    buckets = _build_toolkit_buckets([valid_with_nan_extras, corrupt_core_row], req, tz)
+    assert len(buckets) == 1
+    bucket = buckets[0]
+    assert bucket.mean is None
+    assert bucket.stddev is None
+    assert bucket.outliers == [10.0]
+    json_payload = bucket.model_dump_json()
+    assert "nan" not in json_payload.lower()
+    assert "inf" not in json_payload.lower()
+
+
+def test_boxplot_execute_sql_maps_query_canceled_to_query_limit_exceeded() -> None:
+    db = MagicMock()
+    orig = SimpleNamespace(sqlstate="57014")
+    exc = DBAPIError("SELECT 1", {}, orig)
+
+    def execute_side_effect(sql, params=None):
+        if "SET LOCAL statement_timeout" in str(sql):
+            return MagicMock()
+        raise exc
+
+    db.execute.side_effect = execute_side_effect
+    service = BoxPlotService(db)
+    with pytest.raises(QueryLimitExceededError):
+        service._execute_sql("SELECT 1", {})
+
+
+def test_boxplot_raw_sql_uses_lateral_when_few_ranges_and_falls_back_when_many() -> None:
+    req = BoxPlotRequest(
+        tag_ids=[1],
+        start_time=datetime(2026, 6, 1, 0, 0, tzinfo=UTC),
+        end_time=datetime(2026, 6, 2, 0, 0, tzinfo=UTC),
+        group_by="none",
+        filter_rules=[FilterRuleRequest(kind="numeric", tag_id=99, operator="greaterThan", value=10.0)],
+    )
+    tz = ZoneInfo("UTC")
+
+    def run_with_range_count(mr_text: str, range_count: int) -> tuple[list[str], list]:
+        executed_sqls: list[str] = []
+        db = MagicMock()
+
+        def execute_side_effect(sql, params=None):
+            sql_text = str(sql)
+            if "SET LOCAL statement_timeout" in sql_text:
+                return MagicMock()
+            executed_sqls.append(sql_text)
+            res = MagicMock()
+            if "AS mr_text" in sql_text:
+                res.first.return_value = (mr_text, range_count)
+            else:
+                res.fetchall.return_value = []
+            return res
+
+        db.execute.side_effect = execute_side_effect
+        service = BoxPlotService(db)
+        buckets = service._compute_from_raw_sql(1, 1, req, tz, "UTC", "", {})
+        return executed_sqls, buckets
+
+    # Empty multirange short-circuits before scanning pi_samples_timescale
+    sqls_empty, buckets_empty = run_with_range_count("{}", 0)
+    assert buckets_empty == []
+    assert len(sqls_empty) == 1
+
+    # Few intervals (<= 256) uses unnest + JOIN LATERAL
+    sqls_few, _ = run_with_range_count("{[2026-06-01 00:00:00+00,2026-06-01 01:00:00+00)}", 2)
+    assert len(sqls_few) == 2
+    assert "JOIN LATERAL" in sqls_few[1]
+    assert "unnest(CAST(:cf_combined_mr AS tstzmultirange))" in sqls_few[1]
+
+    # Many intervals (> 256) falls back to single-pass <@
+    sqls_many, _ = run_with_range_count("{[2026-06-01 00:00:00+00,2026-06-01 01:00:00+00)}", 300)
+    assert len(sqls_many) == 2
+    assert "JOIN LATERAL" not in sqls_many[1]
+    assert "s.ts <@ CAST(:cf_combined_mr AS tstzmultirange)" in sqls_many[1]
+
+
+def test_boxplot_compute_reuses_shared_reference_intervals_across_tags() -> None:
+    tag1 = PiTag(id=1, section_id=10, pi_tag_name="T1", display_name="T1", active=True)
+    tag2 = PiTag(id=2, section_id=10, pi_tag_name="T2", display_name="T2", active=True)
+    tags_by_id = {1: tag1, 2: tag2}
+
+    db = MagicMock()
+    db.bind = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    reference_resolve_calls = 0
+
+    def execute_side_effect(sql, params=None):
+        nonlocal reference_resolve_calls
+        sql_text = str(sql)
+        res = MagicMock()
+        if "to_regclass" in sql_text:
+            res.scalar_one.return_value = False
+            return res
+        if "SET LOCAL statement_timeout" in sql_text:
+            return res
+        if "SELECT CAST(mr AS text) FROM cf_0_mr" in sql_text:
+            reference_resolve_calls += 1
+            res.scalar_one.return_value = "{[2026-06-01 00:00:00+00,2026-06-01 01:00:00+00)}"
+            return res
+        if "AS mr_text" in sql_text:
+            res.first.return_value = ("{[2026-06-01 00:00:00+00,2026-06-01 01:00:00+00)}", 1)
+            return res
+        res.fetchall.return_value = []
+        return res
+
+    db.execute.side_effect = execute_side_effect
+
+    service = BoxPlotService(db)
+    with patch.object(service.repo, "get", side_effect=lambda tid: tags_by_id.get(tid)):
+        req = BoxPlotRequest(
+            tag_ids=[1, 2],
+            start_time=datetime(2026, 6, 1, 0, 0, tzinfo=UTC),
+            end_time=datetime(2026, 6, 2, 0, 0, tzinfo=UTC),
+            group_by="none",
+            filter_rules=[FilterRuleRequest(kind="numeric", tag_id=99, operator="greaterThan", value=10.0)],
+        )
+        resp = service.compute(req)
+
+    assert len(resp.series) == 2
+    assert reference_resolve_calls == 1

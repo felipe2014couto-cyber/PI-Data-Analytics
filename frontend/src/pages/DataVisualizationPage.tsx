@@ -55,7 +55,7 @@ import { VisualConfigurationsPanel } from "../components/VisualConfigurationsPan
 import { PageHeader } from "../components/PageHeader";
 import { AdvancedFiltersPanel, isFixedAnalysisTag, stripRetiredNamedFilterRules } from "../components/AdvancedFiltersPanel";
 import { CyclicFiltersModal, type CyclicLimitVariableOption } from "../components/CyclicFiltersModal";
-import { applyLineAssignments, buildChartDataGroups, resolveVisualization } from "../utils/chartData";
+import { applyLineAssignments, buildChartDataGroups, isBoxPlotVisualization, resolveVisualization } from "../utils/chartData";
 import { downloadWideTimeSeriesCsv, buildCsvFilename, buildTimeSeriesCsv, buildWideTimeSeriesCsv, downloadBlob } from "../utils/csv";
 import { downloadTimeSeriesXlsx } from "../utils/xlsx";
 import { applyDataFilters, validateFilterConfiguration } from "../utils/dataFilters";
@@ -121,7 +121,7 @@ interface FiltersState {
   mode: TimeSeriesMode;
   interval: string;
   resolutionMode: string;
-  ignoreBadQuality: boolean;
+  ignoreBadQuality: true;
   visualization: VisualizationType;
   timeAnalysisRule: TimeAnalysisRule;
   filtersEnabled: boolean;
@@ -149,6 +149,9 @@ const INITIAL_FILTERS: FiltersState = {
   filtersEnabled: true,
   filterConfiguration: INITIAL_FILTER_CONFIG,
 };
+
+const INITIAL_BOX_PLOT_GROUP_BY: BoxPlotGroupBy = "none";
+const INITIAL_BOX_PLOT_SHOW_OUTLIERS = true;
 
 function intervalToSeconds(value: string): number {
   const match = /^(\d+)([smhd])$/.exec(value);
@@ -292,23 +295,6 @@ const INITIAL_VISUAL_RULES: VisualRulesState = {
   secondaryYAxisRange: { auto: true, min: null, max: null },
 };
 
-function syncQualityConfig(
-  prev: FiltersState,
-  ignoreBadQuality: boolean,
-): FiltersState {
-  return {
-    ...prev,
-    ignoreBadQuality,
-    filterConfiguration: {
-      ...prev.filterConfiguration,
-      quality: {
-        ...prev.filterConfiguration.quality,
-        excludeBad: ignoreBadQuality,
-      },
-    },
-  };
-}
-
 function readCepChartLink() {
   const params = new URLSearchParams(window.location.search);
   const equipmentId = Number(params.get("equipment"));
@@ -373,11 +359,14 @@ export function DataVisualizationPage() {
       end: normalizeDateTimeInput(formatDateTimeLocal(new Date(cepChartLink.end))),
     },
   } : INITIAL_FILTERS);
+  const usesBoxPlot = isBoxPlotVisualization(filters.visualization);
+  const simplifiedBoxPlot = filters.visualization === "boxplotSimplified";
+  const boxPlotTitle = simplifiedBoxPlot ? "Boxplot simplificado" : "Boxplot";
   const [selectedTagIds, setSelectedTagIds] = useState<number[]>(cepChartLink ? [cepChartLink.tagId] : []);
   const [seriesAssignments, setSeriesAssignments] = useState<SeriesAssignment[]>([]);
   const [metricConfiguration, setMetricConfiguration] = useState<MetricConfiguration>({ kind: "none" });
-  const [boxPlotGroupBy, setBoxPlotGroupBy] = useState<BoxPlotGroupBy>("none");
-  const [boxPlotShowOutliers, setBoxPlotShowOutliers] = useState<boolean>(true);
+  const [boxPlotGroupBy, setBoxPlotGroupBy] = useState<BoxPlotGroupBy>(INITIAL_BOX_PLOT_GROUP_BY);
+  const [boxPlotShowOutliers, setBoxPlotShowOutliers] = useState(INITIAL_BOX_PLOT_SHOW_OUTLIERS);
   const [boxPlotData, setBoxPlotData] = useState<BoxPlotResponse | null>(null);
   const [boxPlotLoading, setBoxPlotLoading] = useState<boolean>(false);
   const [boxPlotError, setBoxPlotError] = useState<string | null>(null);
@@ -416,7 +405,6 @@ export function DataVisualizationPage() {
     analysisModel: AnalysisModel;
     timePeriod: TimePeriod;
     selectedTagIds: number[];
-    ignoreBadQuality: boolean;
     timeAnalysisRule: TimeAnalysisRule;
     mode: TimeSeriesMode;
     interval: string;
@@ -437,6 +425,7 @@ export function DataVisualizationPage() {
   const [piHealth, setPiHealth] = useState<PiHealth | null>(null);
   const [csvCompleteLoading, setCsvCompleteLoading] = useState(false);
   const [xlsxCompleteLoading, setXlsxCompleteLoading] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -744,23 +733,24 @@ export function DataVisualizationPage() {
       ));
   }, [tags, equipmentMap, sectionMap, variableTypeMap]);
 
-  const filteredTagOptions = useMemo(() => {
+  const filterTagOptions = useCallback((selection: Pick<FiltersState, "equipmentId" | "sectionId" | "variableTypeId">) => {
     return tagOptions.filter((option) => {
-      if (filters.equipmentId) {
-        const equipment = equipmentMap.get(filters.equipmentId);
+      if (selection.equipmentId) {
+        const equipment = equipmentMap.get(selection.equipmentId);
         if (!equipment || option.equipmentCode !== equipment.code) return false;
       }
-      if (filters.sectionId) {
-        const section = sectionMap.get(filters.sectionId);
-        if (!section || (option.sectionId !== null && option.sectionId !== filters.sectionId)) return false;
+      if (selection.sectionId) {
+        const section = sectionMap.get(selection.sectionId);
+        if (!section || (option.sectionId !== null && option.sectionId !== selection.sectionId)) return false;
       }
-      if (filters.variableTypeId) {
-        const variableType = variableTypeMap.get(filters.variableTypeId);
+      if (selection.variableTypeId) {
+        const variableType = variableTypeMap.get(selection.variableTypeId);
         if (!variableType || option.variableTypeCode !== variableType.code) return false;
       }
       return true;
     });
-  }, [tagOptions, filters, equipmentMap, sectionMap, variableTypeMap]);
+  }, [tagOptions, equipmentMap, sectionMap, variableTypeMap]);
+  const filteredTagOptions = useMemo(() => filterTagOptions(filters), [filterTagOptions, filters]);
 
   const activeDynamicFilters = useMemo<DynamicAnalysisFilter[]>(() => {
     if (!filters.filtersEnabled || !filters.sectionId) return [];
@@ -809,37 +799,40 @@ export function DataVisualizationPage() {
     }
   }, [filters.timePeriod]);
 
-  const selectedAssignmentTags = useMemo<AssignmentTag[]>(() => {
-    const tagsById = new Map(tags.map((tag) => [tag.id, tag]));
-    const resolveUnit = (tagId: number, seriesUnit?: string | null) => {
-      const tag = tagsById.get(tagId);
-      return (
-        seriesUnit?.trim() ||
-        tag?.engineering_unit?.trim() ||
-        (tag ? variableTypeMap.get(tag.variable_type_id)?.default_unit?.trim() : null) ||
-        null
-      );
-    };
+  const resolveAssignmentUnit = useCallback((tagId: number, seriesUnit?: string | null) => {
+    const tag = piTagById.get(tagId);
+    return seriesUnit?.trim() || tag?.engineering_unit?.trim() ||
+      (tag ? variableTypeMap.get(tag.variable_type_id)?.default_unit?.trim() : null) || null;
+  }, [piTagById, variableTypeMap]);
 
+  const buildAssignmentTags = useCallback((tagIds: number[]): AssignmentTag[] => tagIds.flatMap((tagId) => {
+    const tag = piTagById.get(tagId);
+    return tag ? [{ tagId, unit: resolveAssignmentUnit(tagId), numeric: tag.data_type === "NUMERIC" }] : [];
+  }), [piTagById, resolveAssignmentUnit]);
+
+  const selectedAssignmentTags = useMemo<AssignmentTag[]>(() => {
     const visibleSeries = query.timeSeries?.series.filter((series) => !analysisHiddenTagIds.has(series.tag_id));
     if (visibleSeries?.some((series) => series.series_instance_id)) {
       return visibleSeries.map((series) => ({
         tagId: series.tag_id,
         seriesInstanceId: series.series_instance_id ?? undefined,
-        unit: resolveUnit(series.tag_id, series.unit),
+        unit: resolveAssignmentUnit(series.tag_id, series.unit),
         numeric: series.points.some((point) => typeof point.value === "number" && Number.isFinite(point.value)),
       }));
     }
-    return chartTagIds.flatMap((tagId) => {
-      const tag = tagsById.get(tagId);
-      return tag ? [{ tagId, unit: resolveUnit(tagId), numeric: tag.data_type === "NUMERIC" }] : [];
-    });
-  }, [analysisHiddenTagIds, chartTagIds, tags, variableTypeMap, query.timeSeries]);
+    return buildAssignmentTags(chartTagIds);
+  }, [analysisHiddenTagIds, chartTagIds, resolveAssignmentUnit, buildAssignmentTags, query.timeSeries]);
 
   useEffect(() => {
     if (!lookupsLoaded) return;
-    setSeriesAssignments((current) => reconcileAssignments(current, selectedAssignmentTags));
-  }, [selectedAssignmentTags, lookupsLoaded]);
+    setSeriesAssignments((current) => {
+      if (comparison.type !== "disabled" && !query.timeSeries &&
+        current.some((assignment) => assignmentIdentity(assignment) !== `tag:${assignment.tagId}`)) {
+        return current;
+      }
+      return reconcileAssignments(current, selectedAssignmentTags);
+    });
+  }, [selectedAssignmentTags, lookupsLoaded, comparison.type, query.timeSeries]);
 
   const orderedTimeSeries = useMemo(() => {
     if (!query.timeSeries) return null;
@@ -1006,10 +999,10 @@ export function DataVisualizationPage() {
   );
 
   useEffect(() => {
-    if (scatterInitializedRef.current || actualNumericIds.size < 2) return;
+    if (filters.visualization !== "scatter" || scatterInitializedRef.current || actualNumericIds.size < 2) return;
     scatterInitializedRef.current = true;
     setSeriesAssignments((current) => initializeScatterAssignments(current, current.filter((item) => actualNumericIds.has(assignmentIdentity(item))).map((item) => item.tagId)));
-  }, [actualNumericIds]);
+  }, [actualNumericIds, filters.visualization]);
   const showBothCharts = numericChart !== null && textualChart !== null;
   const boxPlotGroups = useMemo(
     () => groupSeriesByUnit(numericChart?.series ?? []),
@@ -1229,8 +1222,10 @@ export function DataVisualizationPage() {
   const handleFilterConfigurationChange = (filterConfiguration: DataFilterConfiguration) => {
     setFilters((prev) => ({
       ...prev,
-      filterConfiguration,
-      ignoreBadQuality: filterConfiguration.quality.excludeBad,
+      filterConfiguration: {
+        ...filterConfiguration,
+        quality: { ...filterConfiguration.quality, excludeBad: true },
+      },
     }));
   };
 
@@ -1335,28 +1330,45 @@ export function DataVisualizationPage() {
     }
   };
 
-  const handleClear = () => {
+  const resetQueryResult = () => {
     abortRef.current?.abort();
+    boxPlotAbortRef.current?.abort();
     zoomAbortRef.current?.abort();
+    requestSeqRef.current += 1;
+    boxPlotSeqRef.current += 1;
     zoomRequestSeqRef.current += 1;
     zoomInFlightRef.current = null;
     zoomCacheRef.current.clear();
     zoomRejectedRef.current.clear();
     initialQueryRef.current = null;
     queryIdRef.current = null;
+    setCancelling(false);
+    setLastQueriedState(null);
+    setQuery(INITIAL_QUERY);
+    setZoomQuery(INITIAL_ZOOM_QUERY);
+    setZoomedRange(null);
+    setBoxPlotData(null);
+    setBoxPlotLoading(false);
+    setBoxPlotError(null);
+    setFilterValidationError(null);
+    setExportError(null);
+    setSharedMarkers([]);
+  };
+
+  const handleClear = () => {
+    resetQueryResult();
     setFilters(INITIAL_FILTERS);
     setDynamicFilters({});
+    setBoxPlotGroupBy(INITIAL_BOX_PLOT_GROUP_BY);
+    setBoxPlotShowOutliers(INITIAL_BOX_PLOT_SHOW_OUTLIERS);
+    setCyclicLimitsEnabled(false);
+    setCyclicLimitSelectedSeries(new Set());
     setSelectedTagIds([]);
     setSeriesAssignments([]);
     setMetricConfiguration({ kind: "none" });
     setComparison(INITIAL_COMPARISON);
     setVisualRules(INITIAL_VISUAL_RULES);
     scatterInitializedRef.current = false;
-    setLastQueriedState(null);
-    setQuery(INITIAL_QUERY);
-    setZoomQuery(INITIAL_ZOOM_QUERY);
-    setFilterValidationError(null);
-    setSharedMarkers([]);
   };
 
   const handleScaleModeChange = (mode: ScaleMode) => {
@@ -1462,6 +1474,8 @@ export function DataVisualizationPage() {
   const visualConfigurationDocument = buildVisualConfigurationDocument({
     filters,
     dynamicFilters,
+    boxPlot: { groupBy: boxPlotGroupBy, showOutliers: boxPlotShowOutliers },
+    cyclicLimits: { enabled: cyclicLimitsEnabled, selectedSeriesInstanceIds: Array.from(cyclicLimitSelectedSeries).sort() },
     selectedTagIds,
     seriesAssignments,
     metricConfiguration,
@@ -1469,36 +1483,66 @@ export function DataVisualizationPage() {
     visualRules,
   });
 
-  const openVisualConfiguration = (document: VisualConfigurationDocument) => {
-    const defaults: PersistablePageState = {
+  const openVisualConfiguration = (document: VisualConfigurationDocument): VisualConfigurationDocument => {
+    const defaults = {
       filters: INITIAL_FILTERS,
+      boxPlot: { groupBy: INITIAL_BOX_PLOT_GROUP_BY, showOutliers: INITIAL_BOX_PLOT_SHOW_OUTLIERS },
+      cyclicLimits: { enabled: false, selectedSeriesInstanceIds: [] },
       selectedTagIds: [],
       seriesAssignments: [],
       metricConfiguration: { kind: "none" },
       comparison: INITIAL_COMPARISON,
       visualRules: INITIAL_VISUAL_RULES,
-    };
+    } satisfies PersistablePageState;
     const restored = normalizeVisualConfigurationDocument(document, defaults, APPLICATION_TIMEZONE);
-    const baseFilterConfiguration = restored.filters.filterConfiguration ?? { quality: { excludeBad: false, excludeQuestionable: false, excludeSubstituted: false }, rules: [] };
+    const baseFilterConfiguration = restored.filters.filterConfiguration ?? INITIAL_FILTER_CONFIG;
     const cleanedFilterConfiguration = {
       ...baseFilterConfiguration,
+      quality: { ...baseFilterConfiguration.quality, excludeBad: true },
       rules: stripRetiredNamedFilterRules(baseFilterConfiguration.rules ?? []),
     };
-    setFilters({
+    const nextFilters: FiltersState = {
       ...INITIAL_FILTERS,
       ...restored.filters,
-      timeAnalysisRule: restored.filters.timeAnalysisRule ?? (restored.filters.analysisModel === "cyclic" ? "DEFAULT" : "MEDIA"),
+      ignoreBadQuality: true,
+      timeAnalysisRule: restored.filters.analysisModel === "unit" && (!restored.filters.timeAnalysisRule || restored.filters.timeAnalysisRule === "DEFAULT")
+        ? "MEDIA"
+        : restored.filters.timeAnalysisRule ?? INITIAL_FILTERS.timeAnalysisRule,
       filtersEnabled: restored.filters.filtersEnabled ?? true,
       filterConfiguration: cleanedFilterConfiguration,
-    });
+    };
+    const availableTags = lookupsLoaded ? new Set(filterTagOptions(nextFilters).map((tag) => tag.id)) : null;
+    const nextTagIds = availableTags ? restored.selectedTagIds.filter((id) => availableTags.has(id)) : restored.selectedTagIds;
+    const hasComparisonAssignments = restored.comparison.type !== "disabled" &&
+      restored.seriesAssignments.some((assignment) => assignmentIdentity(assignment) !== `tag:${assignment.tagId}`);
+    const nextAssignments = lookupsLoaded && !hasComparisonAssignments
+      ? reconcileAssignments(restored.seriesAssignments, buildAssignmentTags(nextTagIds))
+      : restored.seriesAssignments;
+    const boxPlot = restored.boxPlot ?? defaults.boxPlot;
+    const cyclicLimits = restored.cyclicLimits ?? defaults.cyclicLimits;
+
+    resetQueryResult();
+    setFilters(nextFilters);
     setDynamicFilters(restored.dynamicFilters ?? {});
-    setSelectedTagIds(restored.selectedTagIds);
-    setSeriesAssignments(restored.seriesAssignments);
+    setBoxPlotGroupBy(boxPlot.groupBy);
+    setBoxPlotShowOutliers(boxPlot.showOutliers);
+    setCyclicLimitsEnabled(cyclicLimits.enabled);
+    setCyclicLimitSelectedSeries(new Set(cyclicLimits.selectedSeriesInstanceIds));
+    setSelectedTagIds(nextTagIds);
+    setSeriesAssignments(nextAssignments);
     setMetricConfiguration(restored.metricConfiguration);
     setComparison(restored.comparison);
     setVisualRules(restored.visualRules);
-    scatterInitializedRef.current = restored.seriesAssignments.some((item) => item.scatterRole !== "none");
-    setQuery(INITIAL_QUERY);
+    scatterInitializedRef.current = restored.seriesAssignments.some((item) => item.scatterRole !== "none") ||
+      (nextFilters.visualization === "scatter" && restored.seriesAssignments.length > 0);
+    return buildVisualConfigurationDocument({
+      ...restored,
+      filters: nextFilters,
+      boxPlot,
+      cyclicLimits: { ...cyclicLimits, selectedSeriesInstanceIds: Array.from(new Set(cyclicLimits.selectedSeriesInstanceIds)).sort() },
+      selectedTagIds: nextTagIds,
+      seriesAssignments: nextAssignments,
+    });
   };
 
   const computeValidationError = (): string | null => {
@@ -1703,7 +1747,7 @@ export function DataVisualizationPage() {
   }, [comparison, filters.interval, filters.mode, filters.resolutionMode, dynamicPointsPerTag, filters.timePeriod.kind, filters.ignoreBadQuality, queryTagIds, activeBoxPlotFilterRules, activeBoxPlotQualityFilter, activeDynamicFilters, filters.sectionId]);
 
   const runQuery = async (visualization = filters.visualization) => {
-    const boxPlotOnly = visualization === "boxplot" && filters.analysisModel === "cyclic" && comparison.type === "disabled";
+    const boxPlotOnly = isBoxPlotVisualization(visualization) && filters.analysisModel === "cyclic" && comparison.type === "disabled";
     const error = computeValidationError();
     if (error) {
       setFilterValidationError(error);
@@ -1779,7 +1823,6 @@ export function DataVisualizationPage() {
       analysisModel: filters.analysisModel,
       timePeriod: JSON.parse(JSON.stringify(filters.timePeriod)),
       selectedTagIds: [...selectedTagIds],
-      ignoreBadQuality: filters.ignoreBadQuality,
       timeAnalysisRule: filters.timeAnalysisRule,
       mode: filters.mode,
       interval: filters.interval,
@@ -1805,7 +1848,7 @@ export function DataVisualizationPage() {
           start_time: resolvedPeriod.startTime, end_time: resolvedPeriod.endTime,
           filter_configuration: {
             filtersEnabled: filters.filtersEnabled,
-            quality: filters.filterConfiguration?.quality ?? { excludeBad: false, excludeQuestionable: false, excludeSubstituted: false },
+            quality: filters.filterConfiguration.quality,
             rules: filters.filtersEnabled ? (filters.filterConfiguration?.rules ?? []).filter((rule) => rule.enabled) : [],
           },
           analysis_filters: filters.filtersEnabled ? activeDynamicFilters : [],
@@ -2166,7 +2209,6 @@ export function DataVisualizationPage() {
     const currentTags = [...selectedTagIds].sort((a, b) => a - b);
     const prevTags = [...lastQueriedState.selectedTagIds].sort((a, b) => a - b);
     if (currentTags.length !== prevTags.length || currentTags.some((id, idx) => id !== prevTags[idx])) return true;
-    if (filters.ignoreBadQuality !== lastQueriedState.ignoreBadQuality) return true;
     if (filters.timeAnalysisRule !== lastQueriedState.timeAnalysisRule) return true;
     if (filters.mode !== lastQueriedState.mode) return true;
     if (filters.interval !== lastQueriedState.interval) return true;
@@ -2182,7 +2224,6 @@ export function DataVisualizationPage() {
     filters.analysisModel,
     filters.timePeriod,
     selectedTagIds,
-    filters.ignoreBadQuality,
     filters.timeAnalysisRule,
     filters.mode,
     filters.interval,
@@ -2311,7 +2352,7 @@ export function DataVisualizationPage() {
 
   useEffect(() => {
     if (
-      filters.visualization !== "boxplot" ||
+      !usesBoxPlot ||
       comparison.type !== "disabled" ||
       Boolean(query.unitAnalysis) ||
       query.loading ||
@@ -2320,15 +2361,15 @@ export function DataVisualizationPage() {
     ) {
       boxPlotAbortRef.current?.abort();
       setBoxPlotLoading(false);
-      if (filters.visualization !== "boxplot" || comparison.type !== "disabled") {
+      if (!usesBoxPlot || comparison.type !== "disabled") {
         setBoxPlotData(null);
         setBoxPlotError(null);
       }
       return;
     }
 
-    const startIso = chartStart.toISOString();
-    const endIso = chartEnd.toISOString();
+    const startIso = baseStart.toISOString();
+    const endIso = baseEnd.toISOString();
     if (Date.parse(startIso) >= Date.parse(endIso)) {
       return;
     }
@@ -2375,15 +2416,15 @@ export function DataVisualizationPage() {
       controller.abort();
     };
   }, [
-    filters.visualization,
+    usesBoxPlot,
     filters.ignoreBadQuality,
     filters.sectionId,
     comparison.type,
     query.unitAnalysis,
     query.loading,
     resolvedForResult,
-    chartStart,
-    chartEnd,
+    baseStart,
+    baseEnd,
     boxPlotTargetTagIds,
     boxPlotGroupBy,
     activeDynamicFilters,
@@ -2942,79 +2983,50 @@ export function DataVisualizationPage() {
 
   const equipmentTitle = selectedEquipment?.code ?? "Máquina";
   const chartEquipmentTitle = isResultOutdated && lastQueriedState ? lastQueriedState.equipmentTitle : equipmentTitle;
+  const boxPlotExportData =
+    query.boxPlotOnly && !boxPlotLoading && !boxPlotError && !isResultOutdated &&
+    boxPlotData && boxPlotData.query_execution.total_samples > 0
+      ? boxPlotData
+      : null;
+  const xlsxTargetSeries = filteredTimeSeries ?? query.timeSeries;
 
-  const handleCsvComplete = useCallback(async () => {
+  const handleCompleteExport = async (format: "csv" | "xlsx") => {
     if (!query.resolvedPeriod || selectedTagIds.length === 0) return;
-    setCsvCompleteLoading(true);
+    const label = format === "csv" ? "CSV" : "Excel";
+    const setLoading = format === "csv" ? setCsvCompleteLoading : setXlsxCompleteLoading;
+    setLoading(true);
+    setExportError(null);
     try {
-      const controller = new AbortController();
-      const response = await timeSeriesApi.exportCsv(
-        {
-          tag_ids: selectedTagIds,
-          start_time: query.resolvedPeriod.startTime,
-          end_time: query.resolvedPeriod.endTime,
-          mode: "recorded",
-          section_id: filters.sectionId ?? undefined,
-          analysis_filters: filters.sectionId && activeDynamicFilters.length > 0 ? activeDynamicFilters : undefined,
-          filter_rules: activeBoxPlotFilterRules.length > 0 ? activeBoxPlotFilterRules : undefined,
-          quality_filter: activeBoxPlotQualityFilter,
-          timezone: APPLICATION_TIMEZONE,
-          ignore_bad_quality: filters.ignoreBadQuality,
-        },
-        controller.signal,
-      );
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "exportacao_completa_pi.csv";
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      const params = {
+        tag_ids: boxPlotExportData ? boxPlotTargetTagIds : selectedTagIds,
+        start_time: boxPlotExportData?.start_time ?? query.resolvedPeriod.startTime,
+        end_time: boxPlotExportData?.end_time ?? query.resolvedPeriod.endTime,
+        mode: "recorded" as const,
+        section_id: filters.sectionId ?? undefined,
+        analysis_filters: filters.sectionId && activeDynamicFilters.length > 0 ? activeDynamicFilters : undefined,
+        filter_rules: activeBoxPlotFilterRules.length > 0 ? activeBoxPlotFilterRules : undefined,
+        quality_filter: activeBoxPlotQualityFilter,
+        timezone: boxPlotExportData?.timezone ?? APPLICATION_TIMEZONE,
+        ignore_bad_quality: filters.ignoreBadQuality,
+      };
+      const response = format === "csv"
+        ? await timeSeriesApi.exportCsv({ ...params, layout: boxPlotExportData ? "long" : undefined })
+        : await timeSeriesApi.exportXlsx(params);
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null);
+        const message = failure?.error?.message ?? failure?.detail;
+        setExportError(typeof message === "string" && message
+          ? message
+          : `Falha ao baixar o ${label} (HTTP ${response.status}). Tente novamente.`);
+        return;
+      }
+      downloadBlob(await response.blob(), `exportacao_completa_pi.${format}`);
     } catch {
-      // Ignore cancellation errors
+      setExportError(`Não foi possível baixar o ${label}. Tente novamente.`);
     } finally {
-      setCsvCompleteLoading(false);
+      setLoading(false);
     }
-  }, [query.resolvedPeriod, selectedTagIds, filters.sectionId, filters.ignoreBadQuality, activeDynamicFilters, activeBoxPlotFilterRules, activeBoxPlotQualityFilter]);
-
-  const handleXlsxComplete = useCallback(async () => {
-    if (!query.resolvedPeriod || selectedTagIds.length === 0) return;
-    setXlsxCompleteLoading(true);
-    try {
-      const controller = new AbortController();
-      const response = await timeSeriesApi.exportXlsx(
-        {
-          tag_ids: selectedTagIds,
-          start_time: query.resolvedPeriod.startTime,
-          end_time: query.resolvedPeriod.endTime,
-          mode: "recorded",
-          section_id: filters.sectionId ?? undefined,
-          analysis_filters: filters.sectionId && activeDynamicFilters.length > 0 ? activeDynamicFilters : undefined,
-          filter_rules: activeBoxPlotFilterRules.length > 0 ? activeBoxPlotFilterRules : undefined,
-          quality_filter: activeBoxPlotQualityFilter,
-          timezone: APPLICATION_TIMEZONE,
-          ignore_bad_quality: filters.ignoreBadQuality,
-        },
-        controller.signal,
-      );
-      if (!response.ok) return;
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "exportacao_completa_pi.xlsx";
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    } catch {
-      // Ignore cancellation errors
-    } finally {
-      setXlsxCompleteLoading(false);
-    }
-  }, [query.resolvedPeriod, selectedTagIds, filters.sectionId, filters.ignoreBadQuality, activeDynamicFilters, activeBoxPlotFilterRules, activeBoxPlotQualityFilter]);
+  };
 
   const errorByTagId = useMemo(() => {
     const map = new Map<number, { code: string; message: string }>();
@@ -3063,7 +3075,12 @@ export function DataVisualizationPage() {
               variant="outline-success"
               size="sm"
               onClick={() => {
+                if (boxPlotExportData) {
+                  void handleCompleteExport("csv");
+                  return;
+                }
                 if (filteredTimeSeries) {
+                  setExportError(null);
                   const csv = filteredTimeSeries.query_execution?.strategy === "timescaledb_recorded"
                     ? buildTimeSeriesCsv(filteredTimeSeries)
                     : buildWideTimeSeriesCsv(filteredTimeSeries, APPLICATION_TIMEZONE);
@@ -3071,28 +3088,36 @@ export function DataVisualizationPage() {
                   downloadBlob(blob, buildCsvFilename(filteredTimeSeries, "filtrado").replace("pi-analytics-data", "dados_pi_filtrados"));
                 }
               }}
-              disabled={Boolean(query.unitAnalysis) || !filteredTimeSeries || filteredTimeSeries.series.length === 0}
+              disabled={Boolean(query.unitAnalysis) || csvCompleteLoading || xlsxCompleteLoading || (!boxPlotExportData && !filteredTimeSeries?.series.length)}
               data-testid="download-csv-filtered"
             >
-              <i className="bi bi-filetype-csv me-1" /> Baixar CSV filtrado
+              <i className="bi bi-filetype-csv me-1" /> {csvCompleteLoading ? "Gerando CSV..." : "Baixar CSV filtrado"}
             </Button>
             <Button
               variant="outline-success"
               size="sm"
               onClick={() => {
-                const targetSeries = filteredTimeSeries ?? query.timeSeries;
-                if (targetSeries) {
-                  downloadTimeSeriesXlsx(targetSeries, filteredTimeSeries ? "filtrado" : "original", APPLICATION_TIMEZONE);
+                if (boxPlotExportData) {
+                  void handleCompleteExport("xlsx");
+                } else if (xlsxTargetSeries) {
+                  setExportError(null);
+                  downloadTimeSeriesXlsx(xlsxTargetSeries, filteredTimeSeries ? "filtrado" : "original", APPLICATION_TIMEZONE);
                 }
               }}
-              disabled={Boolean(query.unitAnalysis) || !(filteredTimeSeries ?? query.timeSeries) || (filteredTimeSeries ?? query.timeSeries)!.series.length === 0}
+              disabled={Boolean(query.unitAnalysis) || csvCompleteLoading || xlsxCompleteLoading || (!boxPlotExportData && !xlsxTargetSeries?.series.length)}
               data-testid="download-xlsx-filtered"
             >
-              <i className="bi bi-file-earmark-excel me-1" /> Baixar Excel (.xlsx)
+              <i className="bi bi-file-earmark-excel me-1" /> {xlsxCompleteLoading ? "Gerando Excel..." : "Baixar Excel (.xlsx)"}
             </Button>
           </div>
         }
       />
+
+      {exportError ? (
+        <Alert variant="danger" dismissible onClose={() => setExportError(null)}>
+          {exportError}
+        </Alert>
+      ) : null}
 
       {lookupError ? (
         <Alert variant="warning" className="mb-3">
@@ -3146,7 +3171,6 @@ export function DataVisualizationPage() {
                 onIntervalChange={(value) => setFilters((prev) => ({ ...prev, interval: value }))}
                 resolutionMode={filters.resolutionMode}
                 onResolutionModeChange={(value) => setFilters((prev) => ({ ...prev, resolutionMode: value }))}
-                ignoreBadQuality={filters.ignoreBadQuality}
                 onCancel={handleCancel}
                 csvCompleteLoading={csvCompleteLoading}
                 xlsxCompleteLoading={xlsxCompleteLoading}
@@ -3155,15 +3179,12 @@ export function DataVisualizationPage() {
                   Boolean(activeBoxPlotQualityFilter) ||
                   (Boolean(filters.sectionId) && activeDynamicFilters.length > 0)
                 }
-                onCsvComplete={() => void handleCsvComplete()}
-                onXlsxComplete={() => void handleXlsxComplete()}
-                onIgnoreBadQualityChange={(value) =>
-                  setFilters((prev) => syncQualityConfig(prev, value))
-                }
+                onCsvComplete={() => void handleCompleteExport("csv")}
+                onXlsxComplete={() => void handleCompleteExport("xlsx")}
                 visualization={filters.visualization}
                 onVisualizationChange={(visualization) => {
                   setFilters((prev) => ({ ...prev, visualization }));
-                  if (query.boxPlotOnly && visualization !== "boxplot") void runQuery(visualization);
+                  if (query.boxPlotOnly && !isBoxPlotVisualization(visualization)) void runQuery(visualization);
                 }}
                 seriesConfiguration={
                   <SeriesAssignmentsPanel
@@ -3352,7 +3373,7 @@ export function DataVisualizationPage() {
                   ) : null}
                   {numericChart &&
                     (query.unitAnalysis || (filters.visualization !== "histogram" &&
-                      filters.visualization !== "boxplot" &&
+                      !usesBoxPlot &&
                       filters.visualization !== "scatter" &&
                       filters.visualization !== "bars" &&
                       filters.visualization !== "singleValue")) ? (
@@ -3603,16 +3624,16 @@ export function DataVisualizationPage() {
                       ))}
                     </div>
                   ) : null}
-                  {!query.unitAnalysis && filters.visualization === "boxplot" && comparison.type !== "disabled" && numericChart ? (
+                  {!query.unitAnalysis && usesBoxPlot && comparison.type !== "disabled" && numericChart ? (
                     <div data-testid="boxplot-charts" className="d-flex flex-column gap-4">
                       {boxPlotGroups.map((group) => (
                         <div key={group.unit.toLocaleLowerCase("pt-BR")} data-testid="boxplot-chart">
-                          <BoxPlotChart group={group} />
+                          <BoxPlotChart group={group} simplified={simplifiedBoxPlot} />
                         </div>
                       ))}
                     </div>
                   ) : null}
-                  {!query.unitAnalysis && filters.visualization === "boxplot" && comparison.type === "disabled" && resolvedForResult ? (
+                  {!query.unitAnalysis && usesBoxPlot && comparison.type === "disabled" && resolvedForResult ? (
                     <div data-testid="boxplot-charts" className="d-flex flex-column gap-3">
                       <div className="d-flex flex-wrap align-items-center justify-content-between gap-3 p-2 bg-light border rounded">
                         <div className="d-flex flex-wrap align-items-center gap-3">
@@ -3673,9 +3694,10 @@ export function DataVisualizationPage() {
                           serverBoxPlotUnitGroups.map((group) => (
                             <div key={group.unit.toLocaleLowerCase("pt-BR")} data-testid="boxplot-chart">
                               <BoxPlotChart
-                                title={`Boxplot | ${group.unit}`}
+                                title={`${boxPlotTitle} | ${group.unit}`}
                                 unit={group.unit}
                                 items={group.items}
+                                simplified={simplifiedBoxPlot}
                                 showOutliers={boxPlotShowOutliers}
                                 usedApproximatePercentiles={boxPlotData?.query_execution.used_approximate_percentiles}
                               />
@@ -3692,13 +3714,14 @@ export function DataVisualizationPage() {
                           return (
                             <div key={series.tag_id} data-testid="boxplot-chart">
                               <BoxPlotChart
-                                title={`Boxplot | ${series.display_name} (${unit})`}
+                                title={`${boxPlotTitle} | ${series.display_name} (${unit})`}
                                 unit={unit}
                                 items={series.buckets.map((bucket) => ({
                                   label: bucket.label,
                                   subtitle: series.tag_name,
                                   bucket,
                                 }))}
+                                simplified={simplifiedBoxPlot}
                                 showOutliers={boxPlotShowOutliers}
                                 usedApproximatePercentiles={boxPlotData?.query_execution.used_approximate_percentiles}
                               />
@@ -3814,8 +3837,8 @@ export function DataVisualizationPage() {
                           Séries textuais não são compatíveis com “
                           {filters.visualization === "histogram"
                             ? "Histograma"
-                            : filters.visualization === "boxplot"
-                              ? "Boxplot"
+                            : usesBoxPlot
+                              ? boxPlotTitle
                               : filters.visualization === "scatter"
                                 ? "Dispersão"
                                 : filters.visualization === "bars"
@@ -3842,16 +3865,15 @@ export function DataVisualizationPage() {
                     </Alert>
                   ) : null}
                   {filters.visualization !== "singleValue" &&
-                    !(filters.visualization === "boxplot" && comparison.type === "disabled" && (boxPlotLoading || boxPlotData || boxPlotError)) &&
+                    !(usesBoxPlot && comparison.type === "disabled" && (boxPlotLoading || boxPlotData || boxPlotError)) &&
                     !numericChart && !textualChart && mixedSeries.length === 0 &&
                     incompatibleSeries.length === 0 && excessTextualSeries.length === 0 ? (
                     <div className="piad-empty" data-testid="chart-no-data">
                       <i className="bi bi-emoji-neutral" aria-hidden="true" />
                       <h5 className="mt-3">Nenhum valor encontrado</h5>
                       <p className="mb-0">
-                        O PI Web API nao retornou valores validos para o periodo selecionado.
-                        Ajuste o intervalo ou desmarque a opcao
-                        &quot;Ignorar qualidade ruim&quot;.
+                        Nenhuma medição válida corresponde ao período e aos filtros selecionados.
+                        Ajuste o período ou os filtros e consulte novamente.
                       </p>
                     </div>
                   ) : null}
@@ -3878,7 +3900,7 @@ export function DataVisualizationPage() {
                 queryExecution={filteredTimeSeries?.query_execution ?? query.timeSeries?.query_execution ?? null}
                 seriesMeta={filteredTimeSeries?.series ?? []}
                 boxPlotData={
-                  !query.unitAnalysis && filters.visualization === "boxplot" && comparison.type === "disabled"
+                  !query.unitAnalysis && usesBoxPlot && comparison.type === "disabled"
                     ? boxPlotData
                     : null
                 }

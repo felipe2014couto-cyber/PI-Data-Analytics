@@ -161,6 +161,8 @@ export const apiMock = {
   getNormLimits: vi.fn(),
   timeSeriesQuery: vi.fn(),
   timeSeriesBoxPlot: vi.fn(),
+  timeSeriesExportCsv: vi.fn(),
+  timeSeriesExportXlsx: vi.fn(),
   productionUnitsAnalyze: vi.fn(),
   timeSeriesCompare: vi.fn(),
   cancelQuery: vi.fn(),
@@ -221,6 +223,8 @@ export function mockApiModule() {
     timeSeriesApi: {
       query: apiMock.timeSeriesQuery,
       boxplot: apiMock.timeSeriesBoxPlot,
+      exportCsv: apiMock.timeSeriesExportCsv,
+      exportXlsx: apiMock.timeSeriesExportXlsx,
       compare: apiMock.timeSeriesCompare,
       cancelQuery: apiMock.cancelQuery,
     },

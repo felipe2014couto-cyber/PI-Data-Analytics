@@ -489,6 +489,7 @@ export type VisualizationType =
   | "states"
   | "histogram"
   | "boxplot"
+  | "boxplotSimplified"
   | "scatter"
   | "bars"
   | "singleValue";
@@ -603,6 +604,8 @@ export interface VisualConfigurationSidebarState {
     filterConfiguration: DataFilterConfiguration;
   };
   dynamicFilters?: Record<number, DynamicAnalysisFilter>;
+  boxPlot?: { groupBy: BoxPlotGroupBy; showOutliers: boolean };
+  cyclicLimits?: { enabled: boolean; selectedSeriesInstanceIds: string[] };
   selectedTagIds: number[];
   seriesAssignments: SeriesAssignment[];
   metricConfiguration: MetricConfiguration;

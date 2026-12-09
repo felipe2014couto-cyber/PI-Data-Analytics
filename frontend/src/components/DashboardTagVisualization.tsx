@@ -8,13 +8,15 @@ import { buildBoxPlot, buildHistogram } from "../utils/statistics";
 import { buildServerBoxPlotChartOption, type ServerBoxPlotItem } from "./BoxPlotChart";
 import { LazyDashboardChart } from "./LazyDashboardChart";
 
-export const dashboardVisualizations: Record<VisualizationType, string> = {
+type DashboardVisualizationType = Exclude<VisualizationType, "boxplotSimplified">;
+
+export const dashboardVisualizations: Record<DashboardVisualizationType, string> = {
   automatic: "Automática", line: "Linha temporal", states: "Estados", histogram: "Histograma",
   boxplot: "Boxplot", scatter: "Dispersão", bars: "Barras — último valor", singleValue: "Valor único",
 };
 
 export type TagVisualization = {
-  kind: VisualizationType;
+  kind: DashboardVisualizationType;
   equipmentId: number;
   sectionId: number;
   tagId: number;
@@ -348,7 +350,7 @@ function isUsable(point: TimeSeriesPoint) {
 }
 
 function TagSeriesView({ kind, series, secondary, error, height, compact }: {
-  kind: VisualizationType; series?: TimeSeriesSeries; secondary?: TimeSeriesSeries; error?: string; height: number; compact: boolean;
+  kind: DashboardVisualizationType; series?: TimeSeriesSeries; secondary?: TimeSeriesSeries; error?: string; height: number; compact: boolean;
 }) {
   const points = orderedPoints(series);
   const usable = points.filter(isUsable);

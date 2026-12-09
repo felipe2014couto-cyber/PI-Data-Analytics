@@ -1,7 +1,5 @@
 import { Link } from "react-router-dom";
 
-import { APP_NAME } from "../utils/app";
-
 const CARDS = [
   {
     title: "Equipamentos",
@@ -35,9 +33,6 @@ export function DashboardPage() {
       <div className="page-header">
         <div>
           <h1 className="page-header__title">Painel inicial</h1>
-          <p className="page-header__subtitle">
-            Bem-vindo ao {APP_NAME}. Acesse os cadastros disponiveis na Fase 1.
-          </p>
         </div>
       </div>
       <div className="row g-3">
@@ -63,16 +58,6 @@ export function DashboardPage() {
             </Link>
           </div>
         ))}
-      </div>
-      <div className="card piad-card mt-4">
-        <div className="card-header">Sobre a Fase 1</div>
-        <div className="card-body">
-          <p className="mb-0">
-            Esta fase implementa apenas os cadastros administrativos. A integracao com o PI Web API,
-            validacao de tags, consulta de valores historicos, graficos, correlacao, estatistica
-            descritiva e dashboards serao entregues nas proximas fases.
-          </p>
-        </div>
       </div>
     </div>
   );

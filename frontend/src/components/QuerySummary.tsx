@@ -87,9 +87,9 @@ export function QuerySummary({
 }: QuerySummaryProps) {
   const periodAdjusted = Boolean(
     isAdjusted ||
-      (requestedStartLocal &&
-        requestedEndLocal &&
-        (requestedStartLocal !== startLocal || requestedEndLocal !== endLocal))
+    (requestedStartLocal &&
+      requestedEndLocal &&
+      (requestedStartLocal !== startLocal || requestedEndLocal !== endLocal))
   );
   const totalSeries = chart?.totalSeries ?? seriesCount;
   const totalPoints = filterSummary?.receivedPoints ?? chart?.totalPoints ?? 0;
@@ -126,26 +126,26 @@ export function QuerySummary({
   const strategyLabel = strategy === "timescaledb_direct"
     ? "TimescaleDB Direto"
     : strategy === "postgresql_direct"
-    ? "PostgreSQL Direto"
-    : strategy === "streamset-recorded-batch"
-    ? "StreamSet Recorded + Batch"
-    : strategy === "batch-recorded-fallback"
-    ? "Batch Recorded (fallback)"
-    : strategy ?? (streamsetUsed ? "StreamSet" : "Streams Recorded");
+      ? "PostgreSQL Direto"
+      : strategy === "streamset-recorded-batch"
+        ? "StreamSet Recorded + Batch"
+        : strategy === "batch-recorded-fallback"
+          ? "Batch Recorded (fallback)"
+          : strategy ?? (streamsetUsed ? "StreamSet" : "Streams Recorded");
 
   const sourceLabel = source === "sip"
     ? "SIP Oracle"
     : source === "hybrid"
-    ? "Banco + PI Web API"
-    : source === "timescaledb" || isPostgres
-    ? "TimescaleDB"
-    : source === "pi_web_api"
-    ? "PI Web API"
-    : cacheHit
-    ? "Cache"
-    : streamsetUsed
-    ? "StreamSet"
-    : "PI Web API";
+      ? "Banco + PI Web API"
+      : source === "timescaledb" || isPostgres
+        ? "TimescaleDB"
+        : source === "pi_web_api"
+          ? "PI Web API"
+          : cacheHit
+            ? "Cache"
+            : streamsetUsed
+              ? "StreamSet"
+              : "PI Web API";
 
   if (boxPlotData) {
     const bpExec = boxPlotData.query_execution;
@@ -153,12 +153,12 @@ export function QuerySummary({
       bpExec.source === "cagg_daily"
         ? "CAGG diária (timescaledb_toolkit)"
         : bpExec.source === "raw_sql"
-        ? bpExec.used_approximate_percentiles
-          ? "TimescaleDB SQL (dados brutos, percentis aproximados)"
-          : "TimescaleDB SQL (dados brutos)"
-        : bpExec.source === "mixed"
-        ? "Híbrido (TimescaleDB + SIP)"
-        : "Fallback local";
+          ? bpExec.used_approximate_percentiles
+            ? "TimescaleDB SQL (dados brutos, percentis aproximados)"
+            : "TimescaleDB SQL (dados brutos)"
+          : bpExec.source === "mixed"
+            ? "Híbrido (TimescaleDB + SIP)"
+            : "Fallback local";
     const bpBadge = bpExec.used_approximate_percentiles ? "Aprox." : "Exato";
     const totalOutliers = boxPlotData.series.reduce(
       (sum, s) => sum + s.buckets.reduce((bSum, b) => bSum + b.outlier_count, 0),

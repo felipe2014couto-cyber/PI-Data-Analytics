@@ -4,11 +4,12 @@ from __future__ import annotations
 import math
 import time
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -32,7 +33,10 @@ from app.schemas.boxplot import (
     BoxPlotSeries,
     BoxPlotSource,
 )
-from app.services.database_time_series_service import DatabaseTimeSeriesService
+from app.services.database_time_series_service import (
+    DatabaseTimeSeriesService,
+    _SharedReferenceIntervals,
+)
 from app.services.filter_rules_service import (
     build_filter_rule_sql,
     build_quality_sql,
@@ -65,6 +69,17 @@ _VALID_GROUP_TRUNC: dict[BoxPlotGroupBy, Optional[str]] = {
     "month": "month",
     "quarter": "quarter",
 }
+_BOXPLOT_LATERAL_MAX_RANGES = 256
+
+
+def _finite_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _truncate_local(dt_local: datetime, group_by: BoxPlotGroupBy) -> datetime:
@@ -236,37 +251,55 @@ def _build_toolkit_buckets(
             high_rank,
         ) = row
         cnt = int(cnt_raw)
-        mn_f = float(mn)
-        mx_f = float(mx)
-        q1_f = float(q1)
-        med_f = float(median)
-        q3_f = float(q3)
-        iqr_f = max(0.0, float(iqr))
-        lf_f = float(lf)
-        uf_f = float(uf)
+        mn_f = _finite_float(mn)
+        mx_f = _finite_float(mx)
+        q1_f = _finite_float(q1)
+        med_f = _finite_float(median)
+        q3_f = _finite_float(q3)
+        iqr_raw = _finite_float(iqr)
+        lf_f = _finite_float(lf)
+        uf_f = _finite_float(uf)
+        if (
+            mn_f is None
+            or mx_f is None
+            or q1_f is None
+            or med_f is None
+            or q3_f is None
+            or iqr_raw is None
+            or lf_f is None
+            or uf_f is None
+        ):
+            continue
+        iqr_f = max(0.0, iqr_raw)
 
         has_low = mn_f < lf_f
         has_high = mx_f > uf_f
         lower_whisker = min(q1_f, max(mn_f, lf_f)) if has_low else mn_f
         upper_whisker = max(q3_f, min(mx_f, uf_f)) if has_high else mx_f
 
-        low_frac = max(0.0, float(low_rank or 0.0)) if has_low else 0.0
-        high_frac = max(0.0, 1.0 - float(high_rank if high_rank is not None else 1.0)) if has_high else 0.0
+        low_rank_f = _finite_float(low_rank)
+        high_rank_f = _finite_float(high_rank)
+        low_frac = max(0.0, low_rank_f if low_rank_f is not None else 0.0) if has_low else 0.0
+        high_frac = max(0.0, 1.0 - (high_rank_f if high_rank_f is not None else 1.0)) if has_high else 0.0
         if not has_low and not has_high:
             outlier_count = 0
         else:
             min_expected = int(has_low) + int(has_high)
             outlier_count = min(cnt, max(min_expected, round(cnt * (low_frac + high_frac))))
 
+        p01_f = _finite_float(p01)
+        p05_f = _finite_float(p05)
+        p95_f = _finite_float(p95)
+        p99_f = _finite_float(p99)
         candidates: list[float] = []
         if has_low:
-            for val in (mn_f, p01, p05):
-                if val is not None and float(val) < lf_f:
-                    candidates.append(float(val))
+            for val in (mn_f, p01_f, p05_f):
+                if val is not None and val < lf_f:
+                    candidates.append(val)
         if has_high:
-            for val in (p95, p99, mx_f):
-                if val is not None and float(val) > uf_f:
-                    candidates.append(float(val))
+            for val in (p95_f, p99_f, mx_f):
+                if val is not None and val > uf_f:
+                    candidates.append(val)
         unique_candidates = sorted(set(candidates))
         outliers, truncated_by_limit = _downsample_outliers(
             unique_candidates, request.max_outliers_per_bucket
@@ -291,8 +324,8 @@ def _build_toolkit_buckets(
                 q3=q3_f,
                 upper_whisker=upper_whisker,
                 max=mx_f,
-                mean=float(mean) if mean is not None else None,
-                stddev=float(sd) if sd is not None else None,
+                mean=_finite_float(mean),
+                stddev=_finite_float(sd),
                 iqr=iqr_f,
                 lower_fence=lf_f,
                 upper_fence=uf_f,
@@ -325,6 +358,43 @@ class BoxPlotService:
                 details={"requested": len(deduped), "limit": settings.pi_query_max_tags},
             )
         return deduped
+
+    def _execute_sql(self, sql: Any, params: dict[str, Any]) -> Any:
+        self.db.execute(text("SET LOCAL statement_timeout = '60000'"))
+        try:
+            return self.db.execute(sql, params)
+        except DBAPIError as exc:
+            msg = str(exc).lower()
+            sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+            if "statement timeout" in msg or "canceling statement" in msg or sqlstate == "57014":
+                raise QueryLimitExceededError(
+                    "A consulta de Box Plot excedeu o tempo limite. Reduza o período ou simplifique os filtros."
+                ) from exc
+            raise
+
+    def _resolve_combined_multirange(
+        self,
+        rule_ctes: list[str],
+        cf_mr_names: list[str],
+        params: dict[str, Any],
+    ) -> tuple[str, int]:
+        mr_intersect = " * ".join(f"{name}.mr" for name in cf_mr_names)
+        mr_from = " CROSS JOIN ".join(cf_mr_names)
+        ctes_sql = ", ".join(rule_ctes)
+        sql = text(
+            f"""
+            WITH {ctes_sql},
+            cf_combined AS (SELECT ({mr_intersect}) AS mr FROM {mr_from})
+            SELECT
+                CAST(mr AS text) AS mr_text,
+                (SELECT count(*)::int FROM unnest(mr)) AS range_count
+            FROM cf_combined
+            """
+        )
+        row = self._execute_sql(sql, params).first()
+        if not row:
+            return "{}", 0
+        return row[0] or "{}", int(row[1] or 0)
 
     def _cagg_available(self) -> bool:
         if self.db.bind is None or self.db.bind.dialect.name != "postgresql":
@@ -423,7 +493,7 @@ class BoxPlotService:
             """
         )
 
-        rows = self.db.execute(
+        rows = self._execute_sql(
             sql,
             {
                 "tag_id": tag_id,
@@ -444,6 +514,7 @@ class BoxPlotService:
         tz_name: str,
         filter_sql: str,
         filter_params: dict[str, Any],
+        shared_intervals: Optional[_SharedReferenceIntervals] = None,
     ) -> list[BoxPlotBucket]:
         trunc_unit = _VALID_GROUP_TRUNC[request.group_by]
         if trunc_unit is None:
@@ -455,7 +526,16 @@ class BoxPlotService:
 
         quality_sql = build_quality_sql("s", request.quality_filter, request.ignore_bad_quality)
         rule_ctes, cf_mr_names, rule_wheres, rule_params = build_filter_rule_sql(
-            tag_id, tag_section_id, request.filter_rules or [], tz_name, alias="s"
+            tag_id,
+            tag_section_id,
+            request.filter_rules or [],
+            tz_name,
+            alias="s",
+            reference_intervals=(
+                partial(shared_intervals.resolve, request.start_time, request.end_time)
+                if shared_intervals is not None
+                else None
+            ),
         )
 
         params: dict[str, Any] = {
@@ -468,22 +548,68 @@ class BoxPlotService:
             **rule_params,
         }
 
-        if cf_mr_names:
-            mr_intersect = " * ".join(f"{name}.mr" for name in cf_mr_names)
-            mr_from = " CROSS JOIN ".join(cf_mr_names)
-            rule_ctes.append(f"cf_combined AS (SELECT ({mr_intersect}) AS mr FROM {mr_from})")
-            from_sql = "FROM pi_samples_timescale AS s CROSS JOIN cf_combined"
-            rule_wheres.append("AND s.ts <@ cf_combined.mr")
-        else:
-            from_sql = "FROM pi_samples_timescale AS s"
-
-        cte_prefix = (", ".join(rule_ctes) + ", ") if rule_ctes else ""
         rules_where_sql = "\n              ".join(rule_wheres)
+        finite_sql = (
+            "AND s.value_double != 'NaN'::double precision\n"
+            "              AND abs(s.value_double) != 'Infinity'::double precision"
+        )
+
+        if cf_mr_names:
+            mr_text, range_count = self._resolve_combined_multirange(rule_ctes, cf_mr_names, params)
+            if range_count == 0 or mr_text == "{}":
+                return []
+            params["cf_combined_mr"] = mr_text
+            if range_count <= _BOXPLOT_LATERAL_MAX_RANGES:
+                agg_source_sql = f"""
+                FROM unnest(CAST(:cf_combined_mr AS tstzmultirange)) AS iv(bounds)
+                JOIN LATERAL (
+                    SELECT s.ts, s.value_double
+                    FROM pi_samples_timescale AS s
+                    WHERE s.tag_id = :tag_id
+                      AND s.source_mode = :mode
+                      AND s.ts >= lower(iv.bounds)
+                      AND s.ts < upper(iv.bounds)
+                      AND s.value_type IN ('double', 'float', 'int')
+                      AND s.value_double IS NOT NULL
+                      {finite_sql}
+                      {quality_sql}
+                      {filter_sql}
+                      {rules_where_sql}
+                ) AS s ON TRUE
+                """
+            else:
+                agg_source_sql = f"""
+                FROM pi_samples_timescale AS s
+                WHERE s.tag_id = :tag_id
+                  AND s.source_mode = :mode
+                  AND s.ts >= CAST(:start AS timestamptz)
+                  AND s.ts < CAST(:end AS timestamptz)
+                  AND s.ts <@ CAST(:cf_combined_mr AS tstzmultirange)
+                  AND s.value_type IN ('double', 'float', 'int')
+                  AND s.value_double IS NOT NULL
+                  {finite_sql}
+                  {quality_sql}
+                  {filter_sql}
+                  {rules_where_sql}
+                """
+        else:
+            agg_source_sql = f"""
+                FROM pi_samples_timescale AS s
+                WHERE s.tag_id = :tag_id
+                  AND s.source_mode = :mode
+                  AND s.ts >= CAST(:start AS timestamptz)
+                  AND s.ts < CAST(:end AS timestamptz)
+                  AND s.value_type IN ('double', 'float', 'int')
+                  AND s.value_double IS NOT NULL
+                  {finite_sql}
+                  {quality_sql}
+                  {filter_sql}
+                  {rules_where_sql}
+            """
 
         sql = text(
             f"""
-            WITH {cte_prefix}
-            agg AS (
+            WITH agg AS (
                 SELECT
                     {grp_select},
                     count(*)::bigint AS cnt,
@@ -491,16 +617,7 @@ class BoxPlotService:
                     max(s.value_double) AS mx,
                     percentile_agg(s.value_double) AS pct,
                     stats_agg(s.value_double) AS st
-                {from_sql}
-                WHERE s.tag_id = :tag_id
-                  AND s.source_mode = :mode
-                  AND s.ts >= CAST(:start AS timestamptz)
-                  AND s.ts < CAST(:end AS timestamptz)
-                  AND s.value_type IN ('double', 'float', 'int')
-                  AND s.value_double IS NOT NULL
-                  {quality_sql}
-                  {filter_sql}
-                  {rules_where_sql}
+                {agg_source_sql}
                 GROUP BY {grp_group}
             ),
             stats AS (
@@ -560,16 +677,7 @@ class BoxPlotService:
             """
         )
 
-        self.db.execute(text("SET LOCAL statement_timeout = '60000'"))
-        try:
-            rows = self.db.execute(sql, params).fetchall()
-        except OperationalError as exc:
-            msg = str(exc).lower()
-            if "statement timeout" in msg or "canceling statement" in msg:
-                raise QueryLimitExceededError(
-                    "A consulta de Box Plot excedeu o tempo limite. Reduza o período ou simplifique os filtros."
-                ) from exc
-            raise
+        rows = self._execute_sql(sql, params).fetchall()
         return _build_toolkit_buckets(rows, request, tz)
 
     def _group_python_samples(
@@ -764,6 +872,11 @@ class BoxPlotService:
             and not active_rules
             and (request.end_time - request.start_time) >= timedelta(days=2)
         )
+        shared_intervals = (
+            _SharedReferenceIntervals.for_tags(self.db, list(pi_tags.values()), active_rules)
+            if postgres and active_rules and not use_cagg and pi_tags
+            else None
+        )
 
         sources_used: set[BoxPlotSource] = set()
         used_approx = False
@@ -787,7 +900,14 @@ class BoxPlotService:
                     used_approx = True
                 elif postgres:
                     buckets = self._compute_from_raw_sql(
-                        tid, tag.section_id, request, tz, tz_name, filter_sql, filter_params
+                        tid,
+                        tag.section_id,
+                        request,
+                        tz,
+                        tz_name,
+                        filter_sql,
+                        filter_params,
+                        shared_intervals=shared_intervals,
                     )
                     sources_used.add("raw_sql")
                     used_approx = True
